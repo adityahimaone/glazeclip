@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/glaze-core",
+    "crates/glaze-storage",
+    "crates/glaze-crypto",
+    "crates/glaze-clipboard",
+    "crates/glaze-sync",
+    "crates/glaze-updater",
+    "crates/glazeclip",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+glaze-core = { path = "crates/glaze-core" }
+glaze-storage = { path = "crates/glaze-storage" }
+glaze-crypto = { path = "crates/glaze-crypto" }
+glaze-clipboard = { path = "crates/glaze-clipboard" }
+glaze-sync = { path = "crates/glaze-sync" }
+glaze-updater = { path = "crates/glaze-updater" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+zeroize = { version = "1.8", features = ["derive"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.2"
+base64 = "0.22"
+qrcodegen = "1.8"
+mdns-sd = "0.11"
+png = "0.17"
+rusqlite = "0.32"
+
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+objc2-foundation = "=0.3.2"
+objc2-app-kit = "=0.3.2"
+objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
+objc2-core-text = "=0.3.2"
+objc2-quartz-core = "=0.3.2"
+
+windows = "=0.58.0"
+windows-core = "=0.58.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release.package.serde_json]
+opt-level = "s"
+
+[profile.release.package.qrcodegen]
+opt-level = "s"
+
+[profile.release.package.mdns-sd]
+opt-level = "s"
+
+[profile.release.package.argon2]
+opt-level = "s"
+
+[profile.release.package.png]
+opt-level = "s"
+
+[profile.release.package.rusqlite]
+opt-level = "s"

@@ -1,0 +1,6 @@
+# GlazeClip Oyenza Signed Envelope Ed25519 Public Keys (ADR-004)
+# Format: <16-hex-key-id> <base64-32B-ed25519-verifying-key>
+# Active release signing key
+a1b2c3d4e5f60708 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+# Offline spare / rotation key
+0807f6e5d4c3b2a1 PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=

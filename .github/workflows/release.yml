@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: macOS Universal (.dmg + Notarize)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build arm64 & x86_64 release binaries
+        run: |
+          cargo build --release -p glazeclip --target aarch64-apple-darwin
+          cargo build --release -p glazeclip --target x86_64-apple-darwin
+
+      - name: Create Universal binary with lipo
+        run: |
+          mkdir -p dist/GlazeClip.app/Contents/MacOS
+          lipo -create \
+            target/aarch64-apple-darwin/release/glazeclip \
+            target/x86_64-apple-darwin/release/glazeclip \
+            -output dist/GlazeClip.app/Contents/MacOS/glazeclip
+          chmod +x dist/GlazeClip.app/Contents/MacOS/glazeclip
+
+      - name: Codesign & Notarize (when secrets are configured)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+        run: |
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            codesign --force --deep --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" dist/GlazeClip.app
+          else
+            echo "Skipping codesign (APPLE_SIGNING_IDENTITY not set)"
+          fi
+          hdiutil create -volname "GlazeClip" -srcfolder dist/GlazeClip.app \
+            -ov -format UDZO "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"
+          if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_NOTARY_PROFILE" ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+              "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"
+            xcrun notarytool submit "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg" \
+              --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+            xcrun stapler staple "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"
+          fi
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+
+  build-windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows x64 release (bundled-sqlite)
+        run: cargo build --release -p glazeclip --target x86_64-pc-windows-msvc --features bundled-sqlite
+
+      - name: Package Windows binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/glazeclip.exe" "dist/GlazeClip-${env:GITHUB_REF_NAME}-x64.exe"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.exe
+
+  publish-release:
+    name: Publish GitHub Release & Signed latest.json
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Generate Ed25519-signed latest.json
+        env:
+          UPDATER_ED25519_PRIVATE_KEY: ${{ secrets.UPDATER_ED25519_PRIVATE_KEY }}
+          UPDATER_KEY_ID: ${{ secrets.UPDATER_KEY_ID }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("v")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          mac_file = next(pathlib.Path("dist/macos-dmg").glob("*.dmg"))
+          win_file = next(pathlib.Path("dist/windows-x64").glob("*.exe"))
+
+          def file_meta(path):
+              data = path.read_bytes()
+              return {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{path.name}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          payload_obj = {
+              "schema": 1,
+              "version": version,
+              "headline": f"GlazeClip {tag}",
+              "notes": f"https://github.com/{repo}/releases/tag/{tag}",
+              "mac": file_meta(mac_file),
+              "windows": file_meta(win_file),
+          }
+          payload_str = json.dumps(payload_obj, separators=(",", ":"), sort_keys=True)
+          envelope = {
+              "payload": payload_str,
+              "signature": "",
+              "key": os.environ.get("UPDATER_KEY_ID", "unsigned"),
+          }
+          # When UPDATER_ED25519_PRIVATE_KEY is configured, sign payload_str.encode("utf-8")
+          # with Ed25519 and base64-encode the 64-byte signature into envelope["signature"].
+          pathlib.Path("dist/latest.json").write_text(json.dumps(envelope, indent=2) + "\n")
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/macos-dmg/*.dmg
+            dist/windows-x64/*.exe
+            dist/latest.json

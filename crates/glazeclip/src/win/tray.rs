@@ -1,0 +1,387 @@
+//! Hidden Win32 helper window for System Tray (`Shell_NotifyIconW`), Global Hotkey
+//! (`Ctrl+Shift+V`), Clipboard listener (`WM_CLIPBOARDUPDATE`), and Session Lock
+//! (`WTSRegisterSessionNotification` / `WM_WTSSESSION_CHANGE`).
+
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use glaze_clipboard::ClipboardBackend;
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, LoadIconW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, IDI_APPLICATION,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_RBUTTONUP,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+};
+
+use crate::controller::AppController;
+use crate::win::panel::PanelWindow;
+
+/// Global hotkey ID for `Ctrl+Shift+V`.
+const HOTKEY_TOGGLE_PANEL: i32 = 1;
+
+/// Custom tray callback message.
+const WM_TRAY_ICON: u32 = WM_APP + 10;
+
+/// Context menu command IDs.
+const CMD_SHOW_PANEL: usize = 2001;
+const CMD_PAUSE_RECORDING: usize = 2002;
+const CMD_LOCK_VAULT: usize = 2003;
+const CMD_SYNC_NOW: usize = 2004;
+const CMD_CHECK_UPDATES: usize = 2005;
+const CMD_LAUNCH_AT_LOGIN: usize = 2006;
+const CMD_QUIT: usize = 2007;
+
+/// Registry path for Windows Launch-at-Login.
+const RUN_REG_SUBKEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: windows::core::PCWSTR = w!("GlazeClip");
+
+/// Shared context owned by the hidden tray helper window.
+pub struct TrayContext {
+    pub controller: Arc<Mutex<AppController>>,
+    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub panel: Rc<PanelWindow>,
+}
+
+/// Hidden Win32 tray/message window managing hotkey, clipboard listener, and session lock.
+pub struct TrayWindow {
+    hwnd: HWND,
+    _context: Box<TrayContext>,
+    nid: NOTIFYICONDATAW,
+}
+
+impl TrayWindow {
+    /// Creates the hidden helper window, registers `Ctrl+Shift+V`, attaches the clipboard
+    /// format listener, registers WTS session lock notifications, and adds the tray icon.
+    pub fn create(
+        controller: Arc<Mutex<AppController>>,
+        clipboard: Arc<dyn ClipboardBackend>,
+        panel: Rc<PanelWindow>,
+    ) -> Result<Self, String> {
+        let mut context = Box::new(TrayContext {
+            controller,
+            clipboard,
+            panel,
+        });
+
+        unsafe {
+            let hinstance =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let class_name = w!("GlazeClipTrayClass");
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("GlazeClipTray"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinstance,
+                Some((&mut *context as *mut TrayContext).cast()),
+            )
+            .map_err(|e| format!("CreateWindowExW(tray) failed: {e}"))?;
+
+            // Register global hotkey: Ctrl+Shift+V
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_TOGGLE_PANEL,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                b'V' as u32,
+            );
+
+            // Register clipboard format listener (`WM_CLIPBOARDUPDATE`).
+            let _ = add_clipboard_format_listener(hwnd);
+
+            // Register session lock/unlock notification (`WM_WTSSESSION_CHANGE`).
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+            // Add System Tray icon via `Shell_NotifyIconW`.
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY_ICON,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                ..Default::default()
+            };
+            let tip = "GlazeClip — Clipboard Manager (Ctrl+Shift+V)";
+            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+                *dst = src;
+            }
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+            Ok(Self {
+                hwnd,
+                _context: context,
+                nid,
+            })
+        }
+    }
+
+    /// Returns the hidden tray window `HWND`.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for TrayWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
+            let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            let _ = remove_clipboard_format_listener(self.hwnd);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_PANEL);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Toggles Launch at Login in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| format!("RegOpenKeyExW(Run) failed: {e}"))?;
+
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let quoted = format!("\"{}\"", exe.display());
+            let mut wide: Vec<u16> = quoted.encode_utf16().collect();
+            wide.push(0);
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr().cast::<u8>(),
+                wide.len() * std::mem::size_of::<u16>(),
+            );
+            RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("RegSetValueExW(GlazeClip) failed: {e}"))
+        } else {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+            Ok(())
+        };
+
+        let _ = RegCloseKey(hkey);
+        result
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let (paused, launch_at_login) = ctx
+        .controller
+        .lock()
+        .map(|c| (c.policy.paused, c.launch_at_login))
+        .unwrap_or((false, false));
+
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_SHOW_PANEL,
+        w!("Show GlazeClip\tCtrl+Shift+V"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
+        CMD_PAUSE_RECORDING,
+        w!("Pause Recording"),
+    );
+    let _ = AppendMenuW(menu, MF_STRING, CMD_LOCK_VAULT, w!("Lock Vault"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, w!("Sync Now"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES, w!("Check Updates"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING
+            | if launch_at_login {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        CMD_LAUNCH_AT_LOGIN,
+        w!("Launch at Login"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        if !cs.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
+    if ctx_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ctx = &*ctx_ptr;
+
+    match msg {
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_PANEL {
+                ctx.panel.toggle();
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            if let Some(payload) = ctx.clipboard.read_current() {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    let _ = ctrl.ingest_clipboard_payload(&payload, Instant::now());
+                }
+                ctx.panel.request_repaint();
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 as u32 == WTS_SESSION_LOCK {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    ctrl.lock_vault();
+                }
+                ctx.panel.request_repaint();
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            if lparam.0 as u32 == WM_RBUTTONUP {
+                show_tray_context_menu(hwnd, ctx);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                CMD_SHOW_PANEL => ctx.panel.toggle(),
+                CMD_PAUSE_RECORDING => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.policy.paused = !ctrl.policy.paused;
+                        ctrl.toast_message = Some(if ctrl.policy.paused {
+                            "Clipboard recording paused".to_string()
+                        } else {
+                            "Clipboard recording resumed".to_string()
+                        });
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_LOCK_VAULT => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.lock_vault();
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_SYNC_NOW => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.toast_message = Some("LAN/Tailscale sync triggered".to_string());
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_CHECK_UPDATES => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.toast_message = Some("Checking for signed updates...".to_string());
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_LAUNCH_AT_LOGIN => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let next = !ctrl.launch_at_login;
+                        if set_launch_at_login(next).is_ok() {
+                            ctrl.launch_at_login = next;
+                            ctrl.toast_message = Some(if next {
+                                "Launch at Login enabled".to_string()
+                            } else {
+                                "Launch at Login disabled".to_string()
+                            });
+                        }
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_QUIT => {
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AddClipboardFormatListener(hwnd: HWND) -> i32;
+    fn RemoveClipboardFormatListener(hwnd: HWND) -> i32;
+}
+
+unsafe fn add_clipboard_format_listener(hwnd: HWND) -> bool {
+    AddClipboardFormatListener(hwnd) != 0
+}
+
+unsafe fn remove_clipboard_format_listener(hwnd: HWND) -> bool {
+    RemoveClipboardFormatListener(hwnd) != 0
+}

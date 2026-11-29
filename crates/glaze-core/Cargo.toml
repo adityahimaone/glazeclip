@@ -1,0 +1,10 @@
+[package]
+name = "glaze-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+zeroize.workspace = true

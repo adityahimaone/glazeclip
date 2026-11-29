@@ -1,0 +1,4 @@
+[alias]
+wcheck = "check --workspace --target x86_64-pc-windows-gnu"
+wclippy = "clippy --workspace --target x86_64-pc-windows-gnu"
+mcheck = "check --workspace --target aarch64-apple-darwin"
