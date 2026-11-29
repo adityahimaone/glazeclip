@@ -587,6 +587,23 @@ unsafe fn hide_panel_hwnd(hwnd: HWND, ctx: &PanelContext) {
     let _ = ShowWindow(hwnd, SW_HIDE);
 }
 
+/// Auto-closes the dock after copying a clip (unless **Keep Pinned** is active).
+unsafe fn maybe_hide_after_copy(hwnd: HWND, ctx: &PanelContext) {
+    let should_hide = if let Ok(mut ctrl) = ctx.controller.lock() {
+        if ctrl.should_hide_after_paste() {
+            ctrl.panel_visible = false;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_hide {
+        hide_panel_hwnd(hwnd, ctx);
+    }
+}
+
 unsafe fn hide_overlay_edits(ctx: &PanelContext) {
     if let Ok(g) = ctx.inline_edit.lock() {
         if let Some(h) = *g {
@@ -2049,12 +2066,14 @@ unsafe extern "system" fn panel_wnd_proc(
                         let _ = ctrl.copy_clip_by_index(target_idx, false, ctx.clipboard.as_ref());
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_COPY_PLAIN => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
                         let _ = ctrl.copy_clip_by_index(target_idx, true, ctx.clipboard.as_ref());
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_PASTE => {
                     perform_paste_index(hwnd, ctx, target_idx, false);
@@ -2109,6 +2128,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         );
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_TRANSFORM_TRIM => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -2119,6 +2139,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         );
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_TRANSFORM_UPPER => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -2129,6 +2150,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         );
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_TRANSFORM_LOWER => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -2139,6 +2161,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         );
                     }
                     trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 CMD_CARD_SAVE_VAULT => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -2250,7 +2273,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Ctrl+C / Ctrl+Shift+C copies selected clip without closing panel + celebration!
+            // Ctrl+C / Ctrl+Shift+C copies selected clip + celebration and auto-closes (unless pinned).
             if ctrl_down && vk == b'C' as u16 {
                 let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
                     let i = ctrl.selected_index;
@@ -2260,6 +2283,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     None
                 };
                 trigger_panel_celebration(hwnd, ctx, idx, None);
+                maybe_hide_after_copy(hwnd, ctx);
                 return LRESULT(0);
             }
 

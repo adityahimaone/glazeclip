@@ -33,7 +33,8 @@ use crate::controller::AppController;
 use crate::mac::glass::system_is_dark;
 use crate::mac::icons::draw_icon;
 use crate::mac::panel::{
-    cached_app_icon, cached_thumbnail, refresh_strip, trigger_copy_feedback, with_controller,
+    cached_app_icon, cached_thumbnail, refresh_strip, schedule_auto_hide_after_copy,
+    trigger_copy_feedback, with_controller,
 };
 use crate::mac::settings_window::refresh_settings_window;
 
@@ -821,6 +822,7 @@ define_class!(
                 .unwrap_or(false);
                 if ok {
                     trigger_copy_feedback(Some(i), Some("Copied"));
+                    schedule_auto_hide_after_copy();
                 }
                 refresh_strip();
             }

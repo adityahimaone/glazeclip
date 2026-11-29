@@ -165,6 +165,7 @@ struct PanelMotionState {
     cmd_held_since: Option<Instant>,
     cmd_badge_springs: [SpringState; 9],
     celebration: JoyfulFeedbackState,
+    auto_hide_delay_ms: Option<f32>,
     last_tick: Option<Instant>,
 }
 
@@ -189,6 +190,7 @@ impl Default for PanelMotionState {
             cmd_held_since: None,
             cmd_badge_springs: [SpringState::new(0.0); 9],
             celebration: JoyfulFeedbackState::default(),
+            auto_hide_delay_ms: None,
             last_tick: None,
         }
     }
@@ -315,6 +317,21 @@ pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
     wake_animation_driver();
 }
 
+/// Schedules an automatic dock dismissal shortly after a copy action (unless **Keep Pinned `⌘P`**
+/// is active), giving the user a crisp `240ms` flash of the inside-card `[✓] Copied` celebration
+/// before gliding the dock shut without needing manual dismissal.
+pub fn schedule_auto_hide_after_copy() {
+    let should_hide = with_controller(|c| c.should_hide_after_paste()).unwrap_or(false);
+    if !should_hide {
+        return;
+    }
+    let rm = effective_reduce_motion();
+    MOTION.with(|m| {
+        m.borrow_mut().auto_hide_delay_ms = Some(if rm { 140.0 } else { 240.0 });
+    });
+    wake_animation_driver();
+}
+
 /// Wakes the single unified on-demand 120Hz (`~8.33ms`) animation driver.
 /// Automatically invalidates and drops itself (`0%` idle CPU) as soon as all springs settle.
 fn wake_animation_driver() {
@@ -354,6 +371,7 @@ fn step_all_animations() -> bool {
     let mut should_order_out = false;
     let mut search_sync: Option<(f64, bool)> = None;
     let mut clear_toast = false;
+    let mut trigger_auto_hide = false;
 
     MOTION.with(|m| {
         let mut st = m.borrow_mut();
@@ -548,12 +566,33 @@ fn step_all_animations() -> bool {
                 needs_repaint = true;
             }
         }
+
+        // 7. Auto-close countdown after copying from the dock (unless Keep Pinned)
+        if let Some(rem) = st.auto_hide_delay_ms {
+            let next = rem - dt_ms;
+            if next <= 0.0 {
+                st.auto_hide_delay_ms = None;
+                trigger_auto_hide = true;
+            } else {
+                st.auto_hide_delay_ms = Some(next);
+                any_moving = true;
+            }
+        }
     });
 
     if clear_toast {
         with_controller(|c| {
             c.toast_message = None;
         });
+    }
+
+    if trigger_auto_hide {
+        let should_hide =
+            with_controller(|c| c.panel_visible && c.should_hide_after_paste()).unwrap_or(false);
+        if should_hide {
+            hide_panel();
+            return true;
+        }
     }
 
     if let Some((frame, alpha)) = panel_frame_update {
@@ -1005,6 +1044,7 @@ pub fn show_panel() {
     let target = compute_panel_frame(mtm, edge, dock_margin, density);
     let cur_p = MOTION.with(|m| {
         let mut st = m.borrow_mut();
+        st.auto_hide_delay_ms = None;
         st.panel_hiding = false;
         st.panel_target = target;
         st.panel_edge = edge;
@@ -1049,6 +1089,7 @@ pub fn hide_panel() {
     let rm = effective_reduce_motion();
     let already_hidden = MOTION.with(|m| {
         let mut st = m.borrow_mut();
+        st.auto_hide_delay_ms = None;
         st.cmd_held = false;
         st.cmd_held_since = None;
         for sp in &mut st.cmd_badge_springs {
@@ -1420,7 +1461,7 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             }
             false
         }
-        // ⌘C (8) / ⇧⌘C -> Copy selected clip without pasting or closing (when search not focused or empty)
+        // ⌘C (8) / ⇧⌘C -> Copy selected clip and auto-close dock (unless Keep Pinned)
         8 if cmd && (!search_focused || search_empty) => {
             let backend = glaze_clipboard::native_backend();
             let copied = with_controller(|ctrl| {
@@ -1432,6 +1473,7 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             });
             if let Some((true, idx, toast)) = copied {
                 trigger_copy_feedback(Some(idx), toast.as_deref());
+                schedule_auto_hide_after_copy();
             }
             refresh_strip();
             true
@@ -2099,6 +2141,7 @@ fn copy_context_card(force_plain: bool) {
     });
     if let Some((true, toast)) = res {
         trigger_copy_feedback(Some(idx), toast.as_deref());
+        schedule_auto_hide_after_copy();
     }
     refresh_strip();
 }
@@ -2142,6 +2185,7 @@ fn transform_context_card(transform: TextTransform) {
     });
     if let Some((true, toast)) = res {
         trigger_copy_feedback(Some(idx), toast.as_deref());
+        schedule_auto_hide_after_copy();
     }
     refresh_strip();
 }
