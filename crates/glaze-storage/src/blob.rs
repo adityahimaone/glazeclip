@@ -138,7 +138,7 @@ impl BlobManager {
             png::ColorType::Rgba => bytes.to_vec(),
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for chunk in bytes.chunks_exact(3) {
+                for chunk in bytes.chunks(3) {
                     out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
                 }
                 out
@@ -152,7 +152,7 @@ impl BlobManager {
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for chunk in bytes.chunks_exact(2) {
+                for chunk in bytes.chunks(2) {
                     out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
                 }
                 out

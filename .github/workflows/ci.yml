@@ -54,7 +54,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests (bundled-sqlite)
-        run: cargo test --workspace --features bundled-sqlite
+        run: cargo test --workspace --features glazeclip/bundled-sqlite
       - name: Build release binary (bundled-sqlite)
         run: cargo build --release -p glazeclip --features bundled-sqlite
       - name: Verify binary size < 10 MB

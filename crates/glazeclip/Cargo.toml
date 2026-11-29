@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bundled-sqlite = ["glaze-storage/bundled-sqlite"]
+
 [dependencies]
 glaze-core.workspace = true
 glaze-storage.workspace = true

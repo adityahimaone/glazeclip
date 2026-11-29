@@ -35,6 +35,7 @@ jobs:
             target/x86_64-apple-darwin/release/glazeclip \
             -output dist/GlazeClip.app/Contents/MacOS/glazeclip
           chmod +x dist/GlazeClip.app/Contents/MacOS/glazeclip
+          cp crates/glazeclip/Info.plist dist/GlazeClip.app/Contents/Info.plist
 
       - name: Codesign & Notarize (when secrets are configured)
         env:
