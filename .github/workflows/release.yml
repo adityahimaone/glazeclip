@@ -40,7 +40,11 @@ jobs:
             cp crates/glazeclip/assets/AppIcon.icns dist/GlazeClip.app/Contents/Resources/AppIcon.icns
           fi
 
-      - name: Codesign & Notarize (when secrets are configured)
+      - name: Install dmgbuild for Drag-to-Applications DMG
+        run: |
+          python3 -m pip install --break-system-packages dmgbuild || python3 -m pip install dmgbuild
+
+      - name: Codesign, Package Drag-to-Applications DMG & Notarize
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
@@ -49,10 +53,11 @@ jobs:
             codesign --force --deep --options runtime --timestamp \
               --sign "$APPLE_SIGNING_IDENTITY" dist/GlazeClip.app
           else
-            echo "Skipping codesign (APPLE_SIGNING_IDENTITY not set)"
+            codesign --force --deep --sign - dist/GlazeClip.app
+            echo "Applied ad-hoc codesign (APPLE_SIGNING_IDENTITY not set)"
           fi
-          hdiutil create -volname "GlazeClip" -srcfolder dist/GlazeClip.app \
-            -ov -format UDZO "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"
+          chmod +x scripts/build-dmg.sh
+          ./scripts/build-dmg.sh dist/GlazeClip.app "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"
           if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_NOTARY_PROFILE" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
               "dist/GlazeClip-${GITHUB_REF_NAME}-universal.dmg"

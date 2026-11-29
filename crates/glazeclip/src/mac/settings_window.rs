@@ -558,7 +558,7 @@ impl GlazeSettingsView {
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.2 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.3 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
@@ -840,7 +840,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.2",
+        "Version 0.4.3",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -1927,7 +1927,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.4.2",
+        "GlazeClip v0.4.3",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -1974,7 +1974,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.2 · Crystal Media & Zero-Waste Dock",
+        "Version 0.4.3 · Crystal Media & Zero-Waste Dock",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),
