@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="GlazeClip logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="24" y1="22" x2="104" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#93C5FD" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#93C5FD" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.52"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="40" y1="20" x2="88" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Base rounded app tile -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity="0.55"/>
+
+  <!-- Subtle ambient glow behind glass card -->
+  <circle cx="44" cy="48" r="28" fill="#38BDF8" opacity="0.22"/>
+  <circle cx="88" cy="86" r="24" fill="#818CF8" opacity="0.22"/>
+
+  <!-- Back clipboard card (depth layer) -->
+  <rect x="34" y="34" width="60" height="68" rx="14" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.2"/>
+
+  <!-- Front Liquid Glass clipboard card -->
+  <rect x="28" y="28" width="72" height="74" rx="16" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Top specular sheen -->
+  <path d="M42 29.5 H86" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1.6" stroke-linecap="round"/>
+
+  <!-- Clipboard clip clasp -->
+  <rect x="46" y="20" width="36" height="14" rx="7" fill="url(#accent)"/>
+  <circle cx="64" cy="27" r="2.5" fill="#0F172A" opacity="0.75"/>
+
+  <!-- Minimal card content rows (text, code accent, color pill) -->
+  <rect x="40" y="48" width="38" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.88"/>
+  <rect x="40" y="60" width="48" height="5" rx="2.5" fill="#CBD5E1" fill-opacity="0.55"/>
+  <rect x="40" y="71" width="30" height="5" rx="2.5" fill="#CBD5E1" fill-opacity="0.40"/>
+
+  <!-- Bottom accent badges -->
+  <rect x="40" y="83" width="18" height="8" rx="4" fill="#38BDF8" fill-opacity="0.85"/>
+  <rect x="62" y="83" width="26" height="8" rx="4" fill="#A78BFA" fill-opacity="0.80"/>
+</svg>
