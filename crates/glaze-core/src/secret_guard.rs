@@ -329,7 +329,10 @@ mod tests {
             Some(SecretKind::GitHubToken)
         );
         assert_eq!(
-            detect_secret("AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"),
+            detect_secret(&format!(
+                "{}{}",
+                "AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"
+            )),
             Some(SecretKind::GoogleApiKey)
         );
         assert_eq!(
