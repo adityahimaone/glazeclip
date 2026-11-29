@@ -17,14 +17,12 @@ impl WinHttpTransport {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl HttpTransport for WinHttpTransport {
-    fn get_bytes(
-        &self,
+    fn fetch_bytes(
         url: &str,
         timeout: Duration,
         max_bytes: usize,
+        truncate_to_prefix: bool,
     ) -> Result<(u16, Vec<u8>), String> {
         let deadline = Instant::now() + timeout;
         let uri =
@@ -63,14 +61,19 @@ impl HttpTransport for WinHttpTransport {
         let len = buffer
             .Length()
             .map_err(|e| format!("IBuffer::Length failed: {e}"))? as usize;
-        if len > max_bytes {
+        if !truncate_to_prefix && len > max_bytes {
             return Err(format!(
                 "response size {len} exceeds max_bytes limit ({max_bytes})"
             ));
         }
 
-        let mut bytes = vec![0u8; len];
-        if len > 0 {
+        let read_len = if truncate_to_prefix {
+            len.min(max_bytes)
+        } else {
+            len
+        };
+        let mut bytes = vec![0u8; read_len];
+        if read_len > 0 {
             let reader = DataReader::FromBuffer(&buffer)
                 .map_err(|e| format!("DataReader::FromBuffer failed: {e}"))?;
             reader
@@ -79,5 +82,25 @@ impl HttpTransport for WinHttpTransport {
         }
 
         Ok((status, bytes))
+    }
+}
+
+impl HttpTransport for WinHttpTransport {
+    fn get_bytes(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), String> {
+        Self::fetch_bytes(url, timeout, max_bytes, false)
+    }
+
+    fn get_bytes_prefix(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), String> {
+        Self::fetch_bytes(url, timeout, max_bytes, true)
     }
 }

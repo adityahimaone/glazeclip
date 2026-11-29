@@ -3,7 +3,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Instant;
 
 use block2::RcBlock;
@@ -27,9 +30,9 @@ use crate::mac::detail_window::{handle_auxiliary_key_event, is_auxiliary_window_
 use crate::mac::http::MacHttpTransport;
 use crate::mac::icons::icon_template_nsimage;
 use crate::mac::panel::{
-    apply_theme_and_layout, handle_panel_flags_changed, handle_panel_key_event, hide_panel,
-    install_controller, install_panel_ui, is_panel_visible, refresh_strip, toggle_panel,
-    with_controller,
+    apply_theme_and_layout, evict_thumbnail_cache, handle_panel_flags_changed,
+    handle_panel_key_event, hide_panel, install_controller, install_panel_ui, is_panel_visible,
+    refresh_strip, toggle_panel, trigger_copy_feedback, with_controller,
 };
 use crate::mac::settings_window::{
     is_settings_window_open, open_settings_window, refresh_settings_window,
@@ -143,17 +146,15 @@ define_class!(
         #[unsafe(method(syncNow:))]
         fn sync_now(&self, _sender: Option<&AnyObject>) {
             with_controller(|ctrl| {
-                ctrl.toast_message = Some("Sync up to date".to_string());
                 let _ = ctrl.refresh_visible_clips();
             });
+            trigger_copy_feedback(None, Some("Sync up to date"));
             refresh_strip();
         }
 
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
-            with_controller(|ctrl| {
-                ctrl.toast_message = Some("GlazeClip v0.4.0 is up to date".to_string());
-            });
+            trigger_copy_feedback(None, Some("GlazeClip v0.4.1 is up to date"));
             refresh_strip();
         }
 
@@ -456,9 +457,19 @@ fn install_event_monitors() -> (
     (global_click, global_flags, local_key)
 }
 
+struct ThumbUpgradeResult {
+    clip_id: String,
+    old_thumb_path: Option<String>,
+    new_thumb_path: String,
+}
+
 /// Starts a lightweight 0.5s timer that checks `NSPasteboard.changeCount`,
-/// drains/applies background `LinkPreviewFetcher` jobs, and runs idle Vault / Secret Guard timers.
-fn start_clipboard_timer(fetcher: LinkPreviewFetcher) -> Retained<NSTimer> {
+/// drains/applies background `LinkPreviewFetcher` jobs and Retina thumbnail upgrades,
+/// and runs idle Vault / Secret Guard timers.
+fn start_clipboard_timer(
+    fetcher: LinkPreviewFetcher,
+    thumb_upgrade_rx: Option<Receiver<ThumbUpgradeResult>>,
+) -> Retained<NSTimer> {
     let backend = glaze_clipboard::native_backend();
     LAST_CHANGE_TOKEN.set(backend.change_token());
 
@@ -487,10 +498,37 @@ fn start_clipboard_timer(fetcher: LinkPreviewFetcher) -> Retained<NSTimer> {
 
         // Apply any completed link preview metadata & refresh strip live
         while let Some(res) = fetcher.poll_result() {
+            if let Some(ref og_path) = res.og_thumb_path {
+                evict_thumbnail_cache(og_path);
+            }
+            if let Some(ref fav_path) = res.favicon_path {
+                evict_thumbnail_cache(fav_path);
+            }
             let applied =
                 with_controller(|ctrl| ctrl.apply_link_preview_result(res).unwrap_or(false))
                     .unwrap_or(false);
             if applied {
+                changed = true;
+            }
+        }
+
+        // Apply any completed legacy <=320px -> 640px Retina thumbnail upgrades
+        if let Some(ref rx) = thumb_upgrade_rx {
+            while let Ok(upgraded) = rx.try_recv() {
+                if let Some(ref old) = upgraded.old_thumb_path {
+                    evict_thumbnail_cache(old);
+                }
+                evict_thumbnail_cache(&upgraded.new_thumb_path);
+                with_controller(|ctrl| {
+                    let _ = ctrl.history.update_clip_link_metadata(
+                        &upgraded.clip_id,
+                        None,
+                        None,
+                        Some(&upgraded.new_thumb_path),
+                        None,
+                    );
+                    let _ = ctrl.refresh_visible_clips();
+                });
                 changed = true;
             }
         }
@@ -522,7 +560,8 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
 
     install_controller(controller);
 
-    // On startup, backfill up to 8 recent un-enriched public HTTPS link clips so existing links upgrade to rich cards
+    // On startup, backfill up to 16 recent public HTTPS link clips missing an OG thumbnail
+    // (even if link_title was previously populated without an OG image).
     if fetch_links_on_boot {
         let backfill: Vec<LinkFetchJob> = with_controller(|ctrl| {
             let filter = ClipFilter {
@@ -530,10 +569,10 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
                 ..ClipFilter::default()
             };
             ctrl.history
-                .search_clips("", &filter, 32)
+                .search_clips("", &filter, 64)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|c| c.link_title.is_none() && c.thumb_path.is_none())
+                .filter(|c| c.thumb_path.is_none())
                 .filter_map(|c| {
                     let url = c.clip.text_content?.trim().to_string();
                     if is_safe_public_preview_url(&url) {
@@ -546,18 +585,102 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
                         None
                     }
                 })
-                .take(8)
+                .take(16)
                 .collect()
         })
         .unwrap_or_default();
         fetcher.enqueue_all(backfill);
     }
 
+    // One-shot startup pass: transparently upgrade recent Image clips with missing or
+    // legacy <=320px thumbnails to 640px Retina area-averaged PNGs on a background thread
+    // that exits immediately upon completion (0% idle CPU).
+    let thumb_upgrade_rx = {
+        let (blobs_opt, jobs) = with_controller(|ctrl| {
+            let filter = ClipFilter {
+                kind: Some(ClipKind::Image),
+                ..ClipFilter::default()
+            };
+            let jobs: Vec<(String, String, String, Option<String>)> = ctrl
+                .history
+                .search_clips("", &filter, 32)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|stored| {
+                    let raw_path = stored
+                        .raw_blob_path
+                        .as_deref()
+                        .or(stored.blob_path.as_deref())?;
+                    if !Path::new(raw_path).is_file() {
+                        return None;
+                    }
+                    let needs_upgrade = match stored.thumb_path.as_deref() {
+                        None => true,
+                        Some(tp) => {
+                            let p = Path::new(tp);
+                            !p.is_file() || glaze_storage::thumbnail_is_low_res(p)
+                        }
+                    };
+                    if needs_upgrade {
+                        Some((
+                            stored.clip.id,
+                            stored.clip.content_hash,
+                            raw_path.to_string(),
+                            stored.thumb_path,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (Some(ctrl.blobs.clone()), jobs)
+        })
+        .unwrap_or((None, Vec::new()));
+
+        if let (Some(blobs), false) = (blobs_opt, jobs.is_empty()) {
+            let (tx, rx) = mpsc::channel::<ThumbUpgradeResult>();
+            let _ = thread::Builder::new()
+                .name("glaze-thumb-upgrade".to_string())
+                .spawn(move || {
+                    for (clip_id, content_hash, raw_path, old_thumb_path) in jobs {
+                        let Ok(raw_bytes) = std::fs::read(&raw_path) else {
+                            continue;
+                        };
+                        let old_dims = old_thumb_path
+                            .as_deref()
+                            .and_then(|tp| glaze_storage::read_png_dimensions(Path::new(tp)));
+                        if let Ok((upgraded_path, tw, th)) =
+                            blobs.ensure_retina_thumbnail_png(&content_hash, &raw_bytes)
+                        {
+                            let new_thumb_path = upgraded_path.to_string_lossy().into_owned();
+                            let changed_path =
+                                old_thumb_path.as_deref() != Some(new_thumb_path.as_str());
+                            let changed_dims = old_dims != Some((tw, th));
+                            if (changed_path || changed_dims)
+                                && tx
+                                    .send(ThumbUpgradeResult {
+                                        clip_id,
+                                        old_thumb_path,
+                                        new_thumb_path,
+                                    })
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            Some(rx)
+        } else {
+            None
+        }
+    };
+
     let (_status_item, _menu_target) = build_status_item(mtm);
     install_panel_ui(mtm, dark_mode);
     register_global_hotkey();
     let (_global_click, _global_flags, _local_key) = install_event_monitors();
-    let _poll_timer = start_clipboard_timer(fetcher);
+    let _poll_timer = start_clipboard_timer(fetcher, thumb_upgrade_rx);
 
     app.run();
     Ok(())

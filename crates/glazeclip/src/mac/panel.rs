@@ -36,7 +36,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGColorSpace, CGContext, CGGradient, CGGradientDrawingOptions, CGMutablePath,
+    CGColorSpace, CGContext, CGGradient, CGGradientDrawingOptions, CGInterpolationQuality,
+    CGMutablePath,
 };
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint,
@@ -59,7 +60,7 @@ use crate::mac::icons::{
 use crate::mac::settings_window::{open_settings_window, refresh_settings_window};
 
 pub const PANEL_WIDTH: f64 = 720.0;
-pub const PANEL_HEIGHT: f64 = 296.0;
+pub const PANEL_HEIGHT: f64 = 266.0;
 const CHROME_H_HORIZ: CGFloat = 46.0;
 const CHROME_H_VERT: CGFloat = 76.0;
 const CARD_GAP: CGFloat = 12.0;
@@ -74,7 +75,8 @@ const SEARCH_CAPSULE_H: CGFloat = 28.0;
 const CMD_BADGE_STAGGER_SECS: f32 = 0.015; // 15ms per card (0..9)
 const CMD_BADGE_MIN_SCALE: f64 = 0.88;
 const SHIMMER_DURATION_MS: f32 = 260.0;
-const TOAST_HOLD_MS: f32 = 1400.0;
+const BORDER_PULSE_DURATION_MS: f32 = 420.0;
+const TOAST_HOLD_MS: f32 = 1100.0;
 const SCROLLBAR_HOLD_MS: f32 = 650.0;
 const DISCRETE_WHEEL_RELEASE_MS: f32 = 90.0;
 
@@ -104,7 +106,6 @@ enum ChromeAction {
     ToggleFrameStyle,
     OpenSettings,
     SaveSecretToVault,
-    CleanCardUrl(usize),
     OpenCardMenu(usize, CGRect),
     SelectAndPasteCard(usize),
     PasteNextQueue,
@@ -122,6 +123,8 @@ struct JoyfulFeedbackState {
     press_rebound_ms: f32,
     shimmer_elapsed_ms: f32,
     shimmer_active: bool,
+    border_pulse_elapsed_ms: f32,
+    border_pulse_active: bool,
     toast_t: SpringState,
     toast_check_progress: f32,
     toast_hold_ms: f32,
@@ -136,6 +139,8 @@ impl Default for JoyfulFeedbackState {
             press_rebound_ms: 0.0,
             shimmer_elapsed_ms: 0.0,
             shimmer_active: false,
+            border_pulse_elapsed_ms: 0.0,
+            border_pulse_active: false,
             toast_t: SpringState::new(0.0),
             toast_check_progress: 0.0,
             toast_hold_ms: 0.0,
@@ -204,6 +209,7 @@ thread_local! {
     // Main-thread icon & thumbnail caches
     static APP_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::new(HashMap::new());
     static THUMB_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::new(HashMap::new());
+    static THUMB_LOW_RES_CACHE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static FILE_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::new(HashMap::new());
 }
 
@@ -257,11 +263,13 @@ fn perform_haptic_tap() {
     );
 }
 
-/// Triggers joyful copy/paste/action feedback:
+/// Triggers joyful copy/paste/action feedback (ADR-035):
 /// - Trackpad haptic tap (when `haptics_enabled == true`)
 /// - Card press compression (`1.0 -> 0.975 -> 1.0`, `SpringConfig::BOUNCY_JOY`)
 /// - `260ms` diagonal cyan-violet prism shimmer sweep across the card
-/// - Animated Liquid Glass Checkmark pill toast with `1400ms` auto-dismiss
+/// - `420ms` cyan-to-violet accent border pulse on the card
+/// - Inside-Card Prism Glass Pill Stamp (or compact chrome-bar pill when `card_idx` is `None`)
+///   springing in (`SNAPPY`, `0.88 -> 1.0`), holding `1100ms`, then fading cleanly
 pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
     perform_haptic_tap();
     let rm = effective_reduce_motion();
@@ -278,8 +286,10 @@ pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
     MOTION.with(|m| {
         let mut st = m.borrow_mut();
         let cel = &mut st.celebration;
-        if let Some(idx) = card_idx {
-            cel.card_idx = Some(idx);
+        cel.card_idx = card_idx;
+        if card_idx.is_some() {
+            cel.border_pulse_elapsed_ms = 0.0;
+            cel.border_pulse_active = true;
             if !rm {
                 cel.press_scale.set_target(0.975);
                 cel.press_rebound_ms = 85.0;
@@ -290,6 +300,11 @@ pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
                 cel.press_rebound_ms = 0.0;
                 cel.shimmer_active = false;
             }
+        } else {
+            cel.press_scale = SpringState::new(1.0);
+            cel.press_rebound_ms = 0.0;
+            cel.shimmer_active = false;
+            cel.border_pulse_active = false;
         }
         cel.toast_text = toast_label;
         cel.toast_t.set_target(1.0);
@@ -398,10 +413,10 @@ fn step_all_animations() -> bool {
             any_moving |= scroll_moving;
         }
 
-        // 3. Auto-hiding capsule scrollbar alpha
+        // 3. Auto-hiding capsule scrollbar alpha (fades cleanly to 0% after 650ms idle)
         if st.scrollbar_hold_ms > 0.0 {
             st.scrollbar_hold_ms = (st.scrollbar_hold_ms - dt_ms).max(0.0);
-            if st.scrollbar_hold_ms <= 0.0 && HOVER_CARD_IDX.get().is_none() {
+            if st.scrollbar_hold_ms <= 0.0 {
                 st.scrollbar_alpha.set_target(0.0);
             }
             any_moving = true;
@@ -493,6 +508,16 @@ fn step_all_animations() -> bool {
                 }
             }
 
+            if cel.border_pulse_active {
+                cel.border_pulse_elapsed_ms += dt_ms;
+                needs_repaint = true;
+                if cel.border_pulse_elapsed_ms >= BORDER_PULSE_DURATION_MS {
+                    cel.border_pulse_active = false;
+                } else {
+                    any_moving = true;
+                }
+            }
+
             if cel.toast_hold_ms > 0.0 {
                 cel.toast_hold_ms = (cel.toast_hold_ms - dt_ms).max(0.0);
                 if cel.toast_hold_ms <= 0.0 {
@@ -500,13 +525,8 @@ fn step_all_animations() -> bool {
                 }
                 any_moving = true;
             }
-            let toast_cfg = if cel.toast_t.target > 0.5 {
-                SpringConfig::STANDARD
-            } else {
-                SpringConfig::SNAPPY
-            };
             let prev_tt = cel.toast_t.value;
-            let tt_moving = cel.toast_t.step(dt, toast_cfg, false);
+            let tt_moving = cel.toast_t.step(dt, SpringConfig::SNAPPY, false);
             if cel.toast_t.target > 0.5 && cel.toast_check_progress < 1.0 {
                 cel.toast_check_progress = if rm {
                     1.0
@@ -523,6 +543,7 @@ fn step_all_animations() -> bool {
             if cel.toast_t.target <= 0.01 && cel.toast_t.value <= 0.01 && !cel.toast_text.is_empty()
             {
                 cel.toast_text.clear();
+                cel.card_idx = None;
                 clear_toast = true;
                 needs_repaint = true;
             }
@@ -587,6 +608,16 @@ fn interpolated_panel_frame(
     )
 }
 
+/// Returns the zero-waste horizontal dock height for `density` (ADR-034):
+/// `CHROME_H_HORIZ (46pt)` + `4pt` gap + card height + `12pt` symmetric bottom margin.
+pub const fn tight_horizontal_panel_height(density: ShelfDensity) -> f64 {
+    match density {
+        ShelfDensity::Compact => 230.0,
+        ShelfDensity::Comfortable => PANEL_HEIGHT, // 266.0
+        ShelfDensity::Spacious => 306.0,
+    }
+}
+
 /// Computes the exact 4-edge panel `NSRect` on the active screen.
 ///
 /// - When `dock_margin == 0.0` (default `Glass` & flush-docked themes):
@@ -612,7 +643,7 @@ pub fn compute_panel_frame(
     if margin <= 0.0 {
         match edge {
             PanelEdge::Bottom => {
-                let h = f64::from(density.horizontal_panel_height());
+                let h = tight_horizontal_panel_height(density);
                 let w = full.size.width.max(480.0);
                 NSRect::new(
                     NSPoint::new(full.origin.x, full.origin.y),
@@ -620,7 +651,7 @@ pub fn compute_panel_frame(
                 )
             }
             PanelEdge::Top => {
-                let h = f64::from(density.horizontal_panel_height());
+                let h = tight_horizontal_panel_height(density);
                 let w = full.size.width.max(480.0);
                 NSRect::new(
                     NSPoint::new(full.origin.x, vis.origin.y + vis.size.height - h),
@@ -649,7 +680,7 @@ pub fn compute_panel_frame(
     } else {
         match edge {
             PanelEdge::Bottom => {
-                let h = f64::from(density.horizontal_panel_height());
+                let h = tight_horizontal_panel_height(density);
                 let w = (vis.size.width - margin * 2.0).max(480.0);
                 NSRect::new(
                     NSPoint::new(vis.origin.x + margin, vis.origin.y + margin),
@@ -657,7 +688,7 @@ pub fn compute_panel_frame(
                 )
             }
             PanelEdge::Top => {
-                let h = f64::from(density.horizontal_panel_height());
+                let h = tight_horizontal_panel_height(density);
                 let w = (vis.size.width - margin * 2.0).max(480.0);
                 NSRect::new(
                     NSPoint::new(
@@ -2129,6 +2160,7 @@ fn build_card_action_menu(
         let clip = ctrl.visible_clips.get(idx)?;
         let in_queue = ctrl.queue_position(&clip.clip.id).is_some();
         let has_text = clip.clip.text_content.is_some();
+        let is_link = clip.clip.kind == ClipKind::Link;
         let collections: Vec<(String, String)> = ctrl
             .collections
             .iter()
@@ -2142,11 +2174,11 @@ fn build_card_action_menu(
                 )
             })
             .collect();
-        Some((clip.clip.pinned, in_queue, has_text, collections))
+        Some((clip.clip.pinned, in_queue, has_text, is_link, collections))
     })
     .flatten()?;
 
-    let (is_pinned, in_queue, has_text, collections) = info;
+    let (is_pinned, in_queue, has_text, is_link, collections) = info;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Card"));
     let icon_sz = 15.0;
 
@@ -2189,6 +2221,15 @@ fn build_card_action_menu(
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
         GlazeIcon::PlainText,
     ));
+    if is_link {
+        menu.addItem(&make_item(
+            "Copy Clean URL",
+            Some(sel!(ctxTransformStripUrl:)),
+            "",
+            NSEventModifierFlags::empty(),
+            GlazeIcon::Link,
+        ));
+    }
     menu.addItem(&make_item(
         "Paste",
         Some(sel!(ctxPaste:)),
@@ -2662,7 +2703,6 @@ impl CardStripView {
                     match b.action {
                         ChromeAction::SelectAndPasteCard(idx)
                         | ChromeAction::OpenCardMenu(idx, _)
-                        | ChromeAction::CleanCardUrl(idx)
                             if card_idx.is_none() =>
                         {
                             card_idx = Some(idx);
@@ -2674,12 +2714,14 @@ impl CardStripView {
             (hit_idx, card_idx)
         });
 
-        // Show subtle capsule scrollbar when hovering the scrollable card strip
-        if hovered_card.is_some() {
+        let prev_card = HOVER_CARD_IDX.get();
+        // Briefly reveal the auto-hiding capsule scrollbar when entering the card strip
+        if hovered_card.is_some() && prev_card.is_none() {
             let needs_wake = MOTION.with(|m| {
                 let mut st = m.borrow_mut();
-                if st.scroll.max_scroll > 2.0 && st.scrollbar_alpha.target < 0.5 {
+                if st.scroll.max_scroll > 2.0 {
                     st.scrollbar_alpha.set_target(1.0);
+                    st.scrollbar_hold_ms = SCROLLBAR_HOLD_MS;
                     return true;
                 }
                 false
@@ -2816,16 +2858,6 @@ impl CardStripView {
                 trigger_copy_feedback(None, toast.as_deref());
                 self.setNeedsDisplay(true);
             }
-            ChromeAction::CleanCardUrl(idx) => {
-                let toast = with_controller(|ctrl| {
-                    ctrl.selected_index = idx;
-                    let _ = ctrl.strip_selected_url();
-                    ctrl.toast_message.clone()
-                })
-                .flatten();
-                trigger_copy_feedback(Some(idx), toast.as_deref());
-                self.setNeedsDisplay(true);
-            }
             ChromeAction::PasteNextQueue => {
                 let backend = glaze_clipboard::native_backend();
                 let res = with_controller(|ctrl| {
@@ -2923,8 +2955,7 @@ impl CardStripView {
                             return Some(RightTarget::Pinboard(col_id.clone()));
                         }
                         ChromeAction::SelectAndPasteCard(idx)
-                        | ChromeAction::OpenCardMenu(idx, _)
-                        | ChromeAction::CleanCardUrl(idx) => {
+                        | ChromeAction::OpenCardMenu(idx, _) => {
                             return Some(RightTarget::Card(*idx));
                         }
                         _ => {}
@@ -2995,6 +3026,8 @@ impl CardStripView {
                 st.celebration.press_scale.value as f64,
                 st.celebration.shimmer_active,
                 st.celebration.shimmer_elapsed_ms,
+                st.celebration.border_pulse_active,
+                st.celebration.border_pulse_elapsed_ms,
                 st.celebration.toast_t.value.clamp(0.0, 1.0) as f64,
                 st.celebration.toast_check_progress as f64,
                 st.celebration.toast_text.clone(),
@@ -3010,6 +3043,8 @@ impl CardStripView {
             cel_press_scale,
             cel_shimmer_active,
             cel_shimmer_ms,
+            cel_border_pulse_active,
+            cel_border_pulse_ms,
             toast_t,
             toast_check_p,
             toast_text,
@@ -3083,7 +3118,24 @@ impl CardStripView {
                 ),
             }
 
-            // 1. Borderless Vector Chrome Toolbar + Morphing Search Capsule + Paste Queue Pill
+            // Global feedback (cel_card_idx == None) renders inside the chrome bar (ADR-035)
+            let global_toast: Option<(&str, f64, f64)> = if cel_card_idx.is_none() {
+                if toast_t > 0.01 && !toast_text.is_empty() {
+                    Some((toast_text.as_str(), toast_t, toast_check_p))
+                } else if let Some(ref fallback) = ctrl.toast_message {
+                    if fallback.is_empty() {
+                        None
+                    } else {
+                        Some((fallback.as_str(), 1.0, 1.0))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // 1. Borderless Vector Chrome Toolbar + Morphing Search Capsule + Paste Queue Pill + Global Feedback Pill
             paint_chrome_bar(
                 &cg_ctx,
                 ctrl,
@@ -3093,6 +3145,8 @@ impl CardStripView {
                 hover_pt,
                 search_t,
                 search_opacity,
+                global_toast,
+                rm,
             );
 
             let mut content_top = chrome_h + 4.0;
@@ -3159,16 +3213,6 @@ impl CardStripView {
                     NSTextAlignment::Left,
                     rgba_to_nscolor(palette.text_muted.to_f32_array()),
                 );
-                paint_toast(
-                    &cg_ctx,
-                    ctrl,
-                    &palette,
-                    bounds.size,
-                    toast_t,
-                    toast_check_p,
-                    &toast_text,
-                    rm,
-                );
                 return;
             }
 
@@ -3189,9 +3233,9 @@ impl CardStripView {
             CGContext::clip_to_rect(Some(&cg_ctx), strip_clip);
 
             if is_horiz {
-                let (cw, ch) = density.horizontal_card_size();
+                let (cw, _) = density.horizontal_card_size();
                 let cw = f64::from(cw);
-                let ch = f64::from(ch).min((bounds.size.height - content_top - 12.0).max(120.0));
+                let ch = (bounds.size.height - content_top - 12.0).max(120.0);
                 let mut x = 14.0 - scroll;
 
                 for (idx, stored) in ctrl.visible_clips.iter().enumerate() {
@@ -3223,6 +3267,19 @@ impl CardStripView {
                     } else {
                         None
                     };
+                    let border_pulse_t = if cel_card_idx == Some(idx) && cel_border_pulse_active {
+                        Some(
+                            (cel_border_pulse_ms / BORDER_PULSE_DURATION_MS).clamp(0.0, 1.0) as f64,
+                        )
+                    } else {
+                        None
+                    };
+                    let card_stamp =
+                        if cel_card_idx == Some(idx) && toast_t > 0.01 && !toast_text.is_empty() {
+                            Some((toast_text.as_str(), toast_t, toast_check_p))
+                        } else {
+                            None
+                        };
                     paint_card(
                         &cg_ctx,
                         card_rect,
@@ -3237,6 +3294,8 @@ impl CardStripView {
                         q_pos,
                         press_s,
                         shimmer_t,
+                        border_pulse_t,
+                        card_stamp,
                         rm,
                     );
                     x += cw + CARD_GAP;
@@ -3275,6 +3334,19 @@ impl CardStripView {
                     } else {
                         None
                     };
+                    let border_pulse_t = if cel_card_idx == Some(idx) && cel_border_pulse_active {
+                        Some(
+                            (cel_border_pulse_ms / BORDER_PULSE_DURATION_MS).clamp(0.0, 1.0) as f64,
+                        )
+                    } else {
+                        None
+                    };
+                    let card_stamp =
+                        if cel_card_idx == Some(idx) && toast_t > 0.01 && !toast_text.is_empty() {
+                            Some((toast_text.as_str(), toast_t, toast_check_p))
+                        } else {
+                            None
+                        };
                     paint_card(
                         &cg_ctx,
                         card_rect,
@@ -3289,6 +3361,8 @@ impl CardStripView {
                         q_pos,
                         press_s,
                         shimmer_t,
+                        border_pulse_t,
+                        card_stamp,
                         rm,
                     );
                     y += ch + CARD_GAP;
@@ -3300,7 +3374,7 @@ impl CardStripView {
 
             CGContext::restore_g_state(Some(&cg_ctx));
 
-            // 6. Auto-hiding 3pt capsule scrollbar thumb (`ScrollPhysics::thumb_fraction`)
+            // 6. Auto-hiding 3pt capsule scrollbar thumb tucked into the 12pt bottom gutter (ADR-034)
             paint_capsule_scrollbar(
                 &cg_ctx,
                 bounds.size,
@@ -3311,18 +3385,6 @@ impl CardStripView {
                 content_len,
                 scrollbar_alpha,
                 palette.is_light,
-            );
-
-            // 7. Animated Liquid Glass Checkmark pill toast
-            paint_toast(
-                &cg_ctx,
-                ctrl,
-                &palette,
-                bounds.size,
-                toast_t,
-                toast_check_p,
-                &toast_text,
-                rm,
             );
         });
     }
@@ -3480,6 +3542,8 @@ fn paint_chrome_bar(
     hover_pt: Option<NSPoint>,
     search_t: f64,
     search_opacity: f64,
+    global_toast: Option<(&str, f64, f64)>,
+    reduce_motion: bool,
 ) {
     let width = size.width;
     let is_horiz = edge.is_horizontal();
@@ -3896,6 +3960,86 @@ fn paint_chrome_bar(
         );
         register_hit(srch_r, ChromeAction::ToggleSearch);
     }
+
+    // 7. Compact Global Feedback Frosted Pill inside the chrome bar (just left of search trigger, ADR-035)
+    if let Some((msg, alpha, check_p)) = global_toast {
+        if alpha > 0.01 && !msg.is_empty() {
+            let search_left_x = if search_morphing {
+                cap_rect.origin.x
+            } else {
+                rx
+            };
+            let pill_h = 24.0;
+            let max_pill_w = if is_horiz {
+                (search_left_x - 24.0).clamp(80.0, 230.0)
+            } else {
+                (width - 28.0).clamp(80.0, 220.0)
+            };
+            let pill_w = (msg.chars().count() as f64 * 6.2 + 34.0).clamp(76.0, max_pill_w);
+            let pill_x = if is_horiz {
+                (search_left_x - pill_w - 8.0).max(14.0)
+            } else {
+                (width - pill_w - 14.0).max(14.0)
+            };
+            let pill_y = if is_horiz { ly + 2.0 } else { 9.0 };
+            let pill_r = CGRect::new(CGPoint::new(pill_x, pill_y), CGSize::new(pill_w, pill_h));
+            let scale = if reduce_motion {
+                1.0
+            } else {
+                0.92 + 0.08 * alpha
+            };
+
+            CGContext::save_g_state(Some(ctx));
+            if !reduce_motion && (scale - 1.0).abs() > 0.001 {
+                let cx = pill_r.origin.x + pill_w * 0.5;
+                let cy = pill_r.origin.y + pill_h * 0.5;
+                CGContext::translate_ctm(Some(ctx), cx, cy);
+                CGContext::scale_ctm(Some(ctx), scale, scale);
+                CGContext::translate_ctm(Some(ctx), -cx, -cy);
+            }
+            let bg = if palette.is_light {
+                (0.10, 0.12, 0.16, 0.88 * alpha)
+            } else {
+                (0.11, 0.13, 0.19, 0.90 * alpha)
+            };
+            fill_rounded_rect(ctx, pill_r, pill_h * 0.5, bg);
+            stroke_rounded_rect(
+                ctx,
+                pill_r,
+                pill_h * 0.5,
+                (0.72, 0.90, 1.0, 0.30 * alpha),
+                1.0,
+            );
+
+            let badge_r = CGRect::new(
+                CGPoint::new(pill_r.origin.x + 5.0, pill_r.origin.y + 4.5),
+                CGSize::new(15.0, 15.0),
+            );
+            fill_rounded_rect(ctx, badge_r, 7.5, (0.188, 0.820, 0.345, alpha));
+            draw_animated_checkmark(
+                ctx,
+                CGRect::new(
+                    CGPoint::new(badge_r.origin.x + 2.5, badge_r.origin.y + 2.5),
+                    CGSize::new(10.0, 10.0),
+                ),
+                check_p,
+                (1.0, 1.0, 1.0, alpha),
+            );
+            draw_text_styled(
+                msg,
+                NSRect::new(
+                    NSPoint::new(pill_r.origin.x + 24.0, pill_r.origin.y + 5.0),
+                    NSSize::new((pill_w - 32.0).max(20.0), 14.0),
+                ),
+                10.8,
+                true,
+                false,
+                NSTextAlignment::Left,
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha),
+            );
+            CGContext::restore_g_state(Some(ctx));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3913,6 +4057,8 @@ fn paint_card(
     queue_pos: Option<usize>,
     press_scale: f64,
     shimmer_t: Option<f32>,
+    border_pulse_t: Option<f64>,
+    card_stamp: Option<(&str, f64, f64)>,
     reduce_motion: bool,
 ) {
     let scaled = (press_scale - 1.0).abs() > 0.0005 && !reduce_motion;
@@ -3981,13 +4127,12 @@ fn paint_card(
         ),
     );
 
-    // Base card hit box first (so bottom-right Gear & Clean URL buttons on top win hit-testing)
+    // Base card hit box first (so bottom-right Gear button on top wins hit-testing)
     register_hit(rect, ChromeAction::SelectAndPasteCard(idx));
 
     let text_primary = rgba_to_nscolor(palette.text_primary.to_f32_array());
     let text_muted = rgba_to_nscolor(palette.text_muted.to_f32_array());
     let blue = active_blue(palette.is_light);
-    let blue_ns = NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, blue.3);
 
     // --- 1:1 Clean Card Header: ONLY 20×20 real OS app icon on left (+ optional Q{pos} & dynamic ⌘N pill) + tabular timestamp on right ---
     let hx = rect.origin.x + CARD_PADDING;
@@ -4114,30 +4259,37 @@ fn paint_card(
 
     match stored.clip.kind {
         ClipKind::Image => {
-            let img_rect = CGRect::new(CGPoint::new(hx, body_y), CGSize::new(body_w, body_h));
-            let path = stored
-                .thumb_path
-                .as_deref()
-                .or(stored.raw_blob_path.as_deref())
-                .or(stored.blob_path.as_deref());
-            if let Some(img) = path.and_then(cached_thumbnail) {
+            let container = CGRect::new(CGPoint::new(hx, body_y), CGSize::new(body_w, body_h));
+            if let Some(img) = resolve_best_image_path(stored).and_then(cached_thumbnail) {
+                let ns_sz = img.size();
+                let (img_w, img_h) = if ns_sz.width > 0.0 && ns_sz.height > 0.0 {
+                    (ns_sz.width, ns_sz.height)
+                } else if let (Some(w), Some(h)) =
+                    (stored.clip.image_width, stored.clip.image_height)
+                {
+                    (f64::from(w), f64::from(h))
+                } else {
+                    (body_w, body_h)
+                };
+                let fit_rect = compute_aspect_fit_rect(img_w, img_h, container);
                 CGContext::save_g_state(Some(ctx));
-                let clip_path = rounded_rect_path(img_rect, inner_r);
+                CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
+                let clip_path = rounded_rect_path(fit_rect, 8.0);
                 CGContext::add_path(Some(ctx), Some(&clip_path));
                 CGContext::clip(Some(ctx));
                 draw_nsimage(
                     &img,
                     NSRect::new(
-                        NSPoint::new(img_rect.origin.x, img_rect.origin.y),
-                        NSSize::new(img_rect.size.width, img_rect.size.height),
+                        NSPoint::new(fit_rect.origin.x, fit_rect.origin.y),
+                        NSSize::new(fit_rect.size.width, fit_rect.size.height),
                     ),
                 );
                 CGContext::restore_g_state(Some(ctx));
                 let ib = palette.image_inner_border.to_f32_array();
                 stroke_rounded_rect(
                     ctx,
-                    img_rect,
-                    inner_r,
+                    fit_rect,
+                    8.0,
                     (
                         f64::from(ib[0]),
                         f64::from(ib[1]),
@@ -4234,41 +4386,53 @@ fn paint_card(
         }
         ClipKind::Link => {
             let og_img = stored.thumb_path.as_deref().and_then(cached_thumbnail);
-            let has_rich = og_img.is_some() || stored.link_title.is_some();
+            let url_display = stored
+                .clip
+                .text_content
+                .as_deref()
+                .unwrap_or(&stored.clip.preview);
 
-            if has_rich {
-                let mut ly = body_y;
-                if let Some(img) = og_img {
-                    let og_h = (body_h * 0.54).clamp(44.0, 82.0);
-                    let og_rect = CGRect::new(CGPoint::new(hx, ly), CGSize::new(body_w, og_h));
-                    CGContext::save_g_state(Some(ctx));
-                    let clip_path = rounded_rect_path(og_rect, 8.0);
-                    CGContext::add_path(Some(ctx), Some(&clip_path));
-                    CGContext::clip(Some(ctx));
-                    draw_nsimage(
-                        &img,
-                        NSRect::new(
-                            NSPoint::new(og_rect.origin.x, og_rect.origin.y),
-                            NSSize::new(og_rect.size.width, og_rect.size.height),
-                        ),
-                    );
-                    CGContext::restore_g_state(Some(ctx));
-                    let ib = palette.image_inner_border.to_f32_array();
-                    stroke_rounded_rect(
-                        ctx,
-                        og_rect,
-                        8.0,
-                        (
-                            f64::from(ib[0]),
-                            f64::from(ib[1]),
-                            f64::from(ib[2]),
-                            f64::from(ib[3]),
-                        ),
-                        1.0,
-                    );
-                    ly += og_h + 6.0;
-                }
+            if let Some(img) = og_img {
+                let og_h = (body_h * 0.56).clamp(54.0, 90.0);
+                let og_rect = CGRect::new(CGPoint::new(hx, body_y), CGSize::new(body_w, og_h));
+                let ns_sz = img.size();
+                let from_rect = compute_aspect_fill_source_rect(
+                    ns_sz.width,
+                    ns_sz.height,
+                    og_rect.size.width,
+                    og_rect.size.height,
+                );
+                CGContext::save_g_state(Some(ctx));
+                CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
+                let clip_path = rounded_rect_path(og_rect, 8.0);
+                CGContext::add_path(Some(ctx), Some(&clip_path));
+                CGContext::clip(Some(ctx));
+                // Crisp light backing so transparent OG cards (e.g. GitHub) pop cleanly
+                fill_rect(ctx, og_rect, (1.0, 1.0, 1.0, 0.96));
+                draw_nsimage_cropped(
+                    &img,
+                    NSRect::new(
+                        NSPoint::new(og_rect.origin.x, og_rect.origin.y),
+                        NSSize::new(og_rect.size.width, og_rect.size.height),
+                    ),
+                    from_rect,
+                );
+                CGContext::restore_g_state(Some(ctx));
+                let ib = palette.image_inner_border.to_f32_array();
+                stroke_rounded_rect(
+                    ctx,
+                    og_rect,
+                    8.0,
+                    (
+                        f64::from(ib[0]),
+                        f64::from(ib[1]),
+                        f64::from(ib[2]),
+                        f64::from(ib[3]),
+                    ),
+                    1.0,
+                );
 
+                let mut ly = body_y + og_h + 6.0;
                 let rem_h = (body_y + body_h - ly).max(20.0);
                 if let Some(ref title) = stored.link_title {
                     let title_h = (rem_h - 16.0).clamp(16.0, 32.0);
@@ -4280,11 +4444,6 @@ fn paint_card(
                     );
                     ly += title_h + 2.0;
                 }
-                let url_display = stored
-                    .clip
-                    .text_content
-                    .as_deref()
-                    .unwrap_or(&stored.clip.preview);
                 draw_text_styled(
                     url_display,
                     NSRect::new(
@@ -4297,47 +4456,30 @@ fn paint_card(
                     NSTextAlignment::Left,
                     text_muted.clone(),
                 );
-            } else {
-                // Clean plain Link card when metadata hasn't arrived yet
-                let domain = stored.clip.domain.as_deref().unwrap_or("Link");
-                draw_text_styled(
-                    domain,
-                    NSRect::new(
-                        NSPoint::new(hx, body_y),
-                        NSSize::new((body_w - 66.0).max(40.0), 17.0),
-                    ),
-                    12.0,
-                    true,
-                    false,
-                    NSTextAlignment::Left,
-                    blue_ns,
+            } else if let Some(ref title) = stored.link_title {
+                let title_h = (body_h * 0.34).clamp(24.0, 36.0);
+                draw_multiline_bold_text(
+                    title,
+                    NSRect::new(NSPoint::new(hx, body_y), NSSize::new(body_w, title_h)),
+                    11.8,
+                    text_primary,
                 );
-                let clean_rect = CGRect::new(
-                    CGPoint::new(hx + body_w - 62.0, body_y - 1.0),
-                    CGSize::new(62.0, 18.0),
-                );
-                fill_rounded_rect(ctx, clean_rect, 5.0, (blue.0, blue.1, blue.2, 0.16));
-                draw_text_styled(
-                    "Clean URL",
-                    NSRect::new(
-                        NSPoint::new(clean_rect.origin.x + 4.0, clean_rect.origin.y + 2.0),
-                        NSSize::new(54.0, 14.0),
-                    ),
-                    9.5,
-                    true,
-                    false,
-                    NSTextAlignment::Center,
-                    NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, 1.0),
-                );
-                register_hit(clean_rect, ChromeAction::CleanCardUrl(idx));
-
+                let url_y = body_y + title_h + 4.0;
                 draw_multiline_text(
-                    &stored.clip.preview,
+                    url_display,
                     NSRect::new(
-                        NSPoint::new(hx, body_y + 21.0),
-                        NSSize::new(body_w, (body_h - 21.0).max(20.0)),
+                        NSPoint::new(hx, url_y),
+                        NSSize::new(body_w, (body_y + body_h - url_y).max(16.0)),
                     ),
-                    11.5,
+                    10.5,
+                    text_muted.clone(),
+                );
+            } else {
+                // Clean PastePal-style plain URL card (2-3 lines in primary text, zero noisy chrome)
+                draw_multiline_text(
+                    url_display,
+                    NSRect::new(NSPoint::new(hx, body_y), NSSize::new(body_w, body_h)),
+                    12.0,
                     text_primary,
                 );
             }
@@ -4381,6 +4523,7 @@ fn paint_card(
         if let Some(fav_img) = stored.favicon_path.as_deref().and_then(cached_thumbnail) {
             let fav_r = CGRect::new(CGPoint::new(hx, footer_y + 1.5), CGSize::new(14.0, 14.0));
             CGContext::save_g_state(Some(ctx));
+            CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
             let clip_p = rounded_rect_path(fav_r, 3.0);
             CGContext::add_path(Some(ctx), Some(&clip_p));
             CGContext::clip(Some(ctx));
@@ -4396,7 +4539,9 @@ fn paint_card(
         }
     }
     if !drew_favicon {
-        let icon_color = if stored.clip.kind == ClipKind::Link {
+        let link_is_rich = stored.clip.kind == ClipKind::Link
+            && (stored.thumb_path.is_some() || stored.link_title.is_some());
+        let icon_color = if link_is_rich {
             blue
         } else {
             let muted_arr = palette.text_muted.to_f32_array();
@@ -4450,14 +4595,148 @@ fn paint_card(
         register_hit(gear_rect, ChromeAction::OpenCardMenu(idx, gear_rect));
     }
 
+    // 420ms cyan-to-prism-violet accent border pulse on copied/pasted card (ADR-035)
+    if let Some(pulse_t) = border_pulse_t {
+        paint_border_pulse(ctx, rect, radius, pulse_t, reduce_motion);
+    }
+
     // 260ms diagonal cyan-violet prism shimmer sweep clipped to the card rounded rect
     if let Some(raw_t) = shimmer_t {
         paint_prism_shimmer(ctx, rect, radius, raw_t, palette.is_light);
     }
 
+    // Inside-Card Prism Glass Pill Stamp at lower-center (ADR-035)
+    if let Some((label, alpha, check_p)) = card_stamp {
+        paint_inside_card_stamp(ctx, rect, label, alpha, check_p, reduce_motion);
+    }
+
     if scaled {
         CGContext::restore_g_state(Some(ctx));
     }
+}
+
+/// Paints a `420ms` cyan-to-prism-violet accent border pulse decaying smoothly around the card.
+fn paint_border_pulse(
+    ctx: &CGContext,
+    rect: CGRect,
+    radius: CGFloat,
+    raw_t: f64,
+    reduce_motion: bool,
+) {
+    let t = raw_t.clamp(0.0, 1.0);
+    let intensity = (1.0 - t).powf(1.5).clamp(0.0, 1.0);
+    if intensity <= 0.01 {
+        return;
+    }
+    // Smoothly transition from Prism Cyan (#06B6D4) -> Prism Violet (#8B5CF6)
+    let r = 0.024 + (0.545 - 0.024) * t;
+    let g = 0.714 + (0.361 - 0.714) * t;
+    let b = 0.831 + (0.965 - 0.831) * t;
+
+    if !reduce_motion {
+        let glow_rect = CGRect::new(
+            CGPoint::new(rect.origin.x - 1.0, rect.origin.y - 1.0),
+            CGSize::new(rect.size.width + 2.0, rect.size.height + 2.0),
+        );
+        stroke_rounded_rect(
+            ctx,
+            glow_rect,
+            radius + 1.0,
+            (r, g, b, 0.34 * intensity),
+            3.2,
+        );
+    }
+    stroke_rounded_rect(ctx, rect, radius, (r, g, b, 0.94 * intensity), 1.8);
+}
+
+/// Paints the Inside-Card Prism Glass Pill Stamp at lower-center of the copied/pasted card
+/// (`height 26pt`, `corner_radius 13pt`, `y = card_rect.origin.y + card_rect.size.height - 48.0`,
+/// springing in `scale 0.88 -> 1.0` with progressive checkmark draw; opacity-only under `reduce_motion`).
+fn paint_inside_card_stamp(
+    ctx: &CGContext,
+    card_rect: CGRect,
+    label: &str,
+    alpha: f64,
+    check_progress: f64,
+    reduce_motion: bool,
+) {
+    if alpha <= 0.01 || label.is_empty() {
+        return;
+    }
+    let pill_h = 26.0;
+    let radius = 13.0;
+    let max_w = (card_rect.size.width - 20.0).max(84.0);
+    let pill_w = (label.chars().count() as f64 * 6.5 + 38.0).clamp(84.0, max_w);
+    let px = card_rect.origin.x + (card_rect.size.width - pill_w) * 0.5;
+    let py = card_rect.origin.y + card_rect.size.height - 48.0;
+    let pill_rect = CGRect::new(CGPoint::new(px, py), CGSize::new(pill_w, pill_h));
+
+    let scale = if reduce_motion {
+        1.0
+    } else {
+        0.88 + 0.12 * alpha
+    };
+    let cx = pill_rect.origin.x + pill_w * 0.5;
+    let cy = pill_rect.origin.y + pill_h * 0.5;
+
+    CGContext::save_g_state(Some(ctx));
+    if !reduce_motion && (scale - 1.0).abs() > 0.001 {
+        CGContext::translate_ctm(Some(ctx), cx, cy);
+        CGContext::scale_ctm(Some(ctx), scale, scale);
+        CGContext::translate_ctm(Some(ctx), -cx, -cy);
+    }
+
+    // Subtle soft drop shadow beneath pill
+    let shadow_rect = CGRect::new(
+        CGPoint::new(pill_rect.origin.x - 1.0, pill_rect.origin.y + 2.0),
+        CGSize::new(pill_w + 2.0, pill_h + 1.0),
+    );
+    fill_rounded_rect(
+        ctx,
+        shadow_rect,
+        radius + 1.0,
+        (0.0, 0.0, 0.0, 0.26 * alpha),
+    );
+
+    // Translucent frosted prism glass backing + crisp 1px specular rim highlight
+    fill_rounded_rect(ctx, pill_rect, radius, (0.09, 0.11, 0.16, 0.88 * alpha));
+    let sheen_rect = CGRect::new(
+        CGPoint::new(pill_rect.origin.x + 1.0, pill_rect.origin.y + 1.0),
+        CGSize::new(pill_w - 2.0, pill_h * 0.46),
+    );
+    fill_rounded_rect(ctx, sheen_rect, radius - 1.0, (1.0, 1.0, 1.0, 0.08 * alpha));
+    stroke_rounded_rect(ctx, pill_rect, radius, (0.72, 0.90, 1.0, 0.36 * alpha), 1.0);
+
+    // Leading emerald badge (#30D158) + progressive animated checkmark stroke draw
+    let badge_r = CGRect::new(
+        CGPoint::new(pill_rect.origin.x + 6.0, pill_rect.origin.y + 5.0),
+        CGSize::new(16.0, 16.0),
+    );
+    fill_rounded_rect(ctx, badge_r, 8.0, (0.188, 0.820, 0.345, alpha));
+    draw_animated_checkmark(
+        ctx,
+        CGRect::new(
+            CGPoint::new(badge_r.origin.x + 3.0, badge_r.origin.y + 3.0),
+            CGSize::new(10.0, 10.0),
+        ),
+        check_progress,
+        (1.0, 1.0, 1.0, alpha),
+    );
+
+    draw_text_styled(
+        label,
+        NSRect::new(
+            NSPoint::new(pill_rect.origin.x + 26.0, pill_rect.origin.y + 5.5),
+            NSSize::new((pill_w - 34.0).max(20.0), 15.0),
+        ),
+        11.2,
+        true,
+        false,
+        NSTextAlignment::Left,
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha),
+    );
+
+    CGContext::restore_g_state(Some(ctx));
 }
 
 /// Paints a `260ms` diagonal cyan-violet prism sheen sweeping left-to-right across the copied card.
@@ -4646,8 +4925,9 @@ fn paint_capsule_scrollbar(
         let thumb_x = track_x
             + (track_w - thumb_w)
                 * (f64::from(start_frac) / (1.0 - f64::from(len_frac)).max(0.001)).clamp(0.0, 1.0);
+        // Centered cleanly inside the 12pt bottom gutter (ADR-034)
         let thumb_r = CGRect::new(
-            CGPoint::new(thumb_x, size.height - thickness - 4.0),
+            CGPoint::new(thumb_x, size.height - 7.5),
             CGSize::new(thumb_w, thickness),
         );
         fill_rounded_rect(ctx, thumb_r, thickness * 0.5, color);
@@ -4664,96 +4944,6 @@ fn paint_capsule_scrollbar(
         );
         fill_rounded_rect(ctx, thumb_r, thickness * 0.5, color);
     }
-}
-
-/// Paints the floating Liquid Glass Checkmark pill toast with animated stroke checkmark draw.
-#[allow(clippy::too_many_arguments)]
-fn paint_toast(
-    ctx: &CGContext,
-    ctrl: &AppController,
-    palette: &ThemePalette,
-    size: NSSize,
-    toast_t: f64,
-    check_progress: f64,
-    animated_text: &str,
-    reduce_motion: bool,
-) {
-    let (msg, alpha, check_p) = if toast_t > 0.02 && !animated_text.is_empty() {
-        (animated_text, toast_t, check_progress)
-    } else if let Some(ref fallback) = ctrl.toast_message {
-        if fallback.is_empty() {
-            return;
-        }
-        (fallback.as_str(), 1.0, 1.0)
-    } else {
-        return;
-    };
-
-    let tw = (msg.chars().count() as f64 * 6.8 + 46.0).clamp(124.0, (size.width - 40.0).max(124.0));
-    let th = 30.0;
-    let y_shift = if reduce_motion {
-        0.0
-    } else {
-        8.0 * (1.0 - alpha)
-    };
-    let scale = if reduce_motion {
-        1.0
-    } else {
-        0.92 + 0.08 * alpha
-    };
-
-    let rect = CGRect::new(
-        CGPoint::new((size.width - tw) * 0.5, size.height - th - 10.0 + y_shift),
-        CGSize::new(tw, th),
-    );
-    let cx = rect.origin.x + tw * 0.5;
-    let cy = rect.origin.y + th * 0.5;
-
-    CGContext::save_g_state(Some(ctx));
-    if !reduce_motion && (scale - 1.0).abs() > 0.001 {
-        CGContext::translate_ctm(Some(ctx), cx, cy);
-        CGContext::scale_ctm(Some(ctx), scale, scale);
-        CGContext::translate_ctm(Some(ctx), -cx, -cy);
-    }
-
-    let bg = if palette.is_light {
-        (0.10, 0.11, 0.14, 0.90 * alpha)
-    } else {
-        (0.14, 0.16, 0.20, 0.94 * alpha)
-    };
-    fill_rounded_rect(ctx, rect, th * 0.5, bg);
-    stroke_rounded_rect(ctx, rect, th * 0.5, (1.0, 1.0, 1.0, 0.18 * alpha), 1.0);
-
-    // Leading emerald badge (#30D158) + animated stroke checkmark draw
-    let badge_r = CGRect::new(
-        CGPoint::new(rect.origin.x + 7.0, rect.origin.y + 6.0),
-        CGSize::new(18.0, 18.0),
-    );
-    fill_rounded_rect(ctx, badge_r, 9.0, (0.188, 0.820, 0.345, alpha));
-    draw_animated_checkmark(
-        ctx,
-        CGRect::new(
-            CGPoint::new(badge_r.origin.x + 3.0, badge_r.origin.y + 3.0),
-            CGSize::new(12.0, 12.0),
-        ),
-        check_p,
-        (1.0, 1.0, 1.0, alpha),
-    );
-
-    draw_text_styled(
-        msg,
-        NSRect::new(
-            NSPoint::new(rect.origin.x + 30.0, rect.origin.y + 7.0),
-            NSSize::new(tw - 40.0, 16.0),
-        ),
-        11.5,
-        true,
-        false,
-        NSTextAlignment::Left,
-        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha),
-    );
-
-    CGContext::restore_g_state(Some(ctx));
 }
 
 fn kind_vector_icon(kind: ClipKind) -> GlazeIcon {
@@ -4836,14 +5026,10 @@ fn format_card_metrics(stored: &glaze_storage::StoredClip) -> String {
                 .as_deref()
                 .map(|t| t.chars().count())
                 .unwrap_or(0);
-            if let Some(ref domain) = stored.clip.domain {
-                if stored.link_title.is_some() || stored.thumb_path.is_some() {
-                    format!("{domain} · {chars} chars")
-                } else {
-                    domain.clone()
-                }
+            if chars == 1 {
+                "1 character".to_string()
             } else {
-                format!("{chars} chars")
+                format!("{chars} characters")
             }
         }
         ClipKind::Color => stored
@@ -4937,6 +5123,86 @@ pub fn cached_app_icon(
     })
 }
 
+/// Computes an exact aspect-ratio-preserving rect centered horizontally and vertically
+/// inside `container` (ADR-032: wide or tall screenshots are never squished or cropped).
+pub fn compute_aspect_fit_rect(img_w: f64, img_h: f64, container: CGRect) -> CGRect {
+    if img_w <= 0.0 || img_h <= 0.0 || container.size.width <= 0.0 || container.size.height <= 0.0 {
+        return container;
+    }
+    let scale = (container.size.width / img_w).min(container.size.height / img_h);
+    let draw_w = (img_w * scale).min(container.size.width);
+    let draw_h = (img_h * scale).min(container.size.height);
+    let x = container.origin.x + (container.size.width - draw_w) * 0.5;
+    let y = container.origin.y + (container.size.height - draw_h) * 0.5;
+    CGRect::new(CGPoint::new(x, y), CGSize::new(draw_w, draw_h))
+}
+
+/// Computes a centered aspect-fill source crop rectangle in `NSImage` coordinate space
+/// (`0..img_w`, `0..img_h`) matching `target_w / target_h` with zero distortion (ADR-033).
+pub fn compute_aspect_fill_source_rect(
+    img_w: f64,
+    img_h: f64,
+    target_w: f64,
+    target_h: f64,
+) -> NSRect {
+    if img_w <= 0.0 || img_h <= 0.0 || target_w <= 0.0 || target_h <= 0.0 {
+        return NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    }
+    let img_aspect = img_w / img_h;
+    let dst_aspect = target_w / target_h;
+    if img_aspect > dst_aspect {
+        let crop_w = img_h * dst_aspect;
+        let crop_x = (img_w - crop_w) * 0.5;
+        NSRect::new(NSPoint::new(crop_x, 0.0), NSSize::new(crop_w, img_h))
+    } else {
+        let crop_h = img_w / dst_aspect;
+        let crop_y = (img_h - crop_h) * 0.5;
+        NSRect::new(NSPoint::new(0.0, crop_y), NSSize::new(img_w, crop_h))
+    }
+}
+
+fn is_thumb_low_res_cached(path: &str) -> bool {
+    THUMB_LOW_RES_CACHE.with(|cache| {
+        if let Some(&cached) = cache.borrow().get(path) {
+            return cached;
+        }
+        let low_res = glaze_storage::thumbnail_is_low_res(Path::new(path));
+        cache.borrow_mut().insert(path.to_string(), low_res);
+        low_res
+    })
+}
+
+/// Resolves the sharpest on-disk image path for an image clip:
+/// if `thumb_path` is still a legacy `<= 320px` thumbnail while `raw_blob_path` exists on disk,
+/// prefers `raw_blob_path` directly so Retina rendering is crystal sharp even before backfill finishes.
+fn resolve_best_image_path(stored: &glaze_storage::StoredClip) -> Option<&str> {
+    let raw = stored
+        .raw_blob_path
+        .as_deref()
+        .or(stored.blob_path.as_deref())
+        .filter(|p| Path::new(p).is_file());
+    if let Some(tp) = stored.thumb_path.as_deref() {
+        if Path::new(tp).is_file() {
+            if raw.is_some() && is_thumb_low_res_cached(tp) {
+                return raw;
+            }
+            return Some(tp);
+        }
+    }
+    raw.or(stored.thumb_path.as_deref())
+}
+
+/// Evicts any cached `NSImage` and low-res probe entry for `path` (called after Retina upgrade
+/// or background link thumbnail completion).
+pub fn evict_thumbnail_cache(path: &str) {
+    THUMB_CACHE.with(|cache| {
+        cache.borrow_mut().remove(path);
+    });
+    THUMB_LOW_RES_CACHE.with(|cache| {
+        cache.borrow_mut().remove(path);
+    });
+}
+
 pub fn cached_thumbnail(path: &str) -> Option<Retained<NSImage>> {
     THUMB_CACHE.with(|cache| {
         if let Some(existing) = cache.borrow().get(path) {
@@ -4962,10 +5228,14 @@ fn cached_file_icon(path: &str) -> Option<Retained<NSImage>> {
 
 fn draw_nsimage(img: &NSImage, rect: NSRect) {
     let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    draw_nsimage_cropped(img, rect, zero);
+}
+
+fn draw_nsimage_cropped(img: &NSImage, dst_rect: NSRect, from_rect: NSRect) {
     unsafe {
         img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-            rect,
-            zero,
+            dst_rect,
+            from_rect,
             NSCompositingOperation::SourceOver,
             1.0,
             true,
@@ -5265,5 +5535,63 @@ fn token_color(kind: TokenKind, is_light: bool) -> (f64, f64, f64) {
             TokenKind::Function => (0.55, 0.76, 1.0),
             _ => (0.92, 0.94, 0.97),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_dock_height_matches_adr_034() {
+        assert_eq!(PANEL_HEIGHT, 266.0);
+        assert_eq!(tight_horizontal_panel_height(ShelfDensity::Compact), 230.0);
+        assert_eq!(
+            tight_horizontal_panel_height(ShelfDensity::Comfortable),
+            266.0
+        );
+        assert_eq!(tight_horizontal_panel_height(ShelfDensity::Spacious), 306.0);
+    }
+
+    #[test]
+    fn compute_aspect_fit_rect_preserves_aspect_and_centers_wide_screenshots() {
+        let container = CGRect::new(CGPoint::new(12.0, 34.0), CGSize::new(200.0, 140.0));
+
+        // 841x606 screenshot (aspect 1.3878 < 200/140=1.4286 -> height constrained, centered X)
+        let r1 = compute_aspect_fit_rect(841.0, 606.0, container);
+        assert!((r1.size.height - 140.0).abs() < 1e-6);
+        assert!(((r1.size.width / r1.size.height) - (841.0 / 606.0)).abs() < 1e-6);
+        assert!((r1.origin.y - 34.0).abs() < 1e-6);
+        assert!(((r1.origin.x - 12.0) - (200.0 - r1.size.width) * 0.5).abs() < 1e-6);
+
+        // 1440x386 ultra-wide screenshot -> width constrained (200pt), centered vertically
+        let r2 = compute_aspect_fit_rect(1440.0, 386.0, container);
+        assert!((r2.size.width - 200.0).abs() < 1e-6);
+        assert!(((r2.size.width / r2.size.height) - (1440.0 / 386.0)).abs() < 1e-6);
+        assert!((r2.origin.x - 12.0).abs() < 1e-6);
+        assert!(((r2.origin.y - 34.0) - (140.0 - r2.size.height) * 0.5).abs() < 1e-6);
+
+        // 2390x1098 wide screenshot -> width constrained (200pt), centered vertically
+        let r3 = compute_aspect_fit_rect(2390.0, 1098.0, container);
+        assert!((r3.size.width - 200.0).abs() < 1e-6);
+        assert!(((r3.size.width / r3.size.height) - (2390.0 / 1098.0)).abs() < 1e-6);
+        assert!(r3.origin.y > container.origin.y);
+    }
+
+    #[test]
+    fn compute_aspect_fill_source_rect_crops_centered_without_distortion() {
+        // GitHub OG 1200x600 (2.0) into 200x76 (2.6316): crops top/bottom evenly
+        let src = compute_aspect_fill_source_rect(1200.0, 600.0, 200.0, 76.0);
+        assert!((src.size.width - 1200.0).abs() < 1e-6);
+        assert!(((src.size.width / src.size.height) - (200.0 / 76.0)).abs() < 1e-6);
+        assert!((src.origin.x).abs() < 1e-6);
+        assert!((src.origin.y - (600.0 - src.size.height) * 0.5).abs() < 1e-6);
+
+        // Wide panoramic 2400x600 (4.0) into 200x80 (2.5): crops left/right evenly
+        let src2 = compute_aspect_fill_source_rect(2400.0, 600.0, 200.0, 80.0);
+        assert!((src2.size.height - 600.0).abs() < 1e-6);
+        assert!(((src2.size.width / src2.size.height) - 2.5).abs() < 1e-6);
+        assert!((src2.origin.y).abs() < 1e-6);
+        assert!((src2.origin.x - (2400.0 - src2.size.width) * 0.5).abs() < 1e-6);
     }
 }

@@ -10,18 +10,21 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use glaze_core::link_preview::{is_safe_public_preview_url, parse_html_metadata};
+use glaze_core::link_preview::{
+    default_favicon_url, deterministic_og_image_url, is_safe_public_preview_url,
+    parse_html_metadata, LinkMetadata,
+};
 use glaze_updater::HttpTransport;
 
-/// Maximum HTML bytes fetched for `<head>` metadata extraction (64 KiB).
-pub const HTML_MAX_BYTES: usize = 65_536;
+/// Maximum HTML prefix bytes fetched for `<head>` metadata extraction (512 KiB).
+pub const HTML_MAX_BYTES: usize = 524_288;
 /// HTTP timeout for fetching page HTML.
-pub const HTML_TIMEOUT: Duration = Duration::from_secs(4);
+pub const HTML_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Maximum bytes fetched for an Open Graph preview image (2 MiB).
 pub const OG_IMAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// HTTP timeout for fetching an Open Graph preview image.
-pub const OG_IMAGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const OG_IMAGE_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Maximum bytes fetched for a site favicon (128 KiB).
 pub const FAVICON_MAX_BYTES: usize = 131_072;
@@ -101,15 +104,23 @@ fn process_job(
         return None;
     }
 
-    let (status, body) = transport
-        .get_bytes(&job.url, HTML_TIMEOUT, HTML_MAX_BYTES)
-        .ok()?;
-    if !(200..300).contains(&status) {
-        return None;
-    }
-
-    let html = String::from_utf8_lossy(&body);
-    let meta = parse_html_metadata(&html, &job.url);
+    let meta = match transport.get_bytes_prefix(&job.url, HTML_TIMEOUT, HTML_MAX_BYTES) {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            let html = String::from_utf8_lossy(&body);
+            parse_html_metadata(&html, &job.url)
+        }
+        _ => {
+            // Even when HTML fetch fails (non-2xx / timeout / bot wall), still attempt
+            // deterministic OG image + favicon fallback for known public GitHub/YouTube URLs.
+            let og_image_url = deterministic_og_image_url(&job.url)?;
+            LinkMetadata {
+                title: None,
+                description: None,
+                og_image_url: Some(og_image_url),
+                favicon_url: default_favicon_url(&job.url),
+            }
+        }
+    };
 
     let safe_hash = sanitize_hash_for_filename(&job.content_hash);
 
@@ -257,6 +268,21 @@ mod tests {
                 return Err(format!("response exceeds max_bytes ({max_bytes})"));
             }
             Ok((*status, body.clone()))
+        }
+
+        fn get_bytes_prefix(
+            &self,
+            url: &str,
+            _timeout: Duration,
+            max_bytes: usize,
+        ) -> Result<(u16, Vec<u8>), String> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = self
+                .responses
+                .get(url)
+                .ok_or_else(|| format!("mock 404: {url}"))?;
+            let end = body.len().min(max_bytes);
+            Ok((*status, body[..end].to_vec()))
         }
     }
 
@@ -430,6 +456,156 @@ mod tests {
         assert_eq!(result.title.as_deref(), Some("Soft Fail Article"));
         assert_eq!(result.og_thumb_path, None);
         assert_eq!(result.favicon_path, None);
+
+        let _ = std::fs::remove_dir_all(&thumbs_dir);
+    }
+
+    #[test]
+    fn prefix_truncated_large_html_page_succeeds_where_strict_get_bytes_fails() {
+        let thumbs_dir = std::env::temp_dir().join(format!(
+            "glazeclip_link_fetcher_prefix_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&thumbs_dir);
+
+        let page_url = "https://github.com/rust-lang/rust";
+        let og_url = "https://opengraph.githubassets.com/1/rust-lang/rust";
+        let fav_url = "https://github.com/favicon.ico";
+
+        // Build a ~300 KiB head + ~300 KiB body (total > 600 KiB > HTML_MAX_BYTES = 512 KiB),
+        // placing <meta property="og:title"> after 200 KiB of inline head scripts/padding.
+        // Also verify that a 300 KiB HTML page (exceeding old 64 KiB cap) and a 600 KiB page
+        // (exceeding 512 KiB strict get_bytes) both work cleanly via get_bytes_prefix!
+        let head_padding = " ".repeat(200 * 1024);
+        let body_padding = "x".repeat(400 * 1024);
+        let html = format!(
+            r#"<!doctype html><html><head>{head_padding}
+            <meta property="og:title" content="rust-lang/rust: Empowering everyone" />
+            <meta property="og:description" content="Systems programming language." />
+            <meta property="og:image" content="{og_url}" />
+            </head><body>{body_padding}</body></html>"#
+        );
+        assert!(html.len() > HTML_MAX_BYTES);
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRgithub_og".to_vec();
+        let ico_bytes = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10];
+
+        let mut responses = HashMap::new();
+        responses.insert(page_url.to_string(), (200, html.into_bytes()));
+        responses.insert(og_url.to_string(), (200, png_bytes.clone()));
+        responses.insert(fav_url.to_string(), (200, ico_bytes.clone()));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MockHttpTransport {
+            responses,
+            call_count: Arc::clone(&calls),
+        };
+
+        // Strict get_bytes rejects the >512 KiB HTML page (and a 300 KiB page at 64 KiB cap),
+        // while get_bytes_prefix truncates cleanly at HTML_MAX_BYTES.
+        assert!(transport
+            .get_bytes(page_url, HTML_TIMEOUT, HTML_MAX_BYTES)
+            .is_err());
+        assert!(transport
+            .get_bytes(page_url, HTML_TIMEOUT, 300 * 1024)
+            .is_err());
+        let (st, prefix_300k) = transport
+            .get_bytes_prefix(page_url, HTML_TIMEOUT, 300 * 1024)
+            .expect("get_bytes_prefix must truncate 300 KiB cleanly");
+        assert_eq!(st, 200);
+        assert_eq!(prefix_300k.len(), 300 * 1024);
+
+        let fetcher = LinkPreviewFetcher::new(Box::new(transport), thumbs_dir.clone());
+        fetcher.enqueue(LinkFetchJob {
+            clip_id: "large-1".to_string(),
+            content_hash: "largehash01".to_string(),
+            url: page_url.to_string(),
+        });
+
+        let result = wait_for_result(&fetcher, Duration::from_secs(2))
+            .expect("expected LinkFetchResult from prefix-truncated HTML");
+        assert_eq!(
+            result.title.as_deref(),
+            Some("rust-lang/rust: Empowering everyone")
+        );
+        assert_eq!(
+            result.description.as_deref(),
+            Some("Systems programming language.")
+        );
+        assert_eq!(
+            std::fs::read(result.og_thumb_path.expect("expected og_thumb_path")).unwrap(),
+            png_bytes
+        );
+        assert_eq!(
+            std::fs::read(result.favicon_path.expect("expected /favicon.ico fallback")).unwrap(),
+            ico_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&thumbs_dir);
+    }
+
+    #[test]
+    fn github_and_youtube_fallbacks_work_even_when_html_fetch_fails() {
+        let thumbs_dir = std::env::temp_dir().join(format!(
+            "glazeclip_link_fetcher_fallback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&thumbs_dir);
+
+        let gh_url = "https://github.com/rust-lang/cargo";
+        let gh_og = "https://opengraph.githubassets.com/1/rust-lang/cargo";
+        let gh_fav = "https://github.com/favicon.ico";
+
+        let yt_url = "https://youtu.be/dQw4w9WgXcQ";
+        let yt_og = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg";
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfallback_gh".to_vec();
+        let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let ico_bytes = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00];
+
+        let mut responses = HashMap::new();
+        // GitHub HTML returns HTTP 503; YouTube HTML is absent (simulating timeout/network error).
+        responses.insert(gh_url.to_string(), (503, b"service unavailable".to_vec()));
+        responses.insert(gh_og.to_string(), (200, png_bytes.clone()));
+        responses.insert(gh_fav.to_string(), (200, ico_bytes.clone()));
+        responses.insert(yt_og.to_string(), (200, jpg_bytes.clone()));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MockHttpTransport {
+            responses,
+            call_count: Arc::clone(&calls),
+        };
+        let fetcher = LinkPreviewFetcher::new(Box::new(transport), thumbs_dir.clone());
+
+        fetcher.enqueue(LinkFetchJob {
+            clip_id: "gh-fail-html".to_string(),
+            content_hash: "ghhash01".to_string(),
+            url: gh_url.to_string(),
+        });
+        let gh_res = wait_for_result(&fetcher, Duration::from_secs(2))
+            .expect("expected GitHub deterministic fallback on 503 HTML");
+        assert_eq!(gh_res.clip_id, "gh-fail-html");
+        assert_eq!(
+            std::fs::read(gh_res.og_thumb_path.expect("expected gh og")).unwrap(),
+            png_bytes
+        );
+        assert_eq!(
+            std::fs::read(gh_res.favicon_path.expect("expected gh favicon")).unwrap(),
+            ico_bytes
+        );
+
+        fetcher.enqueue(LinkFetchJob {
+            clip_id: "yt-timeout-html".to_string(),
+            content_hash: "ythash01".to_string(),
+            url: yt_url.to_string(),
+        });
+        let yt_res = wait_for_result(&fetcher, Duration::from_secs(2))
+            .expect("expected YouTube deterministic fallback on HTML error");
+        assert_eq!(yt_res.clip_id, "yt-timeout-html");
+        assert_eq!(
+            std::fs::read(yt_res.og_thumb_path.expect("expected yt og")).unwrap(),
+            jpg_bytes
+        );
 
         let _ = std::fs::remove_dir_all(&thumbs_dir);
     }

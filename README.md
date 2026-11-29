@@ -41,10 +41,10 @@
 
 Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck glides in on a unified on-demand **120 Hz critically-damped spring driver** (`0%` idle CPU the instant springs settle) without stealing focus from the app you are typing in. Hold **⌘** to cascade **⌘1–⌘9** quick-paste badges across clean app-icon-only card headers (or hit **⌘1–⌘9** / **Ctrl+1–9** directly to Direct Auto-Paste, **⇧⌘1–⇧⌘9** for plain text), press **⌘F** to morph the frosted search capsule, **⌘I** to open the **Clip Detail Inspector**, **⌘E** for **Quick Inline Text Edit**, **⌘⇧Q** for the **Sequential Paste Queue**, **⌘P / Ctrl+P** to **Keep Pinned**, **⌘, / Ctrl+,** for **Advanced settings**, and **Esc** to dismiss.
 
-- **Kinetic 120 Hz Motion & Bounded Rubber-Band Scroller** — interruptible `160 ms` enter / `120 ms` exit panel springs, `ScrollPhysics` with exact `max_scroll` clamping, `0.35×` rubber-band overscroll spring-back, smooth arrow auto-scroll, floating `4 pt` capsule scrollbar, and `28 pt` dynamic edge scroll fades. Respects **Reduce Motion** by preserving gentle `120 ms` opacity feedback while dropping spatial movement.
+- **Kinetic 120 Hz Motion, Zero-Waste Dock & Bounded Rubber-Band Scroller** — tight `12 pt` bottom dock (`266 pt` horizontal height, eliminating bottom void), interruptible `160 ms` enter / `120 ms` exit panel springs, `ScrollPhysics` with exact `max_scroll` clamping, `0.35×` rubber-band overscroll spring-back, smooth arrow auto-scroll, inset auto-hiding `3 pt` scrollbar capsule, and `28 pt` dynamic edge scroll fades. Respects **Reduce Motion** by preserving gentle `120 ms` opacity feedback while dropping spatial movement.
 - **Morphing Frosted Search Capsule (`⌘F` / `🔍`)** — borderless native search input inside a frosted capsule that morphs `28 pt → 248 pt` from the `🔍` trigger over a `180 ms` spring, complete with leading search icon, live tabular match-count pill, and inline clear `×`.
 - **Clean App-Icon-Only Card Header & Dynamic `⌘` Reveal** — distraction-free card headers showing only the OS app icon and tabular timestamp; holding **⌘** reveals `⌘1`–`⌘9` badges in a `120 ms` `SNAPPY` spring with `15 ms` stagger (plus an `"Always show ⌘1–⌘9 badges"` toggle in Settings).
-- **Tactile Copy Celebration & Trackpad Haptics** — `scale(0.975)` card press feedback, `260 ms` clipped prism shimmer sweep, morphing emerald-checkmark Liquid Glass pill toast, and native macOS Force Touch Trackpad haptic confirmation.
+- **Inside-Card Prism Glass Pill Stamp & Trackpad Haptics** — `scale(0.975)` card press feedback, `260 ms` clipped prism shimmer sweep, accent border pulse, a lower-center frosted `[✓] Copied` / `[✓] Pasted` / `[✓] Queued` pill stamp with animated emerald stroke checkmark (plus a compact chrome-bar pill for non-card feedback), and native macOS Force Touch Trackpad haptic confirmation.
 - **Flush Screen-Edge Docking & 5 Signature Themes** — dock flush (`0 px` margin) to **Bottom**, **Top**, **Left**, or **Right** with directional `CornerMask` rounding, adaptive horizontal/vertical reflow, and **Glass** (default), **Pill** (`12 px` floating), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk** themes paired with `System`/`Dark`/`Light` modes and 7 curated accent presets.
 - **Zero-Emoji Vector Icon System & Dual-Trigger Card Action Menu** — pure-Rust `24×24` SVG path icons (`glaze-core::svgpath` + `glaze-core::icons`), borderless chrome toolbar controls, and a dual-trigger monochrome-icon card menu via right-click or the bottom-right card gear icon (`Copy`, `Paste`, `Inspect`, `Edit`, `Add to Paste Queue`, `Add to collection`, `View`, `Pin / Lock`, `Transform`, `Save to Vault`, `Delete`).
 - **Oyenza-Grade Native Settings (`⌘,` / `Ctrl+,`)** — `840×580` zero-idle native window with `22×22` colored vector sidebar tiles, `About` pinned at the bottom, `120 ms` spring-animated Apple-style capsule switches, 3-column mini-wallpaper theme preview cards, and full Pinboard management (rename, color, icon, reorder).
@@ -56,8 +56,8 @@ Every clip is classified automatically on capture and stored in SQLite with exte
 
 - **Text** — clean preview with character count and **Quick Inline Text Edit** (`⌘E` / `Ctrl+E`); raw RTF and HTML are preserved alongside plain text for one-keystroke plain-text pasting.
 - **Code** — heuristic language detection (Rust, TypeScript, JavaScript, Python, Go, Swift, C/C++, SQL, JSON, Shell, HTML, CSS), monospace typography, language badge, and lightweight token highlighting shared across both OSes.
-- **Image** — external content-addressed blob storage on disk with automatic max-320 px PNG thumbnails and `W×H` dimensions.
-- **Link** — privacy-guarded **Rich OpenGraph Previews** (`og:title`, `og:description`, `og:image`, and favicon fetched over OS-native HTTPS and cached locally for public `https://` URLs only — automatically skipping `http://`, `localhost`, LAN/Tailscale IPs, and auth/token query strings), plus an explicit **Strip Tracking URL** action (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `igshid`, preserving OAuth `code`/`state`/`token` parameters).
+- **Image** — external content-addressed blob storage on disk with crisp **Retina `640 px` area-averaged box-filter PNG thumbnails** (automatically upgrading legacy `<= 320 px` thumbnails on demand from raw blobs), distortion-free **1:1 aspect-fit** rendering (`CGInterpolationQuality::High`), and `W×H` dimensions.
+- **Link** — privacy-guarded **Rich OpenGraph Previews** powered by a **prefix-capped `512 KiB` OS-native HTTPS fetcher** (`HttpTransport::get_bytes_prefix`) so large pages like GitHub and YouTube resolve reliably alongside deterministic GitHub OpenGraph & YouTube thumbnail fallbacks — rendered in a **1:1 PastePal rich link card anatomy** (rounded white-backed OG image, bold 2-line title, muted URL, cached favicon + char count footer) for public `https://` URLs only (automatically skipping `http://`, `localhost`, LAN/Tailscale IPs, and auth/token query strings), with **Strip Tracking URL** (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `igshid`, preserving OAuth `code`/`state`/`token` parameters) neatly placed in the card action menu.
 - **File** — native file representation with byte size.
 - **Color** — full color swatch normalized to sRGB with `#HEX`, `RGB`, and WCAG contrast pills.
 
@@ -184,7 +184,7 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 | `Tab` / `⇧Tab` or `⌘[` / `⌘]` (`Ctrl+[` / `Ctrl+]`) | Switch between History, Favorites, Vault, and Pinboard tabs |
 | `Enter` / Click | Copy selected clip, hide panel, and Direct Auto-Paste (with haptic feedback) |
 | `Shift+Enter` | Paste selected clip as plain text (`always_plain_text ^ Shift`) |
-| `⌘C` / `Ctrl+C` | Copy selected clip with tactile card compression, prism shimmer, checkmark toast & haptic |
+| `⌘C` / `Ctrl+C` | Copy selected clip with tactile card compression, prism shimmer, accent pulse, inside-card `[✓] Copied` pill stamp & haptic |
 | `⇧⌘C` / `Ctrl+Shift+C` | Copy selected clip as plain text |
 | `⌘I` / `Ctrl+I` | Open **Clip Detail Inspector** (full preview, metadata, OG link info, transforms) |
 | `⌘E` / `Ctrl+E` | **Quick Inline Text Edit** (updates clip content & FTS5 index in place) |
@@ -201,10 +201,10 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 
 Every technical decision from the Phase 0 research and architectural review is documented in-repo:
 
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-031`)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-035`)
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — Canonical domain glossary mapped to Rust types and SQLite schema
-- [docs/plan.md](docs/plan.md) — Finalized GlazeClip Plan & Milestones v0.1–v0.4 (Bahasa Indonesia)
-- [plans/README.md](plans/README.md) — Self-contained v0.4 kinetic animation & motion plans (`plans/001`–`006`)
+- [docs/plan.md](docs/plan.md) — Finalized GlazeClip Plan & Milestones v0.1–v0.4.1 (Bahasa Indonesia)
+- [plans/README.md](plans/README.md) — Self-contained v0.4 / v0.4.1 kinetic animation & motion plans (`plans/001`–`006`)
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Phase 0 REA research findings and ADR traceability
 - [docs/SECURITY.md](docs/SECURITY.md) — Cryptography, Vault isolation, Secret Guard, Sync & Updater security
 - [docs/PRIVACY.md](docs/PRIVACY.md) — Zero-telemetry guarantees and local storage layout
@@ -216,11 +216,11 @@ GlazeClip is a 7-crate Cargo workspace where all core libraries stay 100% pure R
 | Crate | What |
 |---|---|
 | `crates/glaze-core` | Pure Rust models, 6-type smart classifier, heuristic code language detector & token lexer, Secret Guard (`Zeroizing` RAM + Luhn), `TextTransform` & Strip-Tracking-URL transforms, privacy-guarded `link_preview` OpenGraph HTML parser, `svgpath` parser & 24×24 `GlazeIcon` catalog, 5-theme `ThemePalette` (`CornerMask`, `SettingsSurfaces`), fuzzy reranker, Liquid Glass, `SpringState`, & `ScrollPhysics` rubber-band math. |
-| `crates/glaze-storage` | `HistoryStore` (`history.db` WAL + FTS5 triggers + many-to-many `collection_items` + Pinboard rename/color/icon/reorder + inline content edits + cached Link OG metadata + LWW delta sync + `BlobManager` max-320 px PNG thumbnails) and isolated `VaultStore` (`vault.db`). |
+| `crates/glaze-storage` | `HistoryStore` (`history.db` WAL + FTS5 triggers + many-to-many `collection_items` + Pinboard rename/color/icon/reorder + inline content edits + cached Link OG metadata + LWW delta sync + `BlobManager` Retina `640 px` area-averaged PNG thumbnails with legacy auto-upgrade) and isolated `VaultStore` (`vault.db`). |
 | `crates/glaze-crypto` | Pure Rust Argon2id (`m=64 MiB, t=3, p=4`), `XChaCha20-Poly1305` per-record AEAD + AAD, `VaultSession` 3-minute auto-lock + `ZeroizeOnDrop`, CSPRNG `PasswordGenerator`, and `OsSecretStore` trait. |
 | `crates/glaze-clipboard` | `SelfRecordGuard` (2s suppress window + `skip_next_change`), `ExcludedApps`, OS privacy marker filters, 20s hash-verified `VaultAutoClear`, and native macOS (`NSPasteboard`/`CGEvent`) & Windows (Win32 Clipboard/`SendInput`) backends. |
 | `crates/glaze-sync` | Hybrid `<IP>:<Port>#<PIN>` + QR (`qrcodegen`) pairing, X25519 + HKDF-SHA256 + `XChaCha20-Poly1305` Noise-style TCP framing, lazy mDNS (`_glazeclip._tcp.local.`) + Tailscale IP reconnect, LWW + tombstone delta engine. |
-| `crates/glaze-updater` | Oyenza-style Ed25519 signed `latest.json` envelope verifier (active + offline spare key), `HttpTransport` trait, 120s/3600s scheduler, `.part` SHA-256 verification, and atomic macOS/Windows staging helpers. |
+| `crates/glaze-updater` | Oyenza-style Ed25519 signed `latest.json` envelope verifier (active + offline spare key), `HttpTransport` trait (`get_bytes` strict + `get_bytes_prefix` for prefix-capped HTML previews), 120s/3600s scheduler, `.part` SHA-256 verification, and atomic macOS/Windows staging helpers. |
 | `crates/glazeclip` | Native desktop app: shared `AppController`, macOS AppKit + Core Graphics + Core Text (`src/mac/` via `objc2`), Windows Win32 + Direct2D + DirectWrite (`src/win/` via `windows-rs`), and `--self-test` verification harness. |
 
 ### On macOS (Rust stable)
@@ -256,7 +256,7 @@ Running `./target/release/glazeclip --self-test` executes an end-to-end smoke an
 
 ## Status
 
-GlazeClip **v0.4 ("Kinetic Prism")** builds on v0.1–v0.3 with a unified on-demand 120 Hz spring driver (`0%` idle CPU, interruptible enter/exit, opacity-only Reduce Motion), bounded `ScrollPhysics` with `0.35×` rubber-band overscroll spring-back, floating capsule scrollbar, and dynamic edge scroll fades, a morphing frosted Search Capsule (`28 pt → 248 pt`, live match-count pill, clear `×`), clean app-icon-only card headers with dynamic `⌘` modifier `⌘1`–`⌘9` badge reveals (`120 ms` `SNAPPY` spring + `15 ms` stagger), tactile copy celebrations (`scale(0.975)`, `260 ms` clipped prism shimmer, Checkmark Liquid Glass pill toast, and macOS Trackpad Haptics), `120 ms` spring-animated Settings capsule switches, privacy-guarded rich Link OpenGraph previews (public HTTPS only, locally cached via OS-native HTTPS), and a Power Workflow Suite featuring full Pinboard management (rename, color, icon, reorder), Clip Detail Inspector (`⌘I`), Quick Inline Text Edit (`⌘E`), and Sequential Paste Queue (`⌘⇧Q`). Issues and pull requests are welcome.
+GlazeClip **v0.4.1 ("Crystal Media & Zero-Waste Dock")** polishes v0.4 ("Kinetic Prism") with Retina `640 px` area-averaging box-filter thumbnails (`downsample_area_rgba` + on-demand auto-upgrade of legacy `<= 320 px` thumbnails + 1:1 aspect-fit `CGInterpolationQuality::High` rendering), a prefix-capped `512 KiB` HTML link preview fetcher (`HttpTransport::get_bytes_prefix`) with deterministic GitHub OpenGraph & YouTube thumbnail fallbacks and a 1:1 PastePal rich link card anatomy, a zero-waste tight `12 pt` bottom dock (`266 pt` horizontal height) with an inset auto-hiding `3 pt` scrollbar capsule, and an Inside-Card Prism Glass Pill Stamp (`[✓] Copied` / `[✓] Pasted` / `[✓] Queued` with animated stroke checkmark, `0.975×` compression, `260 ms` prism shimmer, accent border pulse, trackpad haptics, compact chrome-bar pill for non-card feedback, and full `reduce_motion` opacity-only fallback) — building on v0.1–v0.4's unified 120 Hz spring driver (`0%` idle CPU), bounded `ScrollPhysics`, morphing frosted Search Capsule, dynamic `⌘` modifier reveals, native Settings, and Power Workflow Suite (`⌘I`, `⌘E`, `⌘⇧Q`). Issues and pull requests are welcome.
 
 ## Credits
 

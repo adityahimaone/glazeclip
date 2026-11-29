@@ -1,6 +1,6 @@
 # GlazeClip Architectural Decision Records (ADRs)
 
-This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`), v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`), v0.3 "Oyenza Craft × PastePal Flow" (`ADR-019`–`ADR-024`), and v0.4 "Kinetic Prism" (`ADR-025`–`ADR-031`). All ADRs are accepted and binding across all crates in the workspace.
+This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`), v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`), v0.3 "Oyenza Craft × PastePal Flow" (`ADR-019`–`ADR-024`), v0.4 "Kinetic Prism" (`ADR-025`–`ADR-031`), and v0.4.1 "Crystal Media & Zero-Waste Dock" (`ADR-032`–`ADR-035`). All ADRs are accepted and binding across all crates in the workspace.
 
 ---
 
@@ -455,3 +455,56 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   4. **Sequential Paste Queue (`⌘⇧Q` / `Ctrl+Shift+Q`):** Add an ordered FIFO `PasteQueue` mode where users enqueue multiple clips (`1`, `2`, `3`… numbered queue badges on cards) and each paste pops and Direct Auto-Pastes the next clip in order until the queue drains.
 - **Consequences:**
   - GlazeClip graduates from a fast history shelf into a complete daily power-user clipboard workbench while staying 100% native Rust under the `< 10 MB` binary ceiling.
+
+---
+
+## ADR-032: Retina `640px` Area-Averaging Box-Filter Thumbnails & 1:1 Aspect-Fit Image Rendering
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Capturing high-DPI desktop screenshots (e.g., `2390×1098`) and shrinking them to `320px` with a 1-tap bilinear downsampler shredded fine 1 px UI text through severe aliasing/moiré and left Retina cards noticeably blurry. In addition, stretching wide screenshots to fill a fixed card image box squished aspect ratios and distorted visual content.
+- **Decision:** Upgrade GlazeClip's thumbnail pipeline in `glaze-storage::blob` and native image card renderers to Retina-grade, distortion-free quality:
+  - **`640px` Retina Thumbnail Cap (`MAX_THUMB_DIM = 640`):** Double the maximum thumbnail dimension from `320 px` to `640 px` so card previews render crisp at `2×` Retina density while staying lightweight on disk.
+  - **Area-Averaging Box-Filter Downsampler (`downsample_area_rgba`):** Replace 1-tap bilinear downscaling in `write_thumbnail_rgba` with a true area-averaging box filter integrating exact fractional pixel coverage across `[x0..x1] × [y0..y1]` in weighted/premultiplied space (retaining `downsample_bilinear_rgba` publicly for backward compatibility), eliminating text shredding and aliasing artifacts on large downscale ratios.
+  - **Transparent On-Demand Auto-Upgrade:** Provide `thumbnail_is_low_res()` (PNG IHDR dimension check `<= 320 px`) and `ensure_retina_thumbnail_png()` so existing v0.1–v0.4 `<= 320 px` thumbnails automatically upgrade in place from `raw_blob_path` on demand with zero manual migration.
+  - **1:1 Aspect-Fit Rendering & High-Quality Interpolation:** Render image cards using exact aspect-fit framing (never stretching or squishing wide screenshots) with `CGInterpolationQuality::High` on macOS and high-quality Direct2D interpolation on Windows.
+- **Consequences:**
+  - Screenshots, UI mockups, and text-heavy image clips render razor-sharp with accurate proportions on Retina/HiDPI displays, including previously captured clips upgraded automatically from raw blobs.
+
+---
+
+## ADR-033: Prefix-Capped `512 KiB` HTML Link Preview Fetcher & 1:1 PastePal Rich Link Card Anatomy
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Modern web pages such as GitHub repositories (`~250 KiB`) and YouTube watch pages (`~750 KiB`) exceed strict whole-body byte caps even though their OpenGraph `<meta>` tags live inside the first few kilobytes of `<head>`. Rejecting responses larger than the cap caused rich Link previews to silently fail on the most frequently shared URLs, while relaxing `HttpTransport::get_bytes` globally would weaken strict size enforcement for signed updater manifests and binaries (ADR-004). Meanwhile, displaying a permanent `Clean URL` pill inside Link cards crowded preview layouts.
+- **Decision:** Separate prefix-capped HTML fetching from strict updater downloads and standardize on a 1:1 PastePal Rich Link Card anatomy:
+  - **`HttpTransport::get_bytes_prefix` (`glaze-updater::transport`):** Add a new trait method `get_bytes_prefix(url, timeout, max_bytes)` with a backward-compatible default calling `get_bytes`. Override it in `MacHttpTransport` (`NSURLSession`) and `WinHttpTransport` (WinRT `HttpClient`) with a browser-compatible `User-Agent` to read up to `max_bytes` and truncate cleanly without failing when the upstream body is larger. Keep `get_bytes` strict for signed self-updates.
+  - **`512 KiB` HTML Prefix Cap & Deterministic Fallbacks:** Raise `HTML_MAX_BYTES` to `524_288` (`512 KiB`, `HTML_TIMEOUT = 6s`, `OG_IMAGE_TIMEOUT = 7s`) in `LinkPreviewFetcher`, expand `parse_html_metadata` for single/double-quoted & multi-line tags, HTML entity decoding, `og:image:secure_url`/`twitter:image`, and `/favicon.ico` fallback, and apply deterministic fallbacks for GitHub repositories (`https://opengraph.githubassets.com/1/<owner>/<repo>`) and YouTube videos (`https://i.ytimg.com/vi/<id>/hqdefault.jpg`) while preserving ADR-030's strict public-HTTPS allowlist (`is_safe_public_preview_url`).
+  - **1:1 PastePal Rich Link Card Anatomy:** Render Link cards with a rounded white-backed OG preview image, bold 2-line title, muted URL line, and a bottom footer pairing the cached site favicon with the character count. Move **Clean URL** (`Strip Tracking URL`) cleanly into the dual-trigger card action menu (ADR-023) so the card surface stays calm and focused.
+- **Consequences:**
+  - GitHub, YouTube, documentation, and news links resolve rich previews reliably over OS-native HTTPS without breaking strict signed-updater download caps or leaking private URLs.
+
+---
+
+## ADR-034: Zero-Waste Tight `12pt` Bottom Dock (`266pt` Horizontal Height) & Inset Auto-Hiding `3pt` Scrollbar Capsule
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Reserving a `38 pt` bottom lane beneath the horizontal card strip solely to host the floating copy/paste toast (ADR-029) left a conspicuous dead glass void whenever no toast was visible, inflating the horizontal deck height and consuming vertical screen real estate.
+- **Decision:** Reclaim the `38 pt` bottom void once copy/paste feedback moves inside the acted card (ADR-035):
+  - **Tight `12pt` Bottom Dock (`266pt` Horizontal Height):** Trim horizontal dock bottom padding to a tight `12 pt` (bringing horizontal deck height to `266 pt`), keeping cards balanced optically below the unified top chrome bar with zero wasted glass margin.
+  - **Inset Auto-Hiding `3pt` Scrollbar Capsule:** Replace the dedicated `4 pt` bottom scrollbar lane with a refined `3 pt` rounded scrollbar capsule inset along the dock edge that surfaces smoothly while actively scrolling and auto-hides cleanly at rest (still driven by pure-Rust `ScrollPhysics` from ADR-026 and parking at `0%` idle CPU).
+- **Consequences:**
+  - The horizontal deck feels taut, intentional, and less intrusive over active work windows while retaining clear scroll-position feedback on demand.
+
+---
+
+## ADR-035: Inside-Card Prism Glass Pill Stamp Copy/Paste Celebration
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Showing copy/paste/queue confirmation as a bottom-of-panel toast decoupled visual feedback from the card the user actually acted on and forced the dock to reserve `38 pt` of permanent empty space (resolved by ADR-034).
+- **Decision:** Evolve ADR-029's `JoyfulFeedback` geometry into an **Inside-Card Prism Glass Pill Stamp**:
+  - **Lower-Center Inside-Card Pill Stamp:** When copying, pasting (pinned), transforming, or enqueueing a specific card, spring a compact frosted Liquid Glass pill stamp (`[✓] Copied` / `[✓] Pasted` / `[✓] Queued`) featuring an animated emerald `#30D158` stroke checkmark directly into the lower-center of that card (`scale(0.92 → 1.0)` over `160 ms` `STANDARD` spring, `1.4 s` hold, `120 ms` `SNAPPY` exit).
+  - **Coordinated Tactile Card Response:** Pair the inside-card pill stamp with `0.975×` center-pivoted spring compression (`100 ms` down / `140 ms` rebound), the `260 ms` clipped diagonal prism shimmer sweep, an accent border pulse around the card's `14 pt` contour, and a native macOS Force Touch Trackpad haptic tap (`NSHapticFeedbackManager::defaultPerformer()`). Never delay unpinned Direct Auto-Paste.
+  - **Compact Chrome-Bar Pill for Non-Card Feedback:** Feedback not bound to a specific visible card (such as undo delete, global notices, or background status messages) renders as a compact frosted pill inline in the top chrome bar so zero bottom dock space is needed.
+  - **Full `reduce_motion` Opacity-Only Fallback:** When Reduce Motion is enabled, suppress card compression, diagonal shimmer, and pill translation/scale while keeping a smooth `120 ms` opacity fade on the inside-card (or chrome-bar) pill stamp, a subtle static accent border highlight, and haptic confirmation.
+- **Consequences:**
+  - Visual confirmation happens directly where the user's eye is already focused, unlocking the `266 pt` zero-waste dock height (ADR-034) while keeping full accessibility and `0%` idle CPU once settled.

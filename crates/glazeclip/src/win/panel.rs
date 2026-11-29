@@ -1,9 +1,10 @@
-//! Non-activating topmost GlazeClip v0.4 ("Kinetic Prism") panel window with 4-Edge Flush Docking
-//! vs Floating Pill geometry, Windows 11 DWM Transient Acrylic & directional corner control,
-//! on-demand 8ms animation timer (0% idle CPU), bounded rubber-band scrolling, Morphing Search
-//! Capsule, dynamic Ctrl+1–Ctrl+9 reveal, joyful copy/paste celebration, Detail Inspector
-//! (`Ctrl+I`), Inline Text Editor (`Ctrl+E`), Sequential Paste Queue (`Ctrl+Shift+Q`), and
-//! Pinboard Rename/Color/Reorder context menus.
+//! Non-activating topmost GlazeClip v0.4.1 ("Crystal Media & Zero-Waste Dock") panel window with
+//! 4-Edge Flush Docking vs Floating Pill geometry, tight 266px horizontal dock height (ADR-034),
+//! Windows 11 DWM Transient Acrylic & directional corner control, on-demand 8ms animation timer
+//! (0% idle CPU), bounded rubber-band scrolling, Morphing Search Capsule, dynamic Ctrl+1-Ctrl+9
+//! reveal, Inside-Card Prism Glass Pill Stamp celebration (ADR-035), Detail Inspector (`Ctrl+I`),
+//! Inline Text Editor (`Ctrl+E`), Sequential Paste Queue (`Ctrl+Shift+Q`), and Pinboard
+//! Rename/Color/Reorder context menus.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glaze_clipboard::ClipboardBackend;
+use glaze_core::model::ClipKind;
 use glaze_core::theme::{
     CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
 };
@@ -52,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::controller::{ActiveTab, AppController};
-use crate::win::render::{ChromeAction, PanelRenderer, FOOTER_HEIGHT, STRIP_PADDING_X};
+use crate::win::render::{ChromeAction, PanelRenderer, DOCK_BOTTOM_MARGIN, STRIP_PADDING_X};
 use crate::win::settings_window::SettingsWindowHost;
 
 /// DWM System Backdrop value for Transient Acrylic (`DWMSBT_TRANSIENTWINDOW = 3`).
@@ -123,6 +125,16 @@ pub const PINBOARD_COLOR_PRESETS: &[(&str, &str)] = &[
     ("Coral", "#FB7185"),
 ];
 
+/// Returns the tightened zero-waste horizontal dock height in DIPs (ADR-034: `266px` default
+/// Comfortable height = `46px` chrome + `208px` card + `12px` symmetric bottom margin).
+pub const fn horizontal_dock_height(density: ShelfDensity) -> i32 {
+    match density {
+        ShelfDensity::Compact => 222,
+        ShelfDensity::Comfortable => 266,
+        ShelfDensity::Spacious => 310,
+    }
+}
+
 /// Computes `(x, y, width, height)` for 4-edge docking honoring `GlazeTheme`,
 /// `PanelFrameMode`, and `ShelfDensity`.
 pub fn compute_dock_rect(
@@ -137,7 +149,7 @@ pub fn compute_dock_rect(
     let margin = dock_margin as i32;
     if edge.is_horizontal() {
         let w = (screen_w - 2 * margin).max(320);
-        let h = (density.horizontal_panel_height() as i32).min((screen_h - 2 * margin).max(200));
+        let h = horizontal_dock_height(density).min((screen_h - 2 * margin).max(200));
         let x = margin;
         let y = match edge {
             PanelEdge::Top => margin,
@@ -527,6 +539,13 @@ impl PanelWindow {
     pub fn request_repaint(&self) {
         self.clock.request_frame();
     }
+
+    /// Triggers the compact chrome-bar feedback pill for non-card actions (ADR-035).
+    pub fn trigger_global_feedback(&self) {
+        unsafe {
+            trigger_panel_celebration(self.hwnd, &self.context, None, None);
+        }
+    }
 }
 
 impl Drop for PanelWindow {
@@ -707,11 +726,11 @@ unsafe fn ensure_selected_visible_and_wake(hwnd: HWND, ctx: &PanelContext) {
             false,
         ));
 
-    let mut strip_top = PanelRenderer::chrome_height_for_edge(edge) + 6.0;
+    let mut strip_top = PanelRenderer::chrome_height_for_edge(edge);
     if has_secret {
         strip_top += 40.0;
     }
-    let strip_bottom = (h - FOOTER_HEIGHT - 6.0).max(strip_top + 60.0);
+    let strip_bottom = (h - DOCK_BOTTOM_MARGIN).max(strip_top + 60.0);
 
     if let Ok(mut r) = ctx.renderer.lock() {
         r.ensure_selected_visible(
@@ -1213,7 +1232,7 @@ unsafe fn show_card_context_menu(
         return;
     };
 
-    let (is_pinned, has_text, in_queue, collections) = ctx
+    let (is_pinned, has_text, is_link, in_queue, collections) = ctx
         .controller
         .lock()
         .ok()
@@ -1225,19 +1244,20 @@ unsafe fn show_card_context_menu(
                     (
                         s.clip.pinned,
                         s.clip.text_content.is_some(),
+                        s.clip.kind == ClipKind::Link,
                         c.queue_position(&s.clip.id).is_some(),
                     )
                 })
-                .unwrap_or((false, false, false));
+                .unwrap_or((false, false, false, false));
             let cols: Vec<(String, String)> = c
                 .collections
                 .iter()
                 .take(CMD_CARD_ADD_COLLECTION_MAX - CMD_CARD_ADD_COLLECTION_BASE)
                 .map(|col| (col.collection.id.clone(), col.collection.name.clone()))
                 .collect();
-            (clip_info.0, clip_info.1, clip_info.2, cols)
+            (clip_info.0, clip_info.1, clip_info.2, clip_info.3, cols)
         })
-        .unwrap_or((false, false, false, Vec::new()));
+        .unwrap_or((false, false, false, false, Vec::new()));
 
     if let Ok(mut slot) = ctx.context_menu_clip_index.lock() {
         *slot = Some(clip_idx);
@@ -1322,6 +1342,15 @@ unsafe fn show_card_context_menu(
             w!("Pin/Lock\tCtrl+L")
         },
     );
+
+    if is_link {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_CARD_TRANSFORM_STRIP_URL,
+            w!("Clean URL (Strip Tracking)\tCtrl+U"),
+        );
+    }
 
     // Transform submenu
     if let Ok(transform_menu) = CreatePopupMenu() {

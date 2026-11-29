@@ -170,6 +170,19 @@ impl TrayWindow {
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
+
+    /// Arms the on-demand 250ms link-preview polling timer (`KillTimer` auto-parks when drained).
+    pub fn start_link_poll(&self) {
+        let prev = self
+            ._context
+            .link_poll_ticks_remaining
+            .swap(64, Ordering::Relaxed);
+        if prev == 0 {
+            unsafe {
+                let _ = SetTimer(self.hwnd, LINK_POLL_TIMER_ID, 250, None);
+            }
+        }
+    }
 }
 
 impl Drop for TrayWindow {
@@ -450,12 +463,12 @@ unsafe extern "system" fn tray_wnd_proc(
                     if let Ok(mut ctrl) = ctx.controller.lock() {
                         let pinned = ctrl.toggle_panel_pinned();
                         ctrl.toast_message = Some(if pinned {
-                            "Panel pinned (stays open on paste)".to_string()
+                            "Panel pinned".to_string()
                         } else {
                             "Panel unpinned".to_string()
                         });
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_DOCK_BOTTOM | CMD_DOCK_TOP | CMD_DOCK_LEFT | CMD_DOCK_RIGHT => {
                     let edge = match cmd {
@@ -469,36 +482,36 @@ unsafe extern "system" fn tray_wnd_proc(
                         ctrl.toast_message = Some(format!("Docked: {}", edge.display_name()));
                     }
                     ctx.panel.apply_dock_layout();
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_PAUSE_RECORDING => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
                         ctrl.policy.paused = !ctrl.policy.paused;
                         ctrl.toast_message = Some(if ctrl.policy.paused {
-                            "Clipboard recording paused".to_string()
+                            "Recording paused".to_string()
                         } else {
-                            "Clipboard recording resumed".to_string()
+                            "Recording resumed".to_string()
                         });
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_LOCK_VAULT => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
                         ctrl.lock_vault();
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_SYNC_NOW => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
-                        ctrl.toast_message = Some("LAN/Tailscale sync triggered".to_string());
+                        ctrl.toast_message = Some("Sync triggered".to_string());
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_CHECK_UPDATES => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
-                        ctrl.toast_message = Some("Checking for signed updates...".to_string());
+                        ctrl.toast_message = Some("Checking for updates...".to_string());
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_LAUNCH_AT_LOGIN => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -512,7 +525,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             });
                         }
                     }
-                    ctx.panel.request_repaint();
+                    ctx.panel.trigger_global_feedback();
                 }
                 CMD_QUIT => {
                     PostQuitMessage(0);

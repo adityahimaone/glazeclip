@@ -13,15 +13,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use glaze_clipboard::{ClipboardBackend, WinClipboardBackend};
+use glaze_core::link_preview::is_safe_public_preview_url;
+use glaze_core::model::ClipKind;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
 
 use crate::controller::AppController;
-use crate::link_fetcher::LinkPreviewFetcher;
+use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
 use crate::win::http::WinHttpTransport;
 use crate::win::panel::PanelWindow;
 use crate::win::tray::TrayWindow;
+
+/// Maximum recent `ClipKind::Link` clips backfilled for OpenGraph previews on startup (ADR-033).
+const STARTUP_LINK_BACKFILL_LIMIT: usize = 16;
 
 /// Runs the native Windows GlazeClip application message loop, wiring the hidden
 /// tray/clipboard/session-lock window, non-activating Liquid Glass panel, parked
@@ -33,6 +38,34 @@ pub fn run(controller: AppController) -> Result<(), String> {
         thumbs_dir,
     ));
 
+    // Startup backfill (ADR-033): enqueue up to 16 recent public HTTPS Link clips missing
+    // `thumb_path` so existing history entries populate rich OG previews and favicons.
+    let mut backfill_enqueued = false;
+    if controller.settings.fetch_link_previews {
+        let mut jobs = Vec::new();
+        for stored in &controller.visible_clips {
+            if jobs.len() >= STARTUP_LINK_BACKFILL_LIMIT {
+                break;
+            }
+            if stored.clip.kind == ClipKind::Link && stored.thumb_path.is_none() {
+                if let Some(ref raw_url) = stored.clip.text_content {
+                    let trimmed = raw_url.trim();
+                    if is_safe_public_preview_url(trimmed) {
+                        jobs.push(LinkFetchJob {
+                            clip_id: stored.clip.id.clone(),
+                            content_hash: stored.clip.content_hash.clone(),
+                            url: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            backfill_enqueued = true;
+            link_fetcher.enqueue_all(jobs);
+        }
+    }
+
     let controller = Arc::new(Mutex::new(controller));
     let clipboard: Arc<dyn ClipboardBackend> = Arc::new(WinClipboardBackend::new());
 
@@ -40,12 +73,15 @@ pub fn run(controller: AppController) -> Result<(), String> {
         Arc::clone(&controller),
         Arc::clone(&clipboard),
     )?);
-    let _tray = TrayWindow::create(
+    let tray = TrayWindow::create(
         Arc::clone(&controller),
         Arc::clone(&clipboard),
         Rc::clone(&panel),
         Rc::clone(&link_fetcher),
     )?;
+    if backfill_enqueued {
+        tray.start_link_poll();
+    }
 
     let mut msg = MSG::default();
     unsafe {

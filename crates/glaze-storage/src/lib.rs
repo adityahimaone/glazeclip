@@ -5,7 +5,10 @@ pub mod error;
 pub mod history;
 pub mod vault;
 
-pub use blob::{downsample_bilinear_rgba, fit_within, BlobManager, MAX_THUMB_DIM};
+pub use blob::{
+    downsample_area_rgba, downsample_bilinear_rgba, fit_within, read_png_dimensions,
+    thumbnail_is_low_res, BlobManager, LEGACY_THUMB_DIM, MAX_THUMB_DIM,
+};
 pub use error::{Result, StorageError};
 pub use history::{
     ApplyStats, HistoryStore, StoredClip, StoredCollection, StoredCollectionItem, SyncChanges,
@@ -264,11 +267,12 @@ mod tests {
         assert!(blob_path.exists());
         assert_eq!(mgr.read_blob(&hash).unwrap(), b"sample-blob");
 
-        // 640x480 RGBA -> should downsample to 320x240 PNG
-        let rgba = vec![128u8; 640 * 480 * 4];
-        let (thumb_path, tw, th) = mgr.write_thumbnail_rgba(&hash, &rgba, 640, 480).unwrap();
+        // 1280x960 RGBA -> should downsample to 640x480 Retina PNG
+        let rgba = vec![128u8; 1280 * 960 * 4];
+        let (thumb_path, tw, th) = mgr.write_thumbnail_rgba(&hash, &rgba, 1280, 960).unwrap();
         assert!(thumb_path.exists());
-        assert_eq!((tw, th), (320, 240));
+        assert_eq!((tw, th), (640, 480));
+        assert!(!thumbnail_is_low_res(&thumb_path));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

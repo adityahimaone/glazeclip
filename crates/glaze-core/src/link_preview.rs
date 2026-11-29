@@ -315,7 +315,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 /// Pure-Rust case-insensitive HTML `<head>` metadata parser.
 ///
 /// Extracts Open Graph / Twitter Card / standard HTML title, description, `og:image`,
-/// and favicon link, decoding HTML entities and resolving relative URLs against `page_url`.
+/// and favicon link, decoding HTML entities, resolving relative URLs against `page_url`,
+/// and applying deterministic fallbacks for GitHub repos, YouTube videos, and `/favicon.ico`.
 pub fn parse_html_metadata(html: &str, page_url: &str) -> LinkMetadata {
     let head_slice = extract_head_region(html);
     let cleaned = strip_html_comments(head_slice);
@@ -329,10 +330,12 @@ pub fn parse_html_metadata(html: &str, page_url: &str) -> LinkMetadata {
     let mut meta_description: Option<String> = None;
 
     let mut og_image: Option<String> = None;
+    let mut og_image_secure: Option<String> = None;
     let mut twitter_image: Option<String> = None;
 
     let mut icon_primary: Option<String> = None;
     let mut icon_apple: Option<String> = None;
+    let mut icon_svg: Option<String> = None;
 
     let bytes = cleaned.as_bytes();
     let len = bytes.len();
@@ -373,35 +376,39 @@ pub fn parse_html_metadata(html: &str, page_url: &str) -> LinkMetadata {
             }
         } else if tag_name.eq_ignore_ascii_case("meta") {
             let attrs = parse_attributes(attr_str);
-            let prop = get_attr(&attrs, "property");
-            let name = get_attr(&attrs, "name");
-            let key = prop.or(name);
-
-            if let (Some(key), Some(content)) = (key, get_attr(&attrs, "content")) {
-                let key_lc = key.trim().to_ascii_lowercase();
-                match key_lc.as_str() {
-                    "og:title" if og_title.is_none() => {
-                        og_title = clean_text(content);
+            if let Some(content) = get_attr(&attrs, "content") {
+                for key in [get_attr(&attrs, "property"), get_attr(&attrs, "name")]
+                    .into_iter()
+                    .flatten()
+                {
+                    let key_lc = key.trim().to_ascii_lowercase();
+                    match key_lc.as_str() {
+                        "og:title" if og_title.is_none() => {
+                            og_title = clean_text(content);
+                        }
+                        "twitter:title" if twitter_title.is_none() => {
+                            twitter_title = clean_text(content);
+                        }
+                        "og:description" if og_description.is_none() => {
+                            og_description = clean_text(content);
+                        }
+                        "twitter:description" if twitter_description.is_none() => {
+                            twitter_description = clean_text(content);
+                        }
+                        "description" if meta_description.is_none() => {
+                            meta_description = clean_text(content);
+                        }
+                        "og:image:secure_url" if og_image_secure.is_none() => {
+                            og_image_secure = resolve_url(page_url, content);
+                        }
+                        "og:image" | "og:image:url" if og_image.is_none() => {
+                            og_image = resolve_url(page_url, content);
+                        }
+                        "twitter:image" | "twitter:image:src" if twitter_image.is_none() => {
+                            twitter_image = resolve_url(page_url, content);
+                        }
+                        _ => {}
                     }
-                    "twitter:title" if twitter_title.is_none() => {
-                        twitter_title = clean_text(content);
-                    }
-                    "og:description" if og_description.is_none() => {
-                        og_description = clean_text(content);
-                    }
-                    "twitter:description" if twitter_description.is_none() => {
-                        twitter_description = clean_text(content);
-                    }
-                    "description" if meta_description.is_none() => {
-                        meta_description = clean_text(content);
-                    }
-                    "og:image" | "og:image:secure_url" | "og:image:url" if og_image.is_none() => {
-                        og_image = resolve_url(page_url, content);
-                    }
-                    "twitter:image" | "twitter:image:src" if twitter_image.is_none() => {
-                        twitter_image = resolve_url(page_url, content);
-                    }
-                    _ => {}
                 }
             }
         } else if tag_name.eq_ignore_ascii_case("link") {
@@ -416,10 +423,21 @@ pub fn parse_html_metadata(html: &str, page_url: &str) -> LinkMetadata {
                     .iter()
                     .any(|t| t == "apple-touch-icon" || t == "apple-touch-icon-precomposed");
 
-                if is_icon && icon_primary.is_none() {
-                    icon_primary = resolve_url(page_url, href);
-                } else if is_apple_icon && icon_apple.is_none() {
-                    icon_apple = resolve_url(page_url, href);
+                if is_icon || is_apple_icon {
+                    if let Some(resolved) = resolve_url(page_url, href) {
+                        let is_svg = is_svg_icon_hint(&resolved, get_attr(&attrs, "type"));
+                        if is_icon {
+                            if is_svg {
+                                if icon_svg.is_none() {
+                                    icon_svg = Some(resolved);
+                                }
+                            } else if icon_primary.is_none() {
+                                icon_primary = Some(resolved);
+                            }
+                        } else if is_apple_icon && icon_apple.is_none() {
+                            icon_apple = Some(resolved);
+                        }
+                    }
                 }
             }
         }
@@ -427,17 +445,193 @@ pub fn parse_html_metadata(html: &str, page_url: &str) -> LinkMetadata {
         i = tag_end + 1;
     }
 
+    let resolved_og_image = match (og_image, og_image_secure) {
+        (Some(img), Some(secure)) if !img.to_ascii_lowercase().starts_with("https://") => {
+            Some(secure)
+        }
+        (Some(img), _) => Some(img),
+        (None, Some(secure)) => Some(secure),
+        (None, None) => None,
+    }
+    .or(twitter_image)
+    .or_else(|| deterministic_og_image_url(page_url));
+
+    let resolved_favicon = icon_primary
+        .or(icon_apple)
+        .or(icon_svg)
+        .or_else(|| default_favicon_url(page_url));
+
     LinkMetadata {
         title: og_title.or(twitter_title).or(doc_title),
         description: og_description.or(twitter_description).or(meta_description),
-        og_image_url: og_image.or(twitter_image),
-        favicon_url: icon_primary.or(icon_apple),
+        og_image_url: resolved_og_image,
+        favicon_url: resolved_favicon,
     }
 }
 
+fn is_svg_icon_hint(url: &str, mime_type: Option<&str>) -> bool {
+    if mime_type.is_some_and(|t| t.to_ascii_lowercase().contains("svg")) {
+        return true;
+    }
+    let path_only = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    path_only.ends_with(".svg")
+}
+
+/// Returns the default `https://<host>/favicon.ico` fallback URL for a page URL.
+pub fn default_favicon_url(page_url: &str) -> Option<String> {
+    let (scheme, authority, _path) = parse_base_url(page_url)?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return None;
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(format!("https://{authority}/favicon.ico"))
+}
+
+/// Reserved top-level GitHub paths that are not repository owners.
+const GITHUB_RESERVED_OWNERS: &[&str] = &[
+    "about",
+    "account",
+    "apps",
+    "codespaces",
+    "collections",
+    "contact",
+    "customer-stories",
+    "dashboard",
+    "enterprise",
+    "events",
+    "explore",
+    "features",
+    "gist",
+    "issues",
+    "join",
+    "login",
+    "logout",
+    "marketplace",
+    "new",
+    "notifications",
+    "organizations",
+    "orgs",
+    "pricing",
+    "pulls",
+    "search",
+    "security",
+    "sessions",
+    "settings",
+    "signup",
+    "site",
+    "sponsors",
+    "stars",
+    "team",
+    "topics",
+    "trending",
+    "users",
+    "watching",
+];
+
+/// Returns a deterministic public Open Graph image URL for well-known sites when HTML
+/// metadata is absent or unavailable:
+/// - GitHub repo (`https://github.com/<owner>/<repo>`) -> `https://opengraph.githubassets.com/1/<owner>/<repo>`
+/// - YouTube video (`https://www.youtube.com/watch?v=<id>` or `https://youtu.be/<id>`) -> `https://i.ytimg.com/vi/<id>/hqdefault.jpg`
+pub fn deterministic_og_image_url(page_url: &str) -> Option<String> {
+    let (scheme, authority, path) = parse_base_url(page_url)?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+
+    // GitHub repository: https://github.com/<owner>/<repo>
+    if host == "github.com" || host == "www.github.com" {
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() == 2 {
+            let owner = segments[0];
+            let raw_repo = segments[1];
+            let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+            let owner_lc = owner.to_ascii_lowercase();
+            if is_clean_github_segment(owner)
+                && is_clean_github_segment(repo)
+                && !GITHUB_RESERVED_OWNERS.contains(&owner_lc.as_str())
+            {
+                return Some(format!(
+                    "https://opengraph.githubassets.com/1/{owner}/{repo}"
+                ));
+            }
+        }
+        return None;
+    }
+
+    // YouTube short link: https://youtu.be/<11-char-id>
+    if host == "youtu.be" || host == "www.youtu.be" {
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() == 1 && is_valid_youtube_video_id(segments[0]) {
+            return Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                segments[0]
+            ));
+        }
+        return None;
+    }
+
+    // YouTube watch / shorts / live / embed link
+    if host == "youtube.com"
+        || host == "www.youtube.com"
+        || host == "m.youtube.com"
+        || host == "music.youtube.com"
+    {
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.as_slice() == ["watch"] {
+            let without_frag = page_url.split('#').next().unwrap_or(page_url);
+            if let Some((_, query)) = without_frag.split_once('?') {
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "v" && is_valid_youtube_video_id(v) {
+                            return Some(format!("https://i.ytimg.com/vi/{v}/hqdefault.jpg"));
+                        }
+                    }
+                }
+            }
+        } else if segments.len() == 2
+            && matches!(segments[0], "shorts" | "embed" | "live")
+            && is_valid_youtube_video_id(segments[1])
+        {
+            return Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                segments[1]
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_clean_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn extract_head_region(html: &str) -> &str {
-    // Cap scan window to 128 KiB on UTF-8 char boundary
-    let max_scan = floor_char_boundary(html, html.len().min(128 * 1024));
+    // Cap scan window to 512 KiB on UTF-8 char boundary (matches HTML_MAX_BYTES)
+    let max_scan = floor_char_boundary(html, html.len().min(512 * 1024));
     let window = &html[..max_scan];
 
     let start = find_ascii_case_insensitive(window, "<head")
@@ -656,23 +850,34 @@ fn decode_html_entities(input: &str) -> String {
 }
 
 fn decode_single_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "nbsp" => Some(' '),
-        _ => {
-            let num = entity.strip_prefix('#')?;
-            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                num.parse::<u32>().ok()?
-            };
-            char::from_u32(code)
-        }
+    if entity.eq_ignore_ascii_case("amp") {
+        return Some('&');
     }
+    if entity.eq_ignore_ascii_case("quot") {
+        return Some('"');
+    }
+    if entity.eq_ignore_ascii_case("apos") {
+        return Some('\'');
+    }
+    if entity.eq_ignore_ascii_case("lt") {
+        return Some('<');
+    }
+    if entity.eq_ignore_ascii_case("gt") {
+        return Some('>');
+    }
+    if entity.eq_ignore_ascii_case("nbsp") {
+        return Some(' ');
+    }
+    let num = entity.strip_prefix('#')?;
+    let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        num.parse::<u32>().ok()?
+    };
+    if code == 0 {
+        return None;
+    }
+    char::from_u32(code)
 }
 
 fn resolve_url(page_url: &str, raw_href: &str) -> Option<String> {
@@ -918,6 +1123,132 @@ mod tests {
         assert_eq!(
             meta.favicon_url.as_deref(),
             Some("https://example.com/blog/touch.png")
+        );
+    }
+
+    #[test]
+    fn deterministic_github_repo_og_fallback_and_reserved_paths() {
+        let meta = parse_html_metadata(
+            "<html><head><title>rust-lang/rust</title></head></html>",
+            "https://github.com/rust-lang/rust",
+        );
+        assert_eq!(
+            meta.og_image_url.as_deref(),
+            Some("https://opengraph.githubassets.com/1/rust-lang/rust")
+        );
+        assert_eq!(
+            meta.favicon_url.as_deref(),
+            Some("https://github.com/favicon.ico")
+        );
+
+        // Trailing slash and query params still resolve cleanly
+        assert_eq!(
+            deterministic_og_image_url("https://github.com/tokio-rs/tokio/?tab=readme-ov-file"),
+            Some("https://opengraph.githubassets.com/1/tokio-rs/tokio".to_string())
+        );
+
+        // Reserved GitHub paths must NOT generate repo OG URLs
+        for reserved in [
+            "https://github.com/settings/profile",
+            "https://github.com/notifications/beta",
+            "https://github.com/login/oauth",
+            "https://github.com/explore/rust",
+            "https://github.com/topics/clipboard",
+            "https://github.com/marketplace/actions",
+            "https://github.com/orgs/rust-lang",
+            "https://github.com/search/advanced",
+            "https://github.com/rust-lang",
+            "https://github.com/rust-lang/rust/issues/42",
+        ] {
+            assert_eq!(
+                deterministic_og_image_url(reserved),
+                None,
+                "expected None for {reserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_youtube_video_fallback() {
+        let meta_watch = parse_html_metadata(
+            "<html><head><title>Demo</title></head></html>",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+        );
+        assert_eq!(
+            meta_watch.og_image_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
+        assert_eq!(
+            meta_watch.favicon_url.as_deref(),
+            Some("https://www.youtube.com/favicon.ico")
+        );
+
+        assert_eq!(
+            deterministic_og_image_url("https://youtu.be/abcDEF_12-9?si=xyz"),
+            Some("https://i.ytimg.com/vi/abcDEF_12-9/hqdefault.jpg".to_string())
+        );
+        assert_eq!(
+            deterministic_og_image_url("https://www.youtube.com/shorts/abcDEF_12-9"),
+            Some("https://i.ytimg.com/vi/abcDEF_12-9/hqdefault.jpg".to_string())
+        );
+        // Invalid IDs (wrong length or bad chars) rejected
+        assert_eq!(deterministic_og_image_url("https://youtu.be/shortid"), None);
+        assert_eq!(
+            deterministic_og_image_url("https://www.youtube.com/watch?v=bad!id!1234"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_single_quoted_multiline_tags_entities_and_favicon_fallback() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <meta
+              property='og:title'
+              content='It&#x27;s &quot;Crystal&quot;&nbsp;&amp;&nbsp;Fast &#8212; &lt;2ms&gt;'
+            />
+            <meta
+              name='twitter:description'
+              content='Native &#39;zero-waste&#39; dock'
+            />
+            <meta property='og:image' content='http://cdn.example.com/insecure.png' />
+            <meta property='og:image:secure_url' content='https://cdn.example.com/secure.png' />
+            <meta name='twitter:image:src' content='https://cdn.example.com/tw.png' />
+          </head>
+        </html>"#;
+
+        let meta = parse_html_metadata(html, "https://docs.example.org/v0.4.1/guide");
+        assert_eq!(
+            meta.title.as_deref(),
+            Some("It's \"Crystal\" & Fast \u{2014} <2ms>")
+        );
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Native 'zero-waste' dock")
+        );
+        // Prefers HTTPS og:image:secure_url over insecure http:// og:image
+        assert_eq!(
+            meta.og_image_url.as_deref(),
+            Some("https://cdn.example.com/secure.png")
+        );
+        // No <link rel="icon"> tag -> falls back to https://<host>/favicon.ico
+        assert_eq!(
+            meta.favicon_url.as_deref(),
+            Some("https://docs.example.org/favicon.ico")
+        );
+    }
+
+    #[test]
+    fn prefers_raster_icon_over_svg_when_both_present() {
+        let html = r#"<html><head>
+            <link rel="icon" type="image/svg+xml" href="https://github.githubassets.com/favicons/favicon.svg" />
+            <link rel="alternate icon" type="image/png" href="https://github.githubassets.com/favicons/favicon.png" />
+        </head></html>"#;
+        let meta = parse_html_metadata(html, "https://github.com/rust-lang/rust");
+        assert_eq!(
+            meta.favicon_url.as_deref(),
+            Some("https://github.githubassets.com/favicons/favicon.png")
         );
     }
 }

@@ -1,18 +1,23 @@
-//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip v0.4 ("Kinetic Prism") on Windows.
+//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip v0.4.1
+//! ("Crystal Media & Zero-Waste Dock") on Windows.
 //!
 //! Features:
-//! - Bounded `ScrollPhysics` with `0.35×` rubber-band overscroll, spring-back, dynamic
-//!   28px edge scroll-fade gradients, and auto-hiding 4px capsule scrollbar.
+//! - Bounded `ScrollPhysics` with `0.35x` rubber-band overscroll, spring-back, dynamic
+//!   28px edge scroll-fade gradients, and auto-hiding 3px capsule scrollbar tucked cleanly
+//!   inside the symmetric 12px bottom gutter (ADR-034).
+//! - Aspect-fit Image Rendering (ADR-032) clipped to an 8px rounded rect + 1px inner border.
+//! - 1:1 PastePal Rich Link Card Anatomy (ADR-033): light-backed 8px OG preview frame,
+//!   bold 2-line `link_title`, muted URL, and favicon/globe + `N characters` footer.
 //! - Morphing Search Capsule (`SpringConfig::SEARCH_MORPH`, `28px -> 248px`) with frosted fill,
-//!   accent focus rim, leading `GlazeIcon::Search`, live match-count pill, and vector `×` clear.
-//! - 1:1 clean card anatomy (top-left icon badge, tabular relative timestamp, dynamic staggered
-//!   `Ctrl+1`–`Ctrl+9` modifier reveal, `Q1`/`Q2`/`Q3` paste queue badge, rich OG link cards).
-//! - Joyful copy/paste celebration (`scale 0.975` press compression, `260ms` cyan-violet prism
-//!   shimmer sweep, floating frosted Checkmark pill toast with animated checkmark draw).
+//!   accent focus rim, leading `GlazeIcon::Search`, live match-count pill, and vector close glyph.
+//! - Inside-Card Prism Glass Pill Stamp celebration (ADR-035): `scale 0.975` press compression,
+//!   `260ms` cyan-violet prism shimmer sweep, `420ms` accent border pulse, and lower-center
+//!   frosted Checkmark pill stamp (or compact chrome-bar pill for global actions).
 //! - Detail Inspector (`Ctrl+I`), Inline Text Editor (`Ctrl+E`), Quick Look (`Space`), and
 //!   Pinboard Rename overlay. Zero emojis anywhere in the rendered UI.
 
 use std::ffi::c_void;
+use std::path::Path;
 
 use glaze_core::classify::CodeLanguage;
 use glaze_core::highlight::{tokenize, TokenKind};
@@ -23,7 +28,7 @@ use glaze_core::theme::{
     format_byte_size, format_relative_time, CornerMask, PanelEdge, PanelFrameMode,
     SettingsSurfaces, ShelfDensity, ThemePalette,
 };
-use glaze_storage::StoredClip;
+use glaze_storage::{read_png_dimensions, StoredClip};
 use windows::core::{w, Interface, HRESULT, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -48,11 +53,11 @@ use crate::win::icons::{
     draw_close_x, draw_icon,
 };
 
-/// Layout spacing constants.
+/// Layout spacing constants (ADR-034 tight 266px dock with symmetric 12px bottom margin).
 pub const CARD_GAP: f32 = 12.0;
 pub const STRIP_PADDING_X: f32 = 14.0;
 pub const CHROME_ROW_HEIGHT: f32 = 34.0;
-pub const FOOTER_HEIGHT: f32 = 26.0;
+pub const DOCK_BOTTOM_MARGIN: f32 = 12.0;
 
 /// Morphing search capsule geometry constants.
 pub const SEARCH_COLLAPSED_W: f32 = 28.0;
@@ -62,10 +67,11 @@ pub const SEARCH_CAPSULE_H: f32 = 28.0;
 const CMD_BADGE_STAGGER_MS: f32 = 15.0;
 const CMD_BADGE_MIN_SCALE: f32 = 0.90;
 const SHIMMER_DURATION_MS: f32 = 260.0;
-const TOAST_HOLD_MS: f32 = 1400.0;
+const BORDER_PULSE_DURATION_MS: f32 = 420.0;
+const STAMP_HOLD_MS: f32 = 1100.0;
 const PRESS_HOLD_MS: f32 = 85.0;
 const WHEEL_RELEASE_DELAY_MS: f32 = 90.0;
-const SCROLLBAR_FADE_DELAY_MS: f32 = 600.0;
+const SCROLLBAR_FADE_DELAY_MS: f32 = 650.0;
 
 /// Interactive chrome bar and overlay actions hit-tested from rendered rects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,17 +118,19 @@ pub struct TickOutcome {
     pub search_animating: bool,
 }
 
-/// Tactile celebration state for copy, paste, transform, queue, and edit confirmations.
+/// Tactile celebration state for copy, paste, transform, queue, and edit confirmations (ADR-035).
 struct JoyfulFeedbackState {
     card_idx: Option<usize>,
     press_scale: SpringState,
     press_hold_ms: f32,
     shimmer_elapsed_ms: f32,
     shimmer_active: bool,
+    border_pulse_elapsed_ms: f32,
+    border_pulse_active: bool,
     reduce_flash_ms: f32,
-    toast_t: SpringState,
-    toast_hold_remaining_ms: f32,
-    toast_text: Option<String>,
+    stamp_t: SpringState,
+    stamp_hold_remaining_ms: f32,
+    stamp_text: Option<String>,
     check_progress: f32,
 }
 
@@ -134,10 +142,12 @@ impl Default for JoyfulFeedbackState {
             press_hold_ms: 0.0,
             shimmer_elapsed_ms: 0.0,
             shimmer_active: false,
+            border_pulse_elapsed_ms: 0.0,
+            border_pulse_active: false,
             reduce_flash_ms: 0.0,
-            toast_t: SpringState::new(0.0),
-            toast_hold_remaining_ms: 0.0,
-            toast_text: None,
+            stamp_t: SpringState::new(0.0),
+            stamp_hold_remaining_ms: 0.0,
+            stamp_text: None,
             check_progress: 0.0,
         }
     }
@@ -150,11 +160,13 @@ pub struct PanelRenderer {
     stroke_style: Option<ID2D1StrokeStyle>,
     target: Option<ID2D1HwndRenderTarget>,
     font_title: IDWriteTextFormat,
+    font_link_title: IDWriteTextFormat,
     font_body: IDWriteTextFormat,
     font_mono: IDWriteTextFormat,
     font_badge: IDWriteTextFormat,
     font_badge_right: IDWriteTextFormat,
     font_shortcut: IDWriteTextFormat,
+    font_stamp: IDWriteTextFormat,
 
     // Bounded kinetic scroll physics
     scroll: ScrollPhysics,
@@ -208,6 +220,12 @@ impl PanelRenderer {
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             13.0,
         )?;
+        let font_link_title = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_BOLD,
+            11.8,
+        )?;
         let font_body = create_text_format(
             &dwrite_factory,
             w!("Segoe UI Variable"),
@@ -241,6 +259,12 @@ impl PanelRenderer {
             DWRITE_FONT_WEIGHT_BOLD,
             9.5,
         )?;
+        let font_stamp = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_BOLD,
+            11.0,
+        )?;
 
         Ok(Self {
             d2d_factory,
@@ -248,11 +272,13 @@ impl PanelRenderer {
             stroke_style,
             target: None,
             font_title,
+            font_link_title,
             font_body,
             font_mono,
             font_badge,
             font_badge_right,
             font_shortcut,
+            font_stamp,
             scroll: ScrollPhysics::new(),
             last_viewport_span: 0.0,
             last_content_span: 0.0,
@@ -436,35 +462,46 @@ impl PanelRenderer {
         true
     }
 
-    /// Triggers joyful copy/paste/transform celebration: `scale 0.975` card press compression,
-    /// `260ms` cyan-violet prism shimmer sweep, and floating frosted Checkmark pill toast.
+    /// Triggers joyful copy/paste/transform celebration (ADR-035): `scale 0.975` card press
+    /// compression, `260ms` cyan-violet prism shimmer sweep, `420ms` accent border pulse, and
+    /// lower-center Inside-Card Prism Glass Pill Stamp (or compact chrome-bar pill when
+    /// `card_idx` is `None`).
     pub fn trigger_celebration(
         &mut self,
         card_idx: Option<usize>,
         toast: Option<String>,
         reduce_motion: bool,
     ) {
-        if let Some(idx) = card_idx {
-            self.celebration.card_idx = Some(idx);
+        self.celebration.card_idx = card_idx;
+        if card_idx.is_some() {
             if reduce_motion {
                 self.celebration.press_scale = SpringState::new(1.0);
                 self.celebration.press_hold_ms = 0.0;
                 self.celebration.shimmer_active = false;
-                self.celebration.reduce_flash_ms = 160.0;
+                self.celebration.border_pulse_active = false;
+                self.celebration.reduce_flash_ms = BORDER_PULSE_DURATION_MS;
             } else {
                 self.celebration.press_scale.set_target(0.975);
                 self.celebration.press_hold_ms = PRESS_HOLD_MS;
                 self.celebration.shimmer_elapsed_ms = 0.0;
                 self.celebration.shimmer_active = true;
+                self.celebration.border_pulse_elapsed_ms = 0.0;
+                self.celebration.border_pulse_active = true;
                 self.celebration.reduce_flash_ms = 0.0;
             }
+        } else {
+            self.celebration.press_scale = SpringState::new(1.0);
+            self.celebration.press_hold_ms = 0.0;
+            self.celebration.shimmer_active = false;
+            self.celebration.border_pulse_active = false;
+            self.celebration.reduce_flash_ms = 0.0;
         }
 
         if let Some(msg) = toast.filter(|s| !s.is_empty()) {
-            let already_visible = self.celebration.toast_t.value > 0.4;
-            self.celebration.toast_text = Some(msg);
-            self.celebration.toast_t.set_target(1.0);
-            self.celebration.toast_hold_remaining_ms = TOAST_HOLD_MS;
+            let already_visible = self.celebration.stamp_t.value > 0.4;
+            self.celebration.stamp_text = Some(msg);
+            self.celebration.stamp_t.set_target(1.0);
+            self.celebration.stamp_hold_remaining_ms = STAMP_HOLD_MS;
             self.celebration.check_progress = if reduce_motion {
                 1.0
             } else if already_visible {
@@ -570,7 +607,8 @@ impl PanelRenderer {
             }
         }
 
-        // 4. Joyful celebration: press compression, 260ms prism shimmer, checkmark toast
+        // 4. Joyful celebration: press compression, 260ms prism shimmer, 420ms accent border pulse,
+        // and Inside-Card Prism Glass Pill Stamp (or compact chrome-bar pill when card_idx is None).
         if self.celebration.press_hold_ms > 0.0 {
             self.celebration.press_hold_ms = (self.celebration.press_hold_ms - dt_ms).max(0.0);
             if self.celebration.press_hold_ms == 0.0 {
@@ -578,16 +616,19 @@ impl PanelRenderer {
             }
             active = true;
         }
-        let press_cfg = if self.celebration.press_scale.target < 0.99 {
-            SpringConfig::SNAPPY
+        let press_moving = if self.celebration.press_scale.target < 0.99 {
+            self.celebration
+                .press_scale
+                .step(dt_secs, SpringConfig::SNAPPY, reduce_motion)
         } else {
-            SpringConfig::STANDARD
+            self.celebration.press_scale.step_damped(
+                dt_secs,
+                SpringConfig::BOUNCY_JOY.duration_ms,
+                SpringConfig::BOUNCY_JOY_ZETA,
+                reduce_motion,
+            )
         };
-        if self
-            .celebration
-            .press_scale
-            .step(dt_secs, press_cfg, reduce_motion)
-        {
+        if press_moving {
             active = true;
         }
 
@@ -601,6 +642,16 @@ impl PanelRenderer {
             }
         }
 
+        if self.celebration.border_pulse_active {
+            self.celebration.border_pulse_elapsed_ms += dt_ms;
+            if self.celebration.border_pulse_elapsed_ms >= BORDER_PULSE_DURATION_MS {
+                self.celebration.border_pulse_active = false;
+                self.celebration.border_pulse_elapsed_ms = 0.0;
+            } else {
+                active = true;
+            }
+        }
+
         if self.celebration.reduce_flash_ms > 0.0 {
             self.celebration.reduce_flash_ms = (self.celebration.reduce_flash_ms - dt_ms).max(0.0);
             if self.celebration.reduce_flash_ms > 0.0 {
@@ -608,14 +659,13 @@ impl PanelRenderer {
             }
         }
 
-        if self.celebration.toast_text.is_some() {
-            if self.celebration.toast_t.target > 0.5 {
-                let cfg = if reduce_motion {
-                    SpringConfig::SNAPPY
-                } else {
-                    SpringConfig::STANDARD
-                };
-                if self.celebration.toast_t.step(dt_secs, cfg, false) {
+        if self.celebration.stamp_text.is_some() {
+            if self.celebration.stamp_t.target > 0.5 {
+                if self
+                    .celebration
+                    .stamp_t
+                    .step(dt_secs, SpringConfig::SNAPPY, false)
+                {
                     active = true;
                 }
                 if self.celebration.check_progress < 1.0 {
@@ -623,25 +673,26 @@ impl PanelRenderer {
                         (self.celebration.check_progress + dt_secs * 5.2).min(1.0);
                     active = true;
                 }
-                if self.celebration.toast_hold_remaining_ms > 0.0 {
-                    self.celebration.toast_hold_remaining_ms =
-                        (self.celebration.toast_hold_remaining_ms - dt_ms).max(0.0);
+                if self.celebration.stamp_hold_remaining_ms > 0.0 {
+                    self.celebration.stamp_hold_remaining_ms =
+                        (self.celebration.stamp_hold_remaining_ms - dt_ms).max(0.0);
                     active = true;
-                    if self.celebration.toast_hold_remaining_ms <= 0.0 {
-                        self.celebration.toast_t.set_target(0.0);
+                    if self.celebration.stamp_hold_remaining_ms <= 0.0 {
+                        self.celebration.stamp_t.set_target(0.0);
                     }
                 }
             } else {
                 let moving = self
                     .celebration
-                    .toast_t
+                    .stamp_t
                     .step(dt_secs, SpringConfig::SNAPPY, false);
-                if moving && self.celebration.toast_t.value > 0.01 {
+                if moving && self.celebration.stamp_t.value > 0.01 {
                     active = true;
                 } else {
-                    self.celebration.toast_t.value = 0.0;
-                    self.celebration.toast_t.velocity = 0.0;
-                    self.celebration.toast_text = None;
+                    self.celebration.stamp_t.value = 0.0;
+                    self.celebration.stamp_t.velocity = 0.0;
+                    self.celebration.stamp_text = None;
+                    self.celebration.card_idx = None;
                     toast_finished = true;
                 }
             }
@@ -741,11 +792,11 @@ impl PanelRenderer {
         let palette = controller.palette(system_dark);
 
         let chrome_h = Self::chrome_height_for_edge(edge);
-        let mut strip_top = chrome_h + 6.0;
+        let mut strip_top = chrome_h;
         if controller.ephemeral_secret.is_some() {
             strip_top += 40.0;
         }
-        let strip_bottom = (h - FOOTER_HEIGHT - 6.0).max(strip_top + 60.0);
+        let strip_bottom = (h - DOCK_BOTTOM_MARGIN).max(strip_top + 60.0);
 
         // Keep ScrollPhysics bounds strictly synced with current visible_clips.len().
         self.update_scroll_bounds(
@@ -858,16 +909,10 @@ impl PanelRenderer {
             } else if controller.active_tab == ActiveTab::Vault {
                 self.draw_vault_tab(&target, w, strip_top, strip_bottom, controller, &palette);
             } else {
-                self.draw_card_strip(&target, w, strip_top, strip_bottom, controller, &palette);
+                self.draw_card_strip(&target, w, h, strip_top, strip_bottom, controller, &palette);
             }
 
-            // 5. Footer status & shortcut bar.
-            self.draw_footer(&target, w, h, controller, &palette);
-
-            // 6. Floating frosted Checkmark pill toast (when animating or visible).
-            self.draw_toast_pill(&target, w, h, controller.reduce_motion, &palette);
-
-            // 7. Overlays: Quick Look (Space), Detail Inspector (Ctrl+I), Inline Edit (Ctrl+E), Pinboard Rename.
+            // 5. Overlays: Quick Look (Space), Detail Inspector (Ctrl+I), Inline Edit (Ctrl+E), Pinboard Rename.
             if let Some(ref rename_id) = self.pinboard_rename_id.clone() {
                 let current_name = controller
                     .collections
@@ -1299,7 +1344,7 @@ impl PanelRenderer {
             );
             rx = capsule_left - 6.0;
 
-            // 3. Optional Paste Queue chrome pill (`Queue N · Paste Next` + clear `×`)
+            // 3. Optional Paste Queue chrome pill (`Queue N · Paste Next` + clear `x`)
             if !controller.paste_queue.is_empty() {
                 let queue_left = self.draw_queue_chrome_pill(
                     target,
@@ -1312,7 +1357,23 @@ impl PanelRenderer {
                 rx = queue_left - 6.0;
             }
 
-            // 4. Left tabs dynamically clamped against `rx - 8.0` so nothing collides
+            // 4. Compact Chrome-Bar Feedback Pill for non-card notices (`card_idx == None`, ADR-035)
+            if self.celebration.card_idx.is_none()
+                && self.celebration.stamp_text.is_some()
+                && self.celebration.stamp_t.value > 0.01
+            {
+                let pill_left = self.draw_chrome_feedback_pill(
+                    target,
+                    rx,
+                    row1_top + 1.0,
+                    24.0,
+                    controller.reduce_motion,
+                    palette,
+                );
+                rx = pill_left - 6.0;
+            }
+
+            // 5. Left tabs dynamically clamped against `rx - 8.0` so nothing collides
             let max_left = (rx - 4.0).max(STRIP_PADDING_X + 60.0);
             let mut lx = STRIP_PADDING_X;
             for item in &left_items {
@@ -1415,6 +1476,19 @@ impl PanelRenderer {
                         row2_top,
                         pill_h,
                         controller.paste_queue.len(),
+                        palette,
+                    );
+                } else if self.celebration.card_idx.is_none()
+                    && self.celebration.stamp_text.is_some()
+                    && self.celebration.stamp_t.value > 0.01
+                    && width - STRIP_PADDING_X - rx >= 88.0
+                {
+                    let _ = self.draw_chrome_feedback_pill(
+                        target,
+                        width - STRIP_PADDING_X,
+                        row2_top + 1.0,
+                        24.0,
+                        controller.reduce_motion,
                         palette,
                     );
                 }
@@ -1812,10 +1886,12 @@ impl PanelRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_card_strip(
         &mut self,
         target: &ID2D1HwndRenderTarget,
         width: f32,
+        panel_h: f32,
         top: f32,
         bottom: f32,
         controller: &AppController,
@@ -1856,13 +1932,14 @@ impl PanelRenderer {
         );
 
         if edge.is_horizontal() {
-            let (card_w, max_card_h) = density.horizontal_card_size();
+            let (card_w, _) = density.horizontal_card_size();
             let stride = card_w + CARD_GAP;
             let first_idx =
                 ((scroll_offset - STRIP_PADDING_X - card_w).max(0.0) / stride).floor() as usize;
             let visible_count = ((width / stride).ceil() as usize) + 3;
             let last_idx = (first_idx + visible_count).min(controller.visible_clips.len());
-            let card_h = (bottom - top - 6.0).clamp(60.0, max_card_h);
+            // ADR-034: fill symmetrically down to the 12px bottom dock margin (208px at 266px dock).
+            let card_h = (bottom - top).max(120.0);
 
             for idx in first_idx..last_idx {
                 let clip = &controller.visible_clips[idx];
@@ -1927,8 +2004,8 @@ impl PanelRenderer {
 
         target.PopAxisAlignedClip();
 
-        // Auto-hiding 4px capsule scrollbar thumb (`thumb_fraction`)
-        self.draw_capsule_scrollbar(target, width, top, bottom, edge, palette);
+        // ADR-034: Auto-hiding 3px capsule scrollbar tucked cleanly inside the 12px bottom gutter.
+        self.draw_capsule_scrollbar(target, width, panel_h, top, bottom, edge, palette);
     }
 
     unsafe fn draw_edge_scroll_fades(
@@ -2069,10 +2146,12 @@ impl PanelRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_capsule_scrollbar(
         &self,
         target: &ID2D1HwndRenderTarget,
         width: f32,
+        panel_h: f32,
         top: f32,
         bottom: f32,
         edge: PanelEdge,
@@ -2104,17 +2183,18 @@ impl PanelRenderer {
                 0.0
             };
             let tx = track_start + travel * progress;
-            let ty = (bottom - 5.0).max(top + 2.0);
+            // ADR-034: 3px capsule thumb centered cleanly inside the symmetric 12px bottom gutter.
+            let ty = (panel_h - 7.5).max(bottom + 2.0);
             target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: tx,
                         top: ty,
                         right: tx + thumb_len,
-                        bottom: ty + 4.0,
+                        bottom: ty + 3.0,
                     },
-                    radiusX: 2.0,
-                    radiusY: 2.0,
+                    radiusX: 1.5,
+                    radiusY: 1.5,
                 },
                 &brush,
             );
@@ -2129,17 +2209,17 @@ impl PanelRenderer {
                 0.0
             };
             let ty = track_start + travel * progress;
-            let tx = (width - 8.0).max(4.0);
+            let tx = (width - 7.5).max(4.0);
             target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: tx,
                         top: ty,
-                        right: tx + 4.0,
+                        right: tx + 3.0,
                         bottom: ty + thumb_len,
                     },
-                    radiusX: 2.0,
-                    radiusY: 2.0,
+                    radiusX: 1.5,
+                    radiusY: 1.5,
                 },
                 &brush,
             );
@@ -2463,60 +2543,87 @@ impl PanelRenderer {
                 self.draw_code_card_body(target, body_rect, stored, &fg_primary);
             }
             ClipKind::Image => {
-                let thumb_rect = D2D_RECT_F {
-                    left: body_rect.left,
-                    top: body_rect.top,
-                    right: body_rect.right,
-                    bottom: (body_rect.bottom - 20.0).max(body_rect.top + 28.0),
+                // ADR-032: Exact centered aspect-fit rect inside `body_rect` (never stretch
+                // wide screenshots!), clipped to an 8px rounded rect + 1px inner border.
+                let dims = match (stored.clip.image_width, stored.clip.image_height) {
+                    (Some(iw), Some(ih)) if iw > 0 && ih > 0 => Some((iw, ih)),
+                    _ => stored
+                        .thumb_path
+                        .as_deref()
+                        .or(stored.blob_path.as_deref())
+                        .and_then(|p| read_png_dimensions(Path::new(p))),
                 };
+                let fit_rect = match dims {
+                    Some((iw, ih)) => compute_aspect_fit_rect(body_rect, iw as f32, ih as f32),
+                    None => body_rect,
+                };
+                let fit_w = (fit_rect.right - fit_rect.left).max(1.0);
+                let fit_h = (fit_rect.bottom - fit_rect.top).max(1.0);
+                let radius = 8.0_f32.min((fit_w * 0.5).min(fit_h * 0.5));
                 let thumb_rr = D2D1_ROUNDED_RECT {
-                    rect: thumb_rect,
-                    radiusX: palette.inner_radius,
-                    radiusY: palette.inner_radius,
+                    rect: fit_rect,
+                    radiusX: radius,
+                    radiusY: radius,
                 };
-                if let Ok(thumb_bg) =
-                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.16)))
+
+                target.PushAxisAlignedClip(&fit_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if let Some(grad) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F {
+                        x: fit_rect.left,
+                        y: fit_rect.top,
+                    },
+                    D2D_POINT_2F {
+                        x: fit_rect.right,
+                        y: fit_rect.bottom,
+                    },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(
+                                kind_accent,
+                                Some(if palette.is_light { 0.14 } else { 0.22 }),
+                            ),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(
+                                palette.accent,
+                                Some(if palette.is_light { 0.08 } else { 0.14 }),
+                            ),
+                        },
+                    ],
+                ) {
+                    target.FillRoundedRectangle(&thumb_rr, &grad);
+                } else if let Ok(thumb_bg) =
+                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.18)))
                 {
                     target.FillRoundedRectangle(&thumb_rr, &thumb_bg);
                 }
-                if let Ok(img_border) =
-                    create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
-                {
-                    target.DrawRoundedRectangle(&thumb_rr, &img_border, 1.0, None);
-                }
-                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
-                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+
+                let cx = (fit_rect.left + fit_rect.right) * 0.5;
+                let cy = (fit_rect.top + fit_rect.bottom) * 0.5;
+                let icon_half = (fit_w.min(fit_h) * 0.24).clamp(6.0, 13.0);
                 draw_icon(
                     &self.d2d_factory,
                     target,
                     GlazeIcon::Image,
                     D2D_RECT_F {
-                        left: cx - 12.0,
-                        top: cy - 12.0,
-                        right: cx + 12.0,
-                        bottom: cy + 12.0,
+                        left: cx - icon_half,
+                        top: cy - icon_half,
+                        right: cx + icon_half,
+                        bottom: cy + icon_half,
                     },
                     &fg_secondary,
                     self.stroke_style.as_ref(),
                 );
-                let dims = match (stored.clip.image_width, stored.clip.image_height) {
-                    (Some(iw), Some(ih)) => {
-                        format!("{iw}x{ih} px · {}", format_byte_size(stored.clip.byte_size))
-                    }
-                    _ => format!("Image · {}", format_byte_size(stored.clip.byte_size)),
-                };
-                draw_text(
-                    target,
-                    &dims,
-                    &self.font_badge,
-                    D2D_RECT_F {
-                        left: body_rect.left,
-                        top: thumb_rect.bottom + 4.0,
-                        right: body_rect.right,
-                        bottom: body_rect.bottom,
-                    },
-                    &fg_primary,
-                );
+                target.PopAxisAlignedClip();
+
+                if let Ok(img_border) =
+                    create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
+                {
+                    target.DrawRoundedRectangle(&thumb_rr, &img_border, 1.0, None);
+                }
             }
             ClipKind::Link => {
                 self.draw_link_card_body(
@@ -2670,34 +2777,91 @@ impl PanelRenderer {
             });
         }
 
-        // Clean card footer: favicon/globe host for Links, or subtle size/type metadata
+        // Clean card footer:
+        // - Links (ADR-033): favicon/globe badge + `N characters`
+        // - Images (ADR-032): `WxH · size`
+        // - Code/Text/Other: language/size metadata
         let footer_left = rect.left + 10.0;
         if stored.clip.kind == ClipKind::Link {
-            draw_icon(
-                &self.d2d_factory,
-                target,
-                GlazeIcon::Link,
-                D2D_RECT_F {
-                    left: footer_left,
-                    top: rect.bottom - 18.0,
-                    right: footer_left + 11.0,
-                    bottom: rect.bottom - 7.0,
-                },
-                &fg_muted,
-                self.stroke_style.as_ref(),
-            );
-            let host = stored
+            let fav_rect = D2D_RECT_F {
+                left: footer_left,
+                top: rect.bottom - 19.0,
+                right: footer_left + 14.0,
+                bottom: rect.bottom - 5.0,
+            };
+            let accent_brush =
+                create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.95))).ok();
+            let icon_brush = accent_brush.as_ref().unwrap_or(&fg_muted);
+
+            if stored.favicon_path.is_some() {
+                let fav_rr = D2D1_ROUNDED_RECT {
+                    rect: fav_rect,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                if let Ok(light_tile) = create_solid_brush(
+                    target,
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.92,
+                    },
+                ) {
+                    target.FillRoundedRectangle(&fav_rr, &light_tile);
+                }
+                if let Ok(tile_border) =
+                    create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
+                {
+                    target.DrawRoundedRectangle(&fav_rr, &tile_border, 0.75, None);
+                }
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::Link,
+                    D2D_RECT_F {
+                        left: fav_rect.left + 2.0,
+                        top: fav_rect.top + 2.0,
+                        right: fav_rect.right - 2.0,
+                        bottom: fav_rect.bottom - 2.0,
+                    },
+                    icon_brush,
+                    self.stroke_style.as_ref(),
+                );
+            } else {
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::Link,
+                    D2D_RECT_F {
+                        left: fav_rect.left + 1.0,
+                        top: fav_rect.top + 1.0,
+                        right: fav_rect.right - 1.0,
+                        bottom: fav_rect.bottom - 1.0,
+                    },
+                    icon_brush,
+                    self.stroke_style.as_ref(),
+                );
+            }
+
+            let raw_url = stored
                 .clip
-                .domain
+                .text_content
                 .as_deref()
                 .unwrap_or(stored.clip.preview.as_str());
+            let char_count = raw_url.chars().count();
+            let chars_label = if char_count == 1 {
+                "1 character".to_string()
+            } else {
+                format!("{char_count} characters")
+            };
             draw_text(
                 target,
-                host,
+                &chars_label,
                 &self.font_badge,
                 D2D_RECT_F {
-                    left: footer_left + 15.0,
-                    top: rect.bottom - 20.0,
+                    left: footer_left + 18.0,
+                    top: rect.bottom - 19.5,
                     right: footer_right,
                     bottom: rect.bottom - 4.0,
                 },
@@ -2709,6 +2873,12 @@ impl PanelRenderer {
                     let lang = stored.clip.language.as_deref().unwrap_or("code");
                     format!("{lang} · {}", format_byte_size(stored.clip.byte_size))
                 }
+                ClipKind::Image => match (stored.clip.image_width, stored.clip.image_height) {
+                    (Some(iw), Some(ih)) => {
+                        format!("{iw}x{ih} · {}", format_byte_size(stored.clip.byte_size))
+                    }
+                    _ => format_byte_size(stored.clip.byte_size),
+                },
                 _ => format_byte_size(stored.clip.byte_size),
             };
             draw_text(
@@ -2725,16 +2895,27 @@ impl PanelRenderer {
             );
         }
 
-        // 260ms Cyan-Violet Prism Shimmer Sweep (or subtle Reduce Motion border flash)
+        // ADR-035: Inside-Card Celebration — 260ms cyan-violet prism shimmer sweep,
+        // 420ms accent border pulse, and lower-center Inside-Card Prism Glass Pill Stamp.
         if is_celebrating {
             if self.celebration.shimmer_active && !controller.reduce_motion {
                 self.draw_prism_shimmer(target, rect, palette);
+            }
+            if self.celebration.border_pulse_active && !controller.reduce_motion {
+                self.draw_border_pulse(target, rr, palette);
             } else if self.celebration.reduce_flash_ms > 0.0 {
-                let flash_a = (self.celebration.reduce_flash_ms / 160.0).clamp(0.0, 1.0) * 0.35;
+                let flash_a = (self.celebration.reduce_flash_ms / BORDER_PULSE_DURATION_MS)
+                    .clamp(0.0, 1.0)
+                    * 0.65;
                 if let Ok(flash_brush) =
                     create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(flash_a)))
                 {
-                    target.DrawRoundedRectangle(&rr, &flash_brush, 2.5, None);
+                    target.DrawRoundedRectangle(&rr, &flash_brush, 2.0, None);
+                }
+            }
+            if let Some(ref msg) = self.celebration.stamp_text {
+                if self.celebration.stamp_t.value > 0.01 {
+                    self.draw_card_pill_stamp(target, rect, msg, controller.reduce_motion, palette);
                 }
             }
         }
@@ -2744,6 +2925,12 @@ impl PanelRenderer {
         }
     }
 
+    /// 1:1 PastePal Rich Link Card Anatomy (ADR-033):
+    /// - No noisy `"Link"` header and no inline `"Clean URL"` button (Clean URL lives in card menu).
+    /// - When OG preview is cached: rounded `8px` light-backed OG preview frame + bold 2-line
+    ///   `link_title` + muted URL.
+    /// - When only `link_title` is cached: bold 2-line `link_title` + muted URL.
+    /// - When metadata has not arrived yet: clean plain URL in primary text.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_link_card_body(
         &self,
@@ -2756,102 +2943,167 @@ impl PanelRenderer {
         fg_secondary: &ID2D1SolidColorBrush,
         fg_muted: &ID2D1SolidColorBrush,
     ) {
-        let is_rich = stored.link_title.is_some() || stored.thumb_path.is_some();
+        let raw_url = stored
+            .clip
+            .text_content
+            .as_deref()
+            .unwrap_or(stored.clip.preview.as_str())
+            .trim();
         let body_h = (body_rect.bottom - body_rect.top).max(20.0);
+        let has_og = stored.thumb_path.is_some();
+        let has_title = stored
+            .link_title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
 
-        if is_rich {
+        if has_og {
             let mut cursor_y = body_rect.top;
-            // Rounded OG thumbnail placeholder/bitmap frame when thumb_path is present or space allows
-            if body_h >= 68.0 {
-                let thumb_h = (body_h * 0.44).clamp(32.0, 56.0);
-                let thumb_rect = D2D_RECT_F {
+            if body_h >= 64.0 {
+                let og_h = (body_h * 0.56).clamp(48.0, 86.0);
+                let og_rect = D2D_RECT_F {
                     left: body_rect.left,
                     top: cursor_y,
                     right: body_rect.right,
-                    bottom: cursor_y + thumb_h,
+                    bottom: cursor_y + og_h,
                 };
-                let thumb_rr = D2D1_ROUNDED_RECT {
-                    rect: thumb_rect,
-                    radiusX: palette.inner_radius,
-                    radiusY: palette.inner_radius,
+                let og_rr = D2D1_ROUNDED_RECT {
+                    rect: og_rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
                 };
 
-                // Prism gradient backdrop inside OG thumbnail frame
+                // Crisp light backing (`rgba(1.0, 1.0, 1.0, 0.96)`) so transparent/light OG cards pop.
+                if let Ok(light_bg) = create_solid_brush(
+                    target,
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.96,
+                    },
+                ) {
+                    target.FillRoundedRectangle(&og_rr, &light_bg);
+                }
+
+                // Subtle prism wash over the light backing so the preview frame feels tactile.
                 let cyan = Rgba::rgb(0x06, 0xB6, 0xD4);
                 let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
                 if let Some(grad) = create_linear_gradient(
                     target,
                     D2D_POINT_2F {
-                        x: thumb_rect.left,
-                        y: thumb_rect.top,
+                        x: og_rect.left,
+                        y: og_rect.top,
                     },
                     D2D_POINT_2F {
-                        x: thumb_rect.right,
-                        y: thumb_rect.bottom,
+                        x: og_rect.right,
+                        y: og_rect.bottom,
                     },
                     &[
                         D2D1_GRADIENT_STOP {
                             position: 0.0,
-                            color: rgba_to_d2d(
-                                cyan,
-                                Some(if palette.is_light { 0.16 } else { 0.24 }),
-                            ),
+                            color: rgba_to_d2d(cyan, Some(0.11)),
                         },
                         D2D1_GRADIENT_STOP {
                             position: 1.0,
-                            color: rgba_to_d2d(
-                                violet,
-                                Some(if palette.is_light { 0.16 } else { 0.24 }),
-                            ),
+                            color: rgba_to_d2d(violet, Some(0.11)),
                         },
                     ],
                 ) {
-                    target.FillRoundedRectangle(&thumb_rr, &grad);
-                } else if let Ok(bg) =
-                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.16)))
+                    target.FillRoundedRectangle(&og_rr, &grad);
+                } else if let Ok(tint) =
+                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.10)))
                 {
-                    target.FillRoundedRectangle(&thumb_rr, &bg);
+                    target.FillRoundedRectangle(&og_rr, &tint);
+                }
+
+                // Crisp dark-on-light emblem & host pill inside the light-backed OG preview frame.
+                let cx = (og_rect.left + og_rect.right) * 0.5;
+                let cy = (og_rect.top + og_rect.bottom) * 0.5;
+                if let Ok(dark_ink) = create_solid_brush(
+                    target,
+                    &D2D1_COLOR_F {
+                        r: 0.14,
+                        g: 0.18,
+                        b: 0.26,
+                        a: 0.84,
+                    },
+                ) {
+                    let icon_y = if stored.clip.domain.is_some() && og_h >= 54.0 {
+                        cy - 7.0
+                    } else {
+                        cy
+                    };
+                    draw_icon(
+                        &self.d2d_factory,
+                        target,
+                        GlazeIcon::Image,
+                        D2D_RECT_F {
+                            left: cx - 10.0,
+                            top: icon_y - 10.0,
+                            right: cx + 10.0,
+                            bottom: icon_y + 10.0,
+                        },
+                        &dark_ink,
+                        self.stroke_style.as_ref(),
+                    );
+                    if let Some(host) = stored.clip.domain.as_deref() {
+                        if og_h >= 54.0 {
+                            draw_text(
+                                target,
+                                host,
+                                &self.font_badge,
+                                D2D_RECT_F {
+                                    left: og_rect.left + 8.0,
+                                    top: icon_y + 11.0,
+                                    right: og_rect.right - 8.0,
+                                    bottom: og_rect.bottom - 4.0,
+                                },
+                                &dark_ink,
+                            );
+                        }
+                    }
+                } else {
+                    draw_icon(
+                        &self.d2d_factory,
+                        target,
+                        GlazeIcon::Image,
+                        D2D_RECT_F {
+                            left: cx - 10.0,
+                            top: cy - 10.0,
+                            right: cx + 10.0,
+                            bottom: cy + 10.0,
+                        },
+                        fg_secondary,
+                        self.stroke_style.as_ref(),
+                    );
                 }
 
                 if let Ok(border) =
                     create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
                 {
-                    target.DrawRoundedRectangle(&thumb_rr, &border, 1.0, None);
+                    target.DrawRoundedRectangle(&og_rr, &border, 1.0, None);
                 }
-
-                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
-                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
-                let frame_icon = if stored.thumb_path.is_some() {
-                    GlazeIcon::Image
-                } else {
-                    GlazeIcon::Link
-                };
-                draw_icon(
-                    &self.d2d_factory,
-                    target,
-                    frame_icon,
-                    D2D_RECT_F {
-                        left: cx - 10.0,
-                        top: cy - 10.0,
-                        right: cx + 10.0,
-                        bottom: cy + 10.0,
-                    },
-                    fg_secondary,
-                    self.stroke_style.as_ref(),
-                );
-                cursor_y = thumb_rect.bottom + 5.0;
+                cursor_y = og_rect.bottom + 5.0;
             }
 
             let title = stored
                 .link_title
                 .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
                 .or(stored.clip.domain.as_deref())
-                .unwrap_or("Link");
-            let title_bottom = (cursor_y + 19.0).min(body_rect.bottom);
+                .unwrap_or(raw_url);
+            let remaining_h = (body_rect.bottom - cursor_y).max(0.0);
+            let title_h = if remaining_h >= 44.0 {
+                30.0
+            } else {
+                (remaining_h - 15.0).max(15.0).min(remaining_h)
+            };
+            let title_bottom = (cursor_y + title_h).min(body_rect.bottom);
             draw_text(
                 target,
                 title,
-                &self.font_title,
+                &self.font_link_title,
                 D2D_RECT_F {
                     left: body_rect.left,
                     top: cursor_y,
@@ -2861,20 +3113,49 @@ impl PanelRenderer {
                 fg_primary,
             );
 
-            let sub_top = title_bottom + 2.0;
-            if sub_top + 12.0 <= body_rect.bottom {
-                let subtitle = stored
-                    .link_description
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(stored.clip.preview.as_str());
+            let url_top = title_bottom + 2.0;
+            if url_top + 11.0 <= body_rect.bottom {
                 draw_text(
                     target,
-                    subtitle,
+                    raw_url,
                     &self.font_badge,
                     D2D_RECT_F {
                         left: body_rect.left,
-                        top: sub_top,
+                        top: url_top,
+                        right: body_rect.right,
+                        bottom: body_rect.bottom,
+                    },
+                    fg_muted,
+                );
+            }
+        } else if has_title {
+            let title = stored
+                .link_title
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(raw_url);
+            let title_bottom = (body_rect.top + 34.0).min(body_rect.bottom);
+            draw_text(
+                target,
+                title,
+                &self.font_link_title,
+                D2D_RECT_F {
+                    left: body_rect.left,
+                    top: body_rect.top,
+                    right: body_rect.right,
+                    bottom: title_bottom,
+                },
+                fg_primary,
+            );
+            let url_top = title_bottom + 4.0;
+            if url_top + 12.0 <= body_rect.bottom {
+                draw_text(
+                    target,
+                    raw_url,
+                    &self.font_badge,
+                    D2D_RECT_F {
+                        left: body_rect.left,
+                        top: url_top,
                         right: body_rect.right,
                         bottom: body_rect.bottom,
                     },
@@ -2882,31 +3163,8 @@ impl PanelRenderer {
                 );
             }
         } else {
-            let domain = stored.clip.domain.as_deref().unwrap_or("link");
-            draw_text(
-                target,
-                domain,
-                &self.font_title,
-                D2D_RECT_F {
-                    left: body_rect.left,
-                    top: body_rect.top,
-                    right: body_rect.right,
-                    bottom: (body_rect.top + 20.0).min(body_rect.bottom),
-                },
-                fg_primary,
-            );
-            draw_text(
-                target,
-                &stored.clip.preview,
-                &self.font_body,
-                D2D_RECT_F {
-                    left: body_rect.left,
-                    top: body_rect.top + 22.0,
-                    right: body_rect.right,
-                    bottom: body_rect.bottom,
-                },
-                fg_secondary,
-            );
+            // Plain URL when metadata has not arrived yet: clean primary-text URL only.
+            draw_text(target, raw_url, &self.font_body, body_rect, fg_primary);
         }
     }
 
@@ -2976,29 +3234,76 @@ impl PanelRenderer {
         }
     }
 
-    unsafe fn draw_toast_pill(
+    /// Draws the 420ms cyan/accent-to-prism-violet border pulse around the celebrated card (ADR-035).
+    unsafe fn draw_border_pulse(
         &self,
         target: &ID2D1HwndRenderTarget,
-        width: f32,
-        height: f32,
+        rr: D2D1_ROUNDED_RECT,
+        palette: &ThemePalette,
+    ) {
+        let p =
+            (self.celebration.border_pulse_elapsed_ms / BORDER_PULSE_DURATION_MS).clamp(0.0, 1.0);
+        let fade = 1.0 - p * p;
+        if fade <= 0.01 {
+            return;
+        }
+        let accent = palette.accent;
+        let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
+        let lerp_chan =
+            |a: u8, b: u8| -> f32 { (f32::from(a) + (f32::from(b) - f32::from(a)) * p) / 255.0 };
+        let r = lerp_chan(accent.r, violet.r);
+        let g = lerp_chan(accent.g, violet.g);
+        let b = lerp_chan(accent.b, violet.b);
+
+        if let Ok(glow_brush) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r,
+                g,
+                b,
+                a: 0.30 * fade,
+            },
+        ) {
+            target.DrawRoundedRectangle(&rr, &glow_brush, 3.5, None);
+        }
+        if let Ok(edge_brush) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r,
+                g,
+                b,
+                a: 0.92 * fade,
+            },
+        ) {
+            target.DrawRoundedRectangle(&rr, &edge_brush, 2.0, None);
+        }
+    }
+
+    /// Draws the Inside-Card Prism Glass Pill Stamp (`[Check] Copied` / `Pasted` / `Queued`)
+    /// centered horizontally in the lower-center of the acted card (ADR-035).
+    unsafe fn draw_card_pill_stamp(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        card_rect: D2D_RECT_F,
+        msg: &str,
         reduce_motion: bool,
         palette: &ThemePalette,
     ) {
-        let Some(ref msg) = self.celebration.toast_text else {
-            return;
-        };
-        let t = self.celebration.toast_t.value.clamp(0.0, 1.0);
+        let t = self.celebration.stamp_t.value.clamp(0.0, 1.0);
         if t <= 0.01 {
             return;
         }
 
-        let scale = if reduce_motion { 1.0 } else { 0.92 + 0.08 * t };
-        let dy = if reduce_motion { 0.0 } else { 8.0 * (1.0 - t) };
-        let pill_w =
-            ((msg.chars().count() as f32) * 6.5 + 48.0).clamp(124.0, (width - 36.0).max(124.0));
-        let pill_h = 30.0;
-        let cx = width * 0.5;
-        let cy = (height - FOOTER_HEIGHT - pill_h * 0.5 - 8.0 + dy).max(24.0);
+        let card_w = (card_rect.right - card_rect.left).max(40.0);
+        let scale = if reduce_motion { 1.0 } else { 0.88 + 0.12 * t };
+        let dy = if reduce_motion { 0.0 } else { 6.0 * (1.0 - t) };
+        let max_pill_w = (card_w - 16.0).max(76.0);
+        let pill_w = ((msg.chars().count() as f32) * 6.4 + 38.0).clamp(76.0, max_pill_w);
+        let pill_h = 26.0;
+
+        let cx = (card_rect.left + card_rect.right) * 0.5;
+        let cy =
+            (card_rect.bottom - 38.0 + dy).clamp(card_rect.top + 46.0, card_rect.bottom - 20.0);
         let half_w = pill_w * 0.5 * scale;
         let half_h = pill_h * 0.5 * scale;
         let rect = D2D_RECT_F {
@@ -3013,46 +3318,70 @@ impl PanelRenderer {
             radiusY: half_h,
         };
 
+        // Subtle soft shadow underneath the frosted pill stamp
+        let shadow_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left,
+                top: rect.top + 2.0,
+                right: rect.right,
+                bottom: rect.bottom + 2.0,
+            },
+            radiusX: half_h,
+            radiusY: half_h,
+        };
+        if let Ok(shadow) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: if palette.is_light { 0.14 * t } else { 0.34 * t },
+            },
+        ) {
+            target.FillRoundedRectangle(&shadow_rr, &shadow);
+        }
+
         let pill_bg = if palette.is_light {
             D2D1_COLOR_F {
-                r: 0.97,
-                g: 0.98,
-                b: 0.99,
+                r: 0.98,
+                g: 0.99,
+                b: 1.0,
                 a: 0.94 * t,
             }
         } else {
             D2D1_COLOR_F {
-                r: 0.11,
-                g: 0.13,
-                b: 0.18,
-                a: 0.94 * t,
+                r: 0.09,
+                g: 0.11,
+                b: 0.17,
+                a: 0.92 * t,
             }
         };
         if let Ok(bg) = create_solid_brush(target, &pill_bg) {
             target.FillRoundedRectangle(&rr, &bg);
         }
+
         let rim_color = if palette.is_light {
             D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.12 * t,
+                a: 0.14 * t,
             }
         } else {
             D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.22 * t,
+                a: 0.26 * t,
             }
         };
         if let Ok(rim) = create_solid_brush(target, &rim_color) {
             target.DrawRoundedRectangle(&rr, &rim, 1.0, None);
         }
 
-        // Leading emerald #30D158 circular badge with animated checkmark draw
-        let badge_r = 9.0 * scale;
-        let badge_cx = rect.left + 15.0 * scale;
+        // Leading emerald #30D158 circular badge with progressive checkmark draw
+        let badge_r = 7.5 * scale;
+        let badge_cx = rect.left + 13.0 * scale;
         let badge_cy = cy;
         if let Ok(emerald) =
             create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(0x30, 0xD1, 0x58), Some(t)))
@@ -3078,7 +3407,7 @@ impl PanelRenderer {
                 a: t,
             },
         ) {
-            let check_half = 5.5 * scale;
+            let check_half = 4.6 * scale;
             draw_checkmark_progress(
                 &self.d2d_factory,
                 target,
@@ -3102,16 +3431,153 @@ impl PanelRenderer {
             draw_text(
                 target,
                 msg,
-                &self.font_badge,
+                &self.font_stamp,
                 D2D_RECT_F {
-                    left: badge_cx + badge_r + 8.0 * scale,
-                    top: rect.top + 7.5 * scale,
-                    right: rect.right - 10.0 * scale,
+                    left: badge_cx + badge_r + 6.5 * scale,
+                    top: rect.top + 5.5 * scale,
+                    right: rect.right - 8.0 * scale,
                     bottom: rect.bottom,
                 },
                 &fg,
             );
         }
+    }
+
+    /// Draws the compact frosted chrome-bar feedback pill when `celebration.card_idx` is `None`
+    /// (global actions such as Undo Delete, Pinboard Renamed, Queue Cleared) so zero bottom
+    /// dock space is needed (ADR-034 / ADR-035).
+    unsafe fn draw_chrome_feedback_pill(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        right_x: f32,
+        top: f32,
+        height: f32,
+        reduce_motion: bool,
+        palette: &ThemePalette,
+    ) -> f32 {
+        let Some(ref msg) = self.celebration.stamp_text else {
+            return right_x;
+        };
+        let t = self.celebration.stamp_t.value.clamp(0.0, 1.0);
+        if t <= 0.01 {
+            return right_x;
+        }
+
+        let max_w = (right_x - STRIP_PADDING_X - 72.0).clamp(80.0, 240.0);
+        let pill_w = ((msg.chars().count() as f32) * 6.0 + 34.0).clamp(80.0, max_w);
+        let scale = if reduce_motion { 1.0 } else { 0.94 + 0.06 * t };
+        let scaled_w = pill_w * scale;
+        let scaled_h = height * scale;
+        let cy = top + height * 0.5;
+        let rect = D2D_RECT_F {
+            left: (right_x - scaled_w).max(STRIP_PADDING_X),
+            top: cy - scaled_h * 0.5,
+            right: right_x,
+            bottom: cy + scaled_h * 0.5,
+        };
+        let radius = scaled_h * 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        let pill_bg = if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.98,
+                g: 0.99,
+                b: 1.0,
+                a: 0.92 * t,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.11,
+                g: 0.14,
+                b: 0.21,
+                a: 0.90 * t,
+            }
+        };
+        if let Ok(bg) = create_solid_brush(target, &pill_bg) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        let rim_color = if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.12 * t,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.22 * t,
+            }
+        };
+        if let Ok(rim) = create_solid_brush(target, &rim_color) {
+            target.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+        }
+
+        let badge_r = 6.5 * scale;
+        let badge_cx = rect.left + 11.5 * scale;
+        if let Ok(emerald) =
+            create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(0x30, 0xD1, 0x58), Some(t)))
+        {
+            target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: badge_cx, y: cy },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &emerald,
+            );
+        }
+        if let Ok(white) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: t,
+            },
+        ) {
+            let check_half = 4.0 * scale;
+            draw_checkmark_progress(
+                &self.d2d_factory,
+                target,
+                D2D_RECT_F {
+                    left: badge_cx - check_half,
+                    top: cy - check_half,
+                    right: badge_cx + check_half,
+                    bottom: cy + check_half,
+                },
+                if reduce_motion {
+                    1.0
+                } else {
+                    self.celebration.check_progress
+                },
+                &white,
+                self.stroke_style.as_ref(),
+            );
+        }
+
+        if let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, Some(t))) {
+            draw_text(
+                target,
+                msg,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: badge_cx + badge_r + 5.5 * scale,
+                    top: rect.top + 4.5 * scale,
+                    right: rect.right - 8.0 * scale,
+                    bottom: rect.bottom,
+                },
+                &fg,
+            );
+        }
+
+        rect.left
     }
 
     unsafe fn draw_code_card_body(
@@ -3344,70 +3810,6 @@ impl PanelRenderer {
                 }
             }
         }
-    }
-
-    unsafe fn draw_footer(
-        &self,
-        target: &ID2D1HwndRenderTarget,
-        width: f32,
-        height: f32,
-        controller: &AppController,
-        palette: &ThemePalette,
-    ) {
-        let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_secondary, None)) else {
-            return;
-        };
-
-        let mut left_x = STRIP_PADDING_X;
-        if controller.settings.panel_pinned {
-            if let Ok(accent_fg) =
-                create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(1.0)))
-            {
-                draw_icon(
-                    &self.d2d_factory,
-                    target,
-                    GlazeIcon::PinFill,
-                    D2D_RECT_F {
-                        left: left_x,
-                        top: height - FOOTER_HEIGHT + 6.0,
-                        right: left_x + 12.0,
-                        bottom: height - FOOTER_HEIGHT + 18.0,
-                    },
-                    &accent_fg,
-                    self.stroke_style.as_ref(),
-                );
-            }
-            left_x += 16.0;
-        }
-
-        let pinned_prefix = if controller.settings.panel_pinned {
-            "Pinned · "
-        } else {
-            ""
-        };
-        let default_status = format!(
-            "{pinned_prefix}Enter: Paste · Hold Ctrl: 1–9 · Ctrl+I: Details · Ctrl+E: Edit · Ctrl+Shift+Q: Queue · Ctrl+F: Search · Ctrl+,: Settings"
-        );
-        let status = if self.celebration.toast_text.is_some() {
-            default_status.as_str()
-        } else {
-            controller
-                .toast_message
-                .as_deref()
-                .unwrap_or(&default_status)
-        };
-        draw_text(
-            target,
-            status,
-            &self.font_badge,
-            D2D_RECT_F {
-                left: left_x,
-                top: height - FOOTER_HEIGHT + 5.0,
-                right: width - STRIP_PADDING_X,
-                bottom: height - 4.0,
-            },
-            &fg,
-        );
     }
 
     unsafe fn draw_detail_inspector_overlay(
@@ -4012,6 +4414,31 @@ impl PanelRenderer {
                 &fg,
             );
         }
+    }
+}
+
+/// Computes the exact centered aspect-fit rectangle inside `bounds` for an image with natural
+/// dimensions `(img_w, img_h)` so wide screenshots and tall portraits are never stretched (ADR-032).
+pub(crate) fn compute_aspect_fit_rect(bounds: D2D_RECT_F, img_w: f32, img_h: f32) -> D2D_RECT_F {
+    let bw = (bounds.right - bounds.left).max(1.0);
+    let bh = (bounds.bottom - bounds.top).max(1.0);
+    if !img_w.is_finite() || !img_h.is_finite() || img_w <= 0.0 || img_h <= 0.0 {
+        return bounds;
+    }
+    let img_aspect = img_w / img_h;
+    let box_aspect = bw / bh;
+    let (fit_w, fit_h) = if img_aspect > box_aspect {
+        (bw, (bw / img_aspect).max(1.0))
+    } else {
+        ((bh * img_aspect).max(1.0), bh)
+    };
+    let dx = (bw - fit_w) * 0.5;
+    let dy = (bh - fit_h) * 0.5;
+    D2D_RECT_F {
+        left: bounds.left + dx,
+        top: bounds.top + dy,
+        right: bounds.left + dx + fit_w,
+        bottom: bounds.top + dy + fit_h,
     }
 }
 
