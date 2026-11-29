@@ -447,7 +447,7 @@ mod tests {
 
         let area_4x = downsample_area_rgba(&stripes, src_w, src_h, 16, 4);
         assert_eq!(area_4x.len(), 16 * 4 * 4);
-        for px in area_4x.chunks_exact(4) {
+        for px in area_4x.chunks(4) {
             assert!(
                 (127..=128).contains(&px[0])
                     && (127..=128).contains(&px[1])
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(bil[4], 255);
 
         let area_5x = downsample_area_rgba(&stripes5, src_w5, src_h5, 20, 2);
-        for px in area_5x.chunks_exact(4) {
+        for px in area_5x.chunks(4) {
             assert!(
                 (100..=155).contains(&px[0]) && px[3] == 255,
                 "area downsampler must not alias to 0 or 255, got {px:?}"

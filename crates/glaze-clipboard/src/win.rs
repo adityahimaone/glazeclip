@@ -105,7 +105,8 @@ fn read_global_bytes(format: u32) -> Option<Vec<u8>> {
 fn read_unicode_text() -> Option<String> {
     let bytes = read_global_bytes(u32::from(CF_UNICODETEXT.0))?;
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .chunks(2)
+        .filter(|chunk| chunk.len() == 2)
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .take_while(|&c| c != 0)
         .collect();
