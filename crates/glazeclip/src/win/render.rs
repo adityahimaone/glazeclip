@@ -1,9 +1,16 @@
-//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip v0.3 on Windows.
+//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip v0.4 ("Kinetic Prism") on Windows.
 //!
-//! Renders flush screen-edge directional rounding vs floating Pill, borderless vector
-//! chrome toolbar icons with soft hover wash, PastePal `Ctrl+1`..`Ctrl+9` quick-paste
-//! badges, card gear triggers, syntax-highlighted code cards, and Quick Look overlay.
-//! Zero emojis anywhere in the rendered UI.
+//! Features:
+//! - Bounded `ScrollPhysics` with `0.35×` rubber-band overscroll, spring-back, dynamic
+//!   28px edge scroll-fade gradients, and auto-hiding 4px capsule scrollbar.
+//! - Morphing Search Capsule (`SpringConfig::SEARCH_MORPH`, `28px -> 248px`) with frosted fill,
+//!   accent focus rim, leading `GlazeIcon::Search`, live match-count pill, and vector `×` clear.
+//! - 1:1 clean card anatomy (top-left icon badge, tabular relative timestamp, dynamic staggered
+//!   `Ctrl+1`–`Ctrl+9` modifier reveal, `Q1`/`Q2`/`Q3` paste queue badge, rich OG link cards).
+//! - Joyful copy/paste celebration (`scale 0.975` press compression, `260ms` cyan-violet prism
+//!   shimmer sweep, floating frosted Checkmark pill toast with animated checkmark draw).
+//! - Detail Inspector (`Ctrl+I`), Inline Text Editor (`Ctrl+E`), Quick Look (`Space`), and
+//!   Pinboard Rename overlay. Zero emojis anywhere in the rendered UI.
 
 use std::ffi::c_void;
 
@@ -11,6 +18,7 @@ use glaze_core::classify::CodeLanguage;
 use glaze_core::highlight::{tokenize, TokenKind};
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::{ClipKind, Rgba};
+use glaze_core::spring::{ScrollPhysics, SpringConfig, SpringState};
 use glaze_core::theme::{
     format_byte_size, format_relative_time, CornerMask, PanelEdge, PanelFrameMode,
     SettingsSurfaces, ShelfDensity, ThemePalette,
@@ -19,40 +27,65 @@ use glaze_storage::StoredClip;
 use windows::core::{w, Interface, HRESULT, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 
 use crate::controller::{ActiveTab, AppController};
-use crate::win::icons::{create_directional_rounded_rect, create_round_stroke_style, draw_icon};
+use crate::win::icons::{
+    create_directional_rounded_rect, create_round_stroke_style, draw_checkmark_progress,
+    draw_close_x, draw_icon,
+};
 
 /// Layout spacing constants.
 pub const CARD_GAP: f32 = 12.0;
 pub const STRIP_PADDING_X: f32 = 14.0;
 pub const CHROME_ROW_HEIGHT: f32 = 34.0;
-pub const SEARCH_BAR_HEIGHT: f32 = 34.0;
 pub const FOOTER_HEIGHT: f32 = 26.0;
 
-/// Interactive chrome bar actions hit-tested from rendered rects.
+/// Morphing search capsule geometry constants.
+pub const SEARCH_COLLAPSED_W: f32 = 28.0;
+pub const SEARCH_EXPANDED_W: f32 = 248.0;
+pub const SEARCH_CAPSULE_H: f32 = 28.0;
+
+const CMD_BADGE_STAGGER_MS: f32 = 15.0;
+const CMD_BADGE_MIN_SCALE: f32 = 0.90;
+const SHIMMER_DURATION_MS: f32 = 260.0;
+const TOAST_HOLD_MS: f32 = 1400.0;
+const PRESS_HOLD_MS: f32 = 85.0;
+const WHEEL_RELEASE_DELAY_MS: f32 = 90.0;
+const SCROLLBAR_FADE_DELAY_MS: f32 = 600.0;
+
+/// Interactive chrome bar and overlay actions hit-tested from rendered rects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
     SelectTab(ActiveTab),
     NewPinboard,
     ToggleSearch,
+    ClearSearch,
     CycleFilter,
     TogglePinned,
     CycleDockEdge,
     ToggleFrameMode,
     OpenSettings,
+    PasteNextQueue,
+    ClearQueue,
+    SaveInlineEdit,
+    CancelInlineEdit,
+    CloseDetail,
+    SavePinboardRename,
+    CancelPinboardRename,
 }
 
 /// Hit-test region recorded during rendering.
@@ -68,6 +101,48 @@ impl<T> HitRect<T> {
     }
 }
 
+/// Result returned from [`PanelRenderer::tick_animations`] to drive the on-demand 8ms timer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TickOutcome {
+    /// `true` while any spring, shimmer, toast, or scrollbar fade is still active.
+    pub still_active: bool,
+    /// `true` on the exact frame the floating toast finished exiting so `ctrl.toast_message` can clear.
+    pub toast_finished: bool,
+    /// `true` while the morphing search capsule is resizing (so the child `EDIT` frame stays synced).
+    pub search_animating: bool,
+}
+
+/// Tactile celebration state for copy, paste, transform, queue, and edit confirmations.
+struct JoyfulFeedbackState {
+    card_idx: Option<usize>,
+    press_scale: SpringState,
+    press_hold_ms: f32,
+    shimmer_elapsed_ms: f32,
+    shimmer_active: bool,
+    reduce_flash_ms: f32,
+    toast_t: SpringState,
+    toast_hold_remaining_ms: f32,
+    toast_text: Option<String>,
+    check_progress: f32,
+}
+
+impl Default for JoyfulFeedbackState {
+    fn default() -> Self {
+        Self {
+            card_idx: None,
+            press_scale: SpringState::new(1.0),
+            press_hold_ms: 0.0,
+            shimmer_elapsed_ms: 0.0,
+            shimmer_active: false,
+            reduce_flash_ms: 0.0,
+            toast_t: SpringState::new(0.0),
+            toast_hold_remaining_ms: 0.0,
+            toast_text: None,
+            check_progress: 0.0,
+        }
+    }
+}
+
 /// Direct2D + DirectWrite renderer bound to the GlazeClip panel HWND.
 pub struct PanelRenderer {
     d2d_factory: ID2D1Factory,
@@ -78,9 +153,36 @@ pub struct PanelRenderer {
     font_body: IDWriteTextFormat,
     font_mono: IDWriteTextFormat,
     font_badge: IDWriteTextFormat,
+    font_badge_right: IDWriteTextFormat,
     font_shortcut: IDWriteTextFormat,
-    scroll_x: f32,
-    scroll_y: f32,
+
+    // Bounded kinetic scroll physics
+    scroll: ScrollPhysics,
+    last_viewport_span: f32,
+    last_content_span: f32,
+    wheel_idle_ms: f32,
+    overscroll_pending_release: bool,
+    scrollbar_alpha: f32,
+    scrollbar_idle_ms: f32,
+
+    // Morphing search capsule spring
+    search_width_t: SpringState,
+    search_opacity_t: SpringState,
+    search_edit_rect: Option<D2D_RECT_F>,
+
+    // Dynamic Ctrl+1..9 modifier reveal springs
+    badge_springs: [SpringState; 9],
+    ctrl_held: bool,
+    ctrl_held_elapsed_ms: f32,
+
+    // Joyful celebration state
+    celebration: JoyfulFeedbackState,
+
+    // Inline overlay geometry for Win32 EDIT hosting (Edit Clip / Rename Pinboard)
+    overlay_edit_rect: Option<D2D_RECT_F>,
+    pub pinboard_rename_id: Option<String>,
+
+    // Pointer hover & hit-test registries
     hover_pos: Option<(f32, f32)>,
     chrome_hits: Vec<HitRect<ChromeAction>>,
     card_hits: Vec<HitRect<usize>>,
@@ -124,6 +226,15 @@ impl PanelRenderer {
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             10.5,
         )?;
+        let font_badge_right = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            10.5,
+        )?;
+        unsafe {
+            let _ = font_badge_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
         let font_shortcut = create_text_format(
             &dwrite_factory,
             w!("Segoe UI Variable"),
@@ -140,9 +251,24 @@ impl PanelRenderer {
             font_body,
             font_mono,
             font_badge,
+            font_badge_right,
             font_shortcut,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
+            scroll: ScrollPhysics::new(),
+            last_viewport_span: 0.0,
+            last_content_span: 0.0,
+            wheel_idle_ms: 0.0,
+            overscroll_pending_release: false,
+            scrollbar_alpha: 0.0,
+            scrollbar_idle_ms: 0.0,
+            search_width_t: SpringState::new(0.0),
+            search_opacity_t: SpringState::new(0.0),
+            search_edit_rect: None,
+            badge_springs: [SpringState::new(0.0); 9],
+            ctrl_held: false,
+            ctrl_held_elapsed_ms: 0.0,
+            celebration: JoyfulFeedbackState::default(),
+            overlay_edit_rect: None,
+            pinboard_rename_id: None,
             hover_pos: None,
             chrome_hits: Vec::new(),
             card_hits: Vec::new(),
@@ -168,25 +294,372 @@ impl PanelRenderer {
         prev_chrome != next_chrome || prev_card != next_card || prev_gear != next_gear
     }
 
-    /// Scrolls the active strip by `delta` DIPs along its primary axis.
-    pub fn scroll_by(&mut self, edge: PanelEdge, delta: f32) {
-        if edge.is_horizontal() {
-            self.scroll_x = (self.scroll_x + delta).max(0.0);
+    /// Updates `ScrollPhysics` exact bounds for the current clip count, viewport, edge, and density.
+    pub fn update_scroll_bounds(
+        &mut self,
+        clip_count: usize,
+        viewport_w: f32,
+        strip_h: f32,
+        edge: PanelEdge,
+        density: ShelfDensity,
+    ) {
+        let (content_span, viewport_span) = if edge.is_horizontal() {
+            let (card_w, _) = density.horizontal_card_size();
+            let content = if clip_count == 0 {
+                0.0
+            } else {
+                STRIP_PADDING_X * 2.0
+                    + (clip_count as f32) * card_w
+                    + (clip_count.saturating_sub(1) as f32) * CARD_GAP
+            };
+            (content, viewport_w.max(1.0))
         } else {
-            self.scroll_y = (self.scroll_y + delta).max(0.0);
+            let card_h = density.vertical_card_height();
+            let content = if clip_count == 0 {
+                0.0
+            } else {
+                (clip_count as f32) * card_h + (clip_count.saturating_sub(1) as f32) * CARD_GAP
+            };
+            (content, strip_h.max(1.0))
+        };
+        self.last_content_span = content_span;
+        self.last_viewport_span = viewport_span;
+        self.scroll.set_bounds(content_span, viewport_span);
+    }
+
+    /// Applies a mouse wheel scroll delta through `ScrollPhysics` (`0.35×` rubber-band overscroll
+    /// when `reduce_motion` is `false`, or clamped directly to `[0.0, max_scroll]` when `true`).
+    pub fn scroll_by(&mut self, delta: f32, reduce_motion: bool) {
+        if reduce_motion {
+            self.scroll.scroll_to(self.scroll.target + delta);
+            self.scroll.step(0.0, true);
+            self.overscroll_pending_release = false;
+        } else {
+            self.scroll.apply_wheel(delta);
+            self.wheel_idle_ms = 0.0;
+            self.overscroll_pending_release = true;
+        }
+        if self.last_content_span > self.last_viewport_span {
+            self.scrollbar_alpha = 0.48;
+            self.scrollbar_idle_ms = 0.0;
         }
     }
 
-    /// Resets strip scroll position back to the start (newest clip).
-    pub fn reset_scroll(&mut self) {
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
+    /// Resets strip scroll position smoothly back to the start (`0.0`).
+    pub fn reset_scroll(&mut self, reduce_motion: bool) {
+        self.scroll.scroll_to(0.0);
+        self.overscroll_pending_release = false;
+        if reduce_motion {
+            self.scroll.step(0.0, true);
+        }
     }
 
-    /// Hit-tests chrome bar buttons from the most recent render pass.
+    /// Smoothly updates `ScrollPhysics::target` so `selected_index` is visible without teleporting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_selected_visible(
+        &mut self,
+        selected_index: usize,
+        clip_count: usize,
+        viewport_w: f32,
+        strip_h: f32,
+        edge: PanelEdge,
+        density: ShelfDensity,
+        reduce_motion: bool,
+    ) {
+        self.update_scroll_bounds(clip_count, viewport_w, strip_h, edge, density);
+        if clip_count == 0 {
+            return;
+        }
+        let idx = selected_index.min(clip_count - 1);
+        let prev_target = self.scroll.target;
+        if edge.is_horizontal() {
+            let (card_w, _) = density.horizontal_card_size();
+            let item_start = STRIP_PADDING_X + (idx as f32) * (card_w + CARD_GAP);
+            self.scroll
+                .ensure_visible(item_start, card_w, viewport_w, STRIP_PADDING_X);
+        } else {
+            let card_h = density.vertical_card_height();
+            let item_start = (idx as f32) * (card_h + CARD_GAP);
+            self.scroll.ensure_visible(item_start, card_h, strip_h, 8.0);
+        }
+        if (self.scroll.target - prev_target).abs() > 0.5
+            && self.last_content_span > self.last_viewport_span
+        {
+            self.scrollbar_alpha = 0.42;
+            self.scrollbar_idle_ms = 0.0;
+        }
+        if reduce_motion {
+            self.scroll.step(0.0, true);
+        }
+    }
+
+    /// Sets the target state for the morphing search capsule (`0.0` collapsed ↔ `1.0` expanded).
+    pub fn set_search_expanded(&mut self, expanded: bool, reduce_motion: bool) {
+        let target = if expanded { 1.0 } else { 0.0 };
+        self.search_width_t.set_target(target);
+        self.search_opacity_t.set_target(target);
+        if reduce_motion {
+            self.search_width_t
+                .step(0.0, SpringConfig::SEARCH_MORPH, true);
+        }
+    }
+
+    /// Returns current morph progress `0.0..=1.0` of the search capsule.
+    pub fn search_width_progress(&self) -> f32 {
+        self.search_width_t.value.clamp(0.0, 1.0)
+    }
+
+    /// Returns the inner client rect for positioning the native Win32 `EDIT` search input.
+    pub fn search_edit_rect(&self) -> Option<D2D_RECT_F> {
+        self.search_edit_rect
+    }
+
+    /// Returns the inner client rect for positioning the inline clip editor or pinboard rename `EDIT`.
+    pub fn overlay_edit_rect(&self) -> Option<D2D_RECT_F> {
+        self.overlay_edit_rect
+    }
+
+    /// Updates whether the `Ctrl` modifier key is currently held (drives staggered `Ctrl+1`–`Ctrl+9` badges).
+    /// Returns `true` if state changed and the animation timer should wake.
+    pub fn set_ctrl_held(&mut self, held: bool) -> bool {
+        if self.ctrl_held == held {
+            return false;
+        }
+        self.ctrl_held = held;
+        if held {
+            self.ctrl_held_elapsed_ms = 0.0;
+        } else {
+            for s in &mut self.badge_springs {
+                s.set_target(0.0);
+            }
+        }
+        true
+    }
+
+    /// Triggers joyful copy/paste/transform celebration: `scale 0.975` card press compression,
+    /// `260ms` cyan-violet prism shimmer sweep, and floating frosted Checkmark pill toast.
+    pub fn trigger_celebration(
+        &mut self,
+        card_idx: Option<usize>,
+        toast: Option<String>,
+        reduce_motion: bool,
+    ) {
+        if let Some(idx) = card_idx {
+            self.celebration.card_idx = Some(idx);
+            if reduce_motion {
+                self.celebration.press_scale = SpringState::new(1.0);
+                self.celebration.press_hold_ms = 0.0;
+                self.celebration.shimmer_active = false;
+                self.celebration.reduce_flash_ms = 160.0;
+            } else {
+                self.celebration.press_scale.set_target(0.975);
+                self.celebration.press_hold_ms = PRESS_HOLD_MS;
+                self.celebration.shimmer_elapsed_ms = 0.0;
+                self.celebration.shimmer_active = true;
+                self.celebration.reduce_flash_ms = 0.0;
+            }
+        }
+
+        if let Some(msg) = toast.filter(|s| !s.is_empty()) {
+            let already_visible = self.celebration.toast_t.value > 0.4;
+            self.celebration.toast_text = Some(msg);
+            self.celebration.toast_t.set_target(1.0);
+            self.celebration.toast_hold_remaining_ms = TOAST_HOLD_MS;
+            self.celebration.check_progress = if reduce_motion {
+                1.0
+            } else if already_visible {
+                0.25
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// Advances all active springs, shimmer, toast, and scrollbar fades by `dt_secs`.
+    /// Returns [`TickOutcome`] indicating whether the 8ms timer should remain running.
+    pub fn tick_animations(
+        &mut self,
+        dt_secs: f32,
+        reduce_motion: bool,
+        search_expanded: bool,
+        always_show_shortcuts: bool,
+    ) -> TickOutcome {
+        let dt_ms = dt_secs * 1000.0;
+        let mut active = false;
+        let mut toast_finished = false;
+
+        // 1. Bounded rubber-band scroll physics + release debounce + auto-hiding capsule scrollbar
+        if self.overscroll_pending_release {
+            self.wheel_idle_ms += dt_ms;
+            if self.wheel_idle_ms >= WHEEL_RELEASE_DELAY_MS {
+                self.scroll.release_overscroll();
+                self.overscroll_pending_release = false;
+            } else {
+                active = true;
+            }
+        }
+        let scroll_moving = self.scroll.step(dt_secs, reduce_motion);
+        if scroll_moving {
+            active = true;
+            if self.last_content_span > self.last_viewport_span {
+                self.scrollbar_alpha = 0.48;
+                self.scrollbar_idle_ms = 0.0;
+            }
+        } else if self.scrollbar_alpha > 0.005 {
+            self.scrollbar_idle_ms += dt_ms;
+            if self.scrollbar_idle_ms < SCROLLBAR_FADE_DELAY_MS {
+                // Settle from 0.48 active -> 0.28 resting while waiting to fade out
+                self.scrollbar_alpha += (0.28 - self.scrollbar_alpha) * (dt_secs * 8.0).min(1.0);
+                active = true;
+            } else {
+                self.scrollbar_alpha = (self.scrollbar_alpha - dt_secs * 1.4).max(0.0);
+                if self.scrollbar_alpha > 0.005 {
+                    active = true;
+                } else {
+                    self.scrollbar_alpha = 0.0;
+                }
+            }
+        }
+
+        // 2. Morphing search capsule (`SpringConfig::SEARCH_MORPH`, 28px -> 248px)
+        let search_target = if search_expanded { 1.0 } else { 0.0 };
+        self.search_width_t.set_target(search_target);
+        self.search_opacity_t.set_target(search_target);
+        let search_w_moving =
+            self.search_width_t
+                .step(dt_secs, SpringConfig::SEARCH_MORPH, reduce_motion);
+        // Preserve gentle 120ms opacity fade even under reduce_motion
+        let search_o_moving = self
+            .search_opacity_t
+            .step(dt_secs, SpringConfig::SNAPPY, false);
+        let search_animating = search_w_moving || search_o_moving;
+        active |= search_animating;
+
+        // 3. Dynamic Ctrl+1..Ctrl+9 staggered reveal (`SpringConfig::SNAPPY`, 15ms stagger)
+        if always_show_shortcuts {
+            for s in &mut self.badge_springs {
+                s.value = 1.0;
+                s.target = 1.0;
+                s.velocity = 0.0;
+            }
+        } else {
+            if self.ctrl_held {
+                self.ctrl_held_elapsed_ms += dt_ms;
+                for (i, s) in self.badge_springs.iter_mut().enumerate() {
+                    let delay = if reduce_motion {
+                        0.0
+                    } else {
+                        (i as f32) * CMD_BADGE_STAGGER_MS
+                    };
+                    if self.ctrl_held_elapsed_ms >= delay {
+                        s.set_target(1.0);
+                    } else {
+                        active = true;
+                    }
+                }
+            } else {
+                for s in &mut self.badge_springs {
+                    s.set_target(0.0);
+                }
+            }
+            for s in &mut self.badge_springs {
+                // Keep 120ms opacity fade even under reduce_motion (scale/y locked in draw)
+                if s.step(dt_secs, SpringConfig::SNAPPY, false) {
+                    active = true;
+                }
+            }
+        }
+
+        // 4. Joyful celebration: press compression, 260ms prism shimmer, checkmark toast
+        if self.celebration.press_hold_ms > 0.0 {
+            self.celebration.press_hold_ms = (self.celebration.press_hold_ms - dt_ms).max(0.0);
+            if self.celebration.press_hold_ms == 0.0 {
+                self.celebration.press_scale.set_target(1.0);
+            }
+            active = true;
+        }
+        let press_cfg = if self.celebration.press_scale.target < 0.99 {
+            SpringConfig::SNAPPY
+        } else {
+            SpringConfig::STANDARD
+        };
+        if self
+            .celebration
+            .press_scale
+            .step(dt_secs, press_cfg, reduce_motion)
+        {
+            active = true;
+        }
+
+        if self.celebration.shimmer_active {
+            self.celebration.shimmer_elapsed_ms += dt_ms;
+            if self.celebration.shimmer_elapsed_ms >= SHIMMER_DURATION_MS {
+                self.celebration.shimmer_active = false;
+                self.celebration.shimmer_elapsed_ms = 0.0;
+            } else {
+                active = true;
+            }
+        }
+
+        if self.celebration.reduce_flash_ms > 0.0 {
+            self.celebration.reduce_flash_ms = (self.celebration.reduce_flash_ms - dt_ms).max(0.0);
+            if self.celebration.reduce_flash_ms > 0.0 {
+                active = true;
+            }
+        }
+
+        if self.celebration.toast_text.is_some() {
+            if self.celebration.toast_t.target > 0.5 {
+                let cfg = if reduce_motion {
+                    SpringConfig::SNAPPY
+                } else {
+                    SpringConfig::STANDARD
+                };
+                if self.celebration.toast_t.step(dt_secs, cfg, false) {
+                    active = true;
+                }
+                if self.celebration.check_progress < 1.0 {
+                    self.celebration.check_progress =
+                        (self.celebration.check_progress + dt_secs * 5.2).min(1.0);
+                    active = true;
+                }
+                if self.celebration.toast_hold_remaining_ms > 0.0 {
+                    self.celebration.toast_hold_remaining_ms =
+                        (self.celebration.toast_hold_remaining_ms - dt_ms).max(0.0);
+                    active = true;
+                    if self.celebration.toast_hold_remaining_ms <= 0.0 {
+                        self.celebration.toast_t.set_target(0.0);
+                    }
+                }
+            } else {
+                let moving = self
+                    .celebration
+                    .toast_t
+                    .step(dt_secs, SpringConfig::SNAPPY, false);
+                if moving && self.celebration.toast_t.value > 0.01 {
+                    active = true;
+                } else {
+                    self.celebration.toast_t.value = 0.0;
+                    self.celebration.toast_t.velocity = 0.0;
+                    self.celebration.toast_text = None;
+                    toast_finished = true;
+                }
+            }
+        }
+
+        TickOutcome {
+            still_active: active,
+            toast_finished,
+            search_animating,
+        }
+    }
+
+    /// Hit-tests chrome bar and overlay buttons from the most recent render pass.
     pub fn hit_test_chrome(&self, x: f32, y: f32) -> Option<ChromeAction> {
+        // Iterate in reverse so topmost overlays take precedence over background chrome.
         self.chrome_hits
             .iter()
+            .rev()
             .find(|h| h.contains(x, y))
             .map(|h| h.target.clone())
     }
@@ -207,7 +680,7 @@ impl PanelRenderer {
             .map(|h| h.target)
     }
 
-    /// Returns the vertical top offset for the native search EDIT box when expanded.
+    /// Returns chrome bar height for horizontal vs vertical panel edge.
     pub fn chrome_height_for_edge(edge: PanelEdge) -> f32 {
         if edge.is_horizontal() {
             CHROME_ROW_HEIGHT + 12.0
@@ -244,39 +717,7 @@ impl PanelRenderer {
         self.target = None;
     }
 
-    /// Adjusts horizontal or vertical scroll offset so `selected_index` stays in view.
-    pub fn ensure_selected_visible(
-        &mut self,
-        selected_index: usize,
-        viewport_w: f32,
-        viewport_h: f32,
-        edge: PanelEdge,
-        density: ShelfDensity,
-    ) {
-        if edge.is_horizontal() {
-            let (card_w, _) = density.horizontal_card_size();
-            let card_left = STRIP_PADDING_X + (selected_index as f32) * (card_w + CARD_GAP);
-            let card_right = card_left + card_w;
-            if card_left < self.scroll_x + STRIP_PADDING_X {
-                self.scroll_x = (card_left - STRIP_PADDING_X).max(0.0);
-            } else if card_right > self.scroll_x + viewport_w - STRIP_PADDING_X {
-                self.scroll_x = (card_right - viewport_w + STRIP_PADDING_X).max(0.0);
-            }
-        } else {
-            let card_h = density.vertical_card_height();
-            let card_top = (selected_index as f32) * (card_h + CARD_GAP);
-            let card_bottom = card_top + card_h;
-            if card_top < self.scroll_y {
-                self.scroll_y = card_top.max(0.0);
-            } else if card_bottom > self.scroll_y + viewport_h {
-                self.scroll_y = (card_bottom - viewport_h).max(0.0);
-            }
-        }
-    }
-
-    /// Renders the full GlazeClip v0.3 panel using `ThemePalette`, directional corner mask,
-    /// borderless vector chrome toolbar, horizontal or vertical virtualized card strip,
-    /// footer, and Quick Look overlay.
+    /// Renders the full GlazeClip v0.4 ("Kinetic Prism") panel.
     pub fn render(
         &mut self,
         hwnd: HWND,
@@ -290,6 +731,8 @@ impl PanelRenderer {
         self.chrome_hits.clear();
         self.card_hits.clear();
         self.card_gear_hits.clear();
+        self.search_edit_rect = None;
+        self.overlay_edit_rect = None;
 
         let w = width as f32;
         let h = height as f32;
@@ -298,18 +741,15 @@ impl PanelRenderer {
         let palette = controller.palette(system_dark);
 
         let chrome_h = Self::chrome_height_for_edge(edge);
-        let search_h = if controller.search_expanded {
-            SEARCH_BAR_HEIGHT
-        } else {
-            0.0
-        };
-        let mut strip_top = chrome_h + search_h + 6.0;
+        let mut strip_top = chrome_h + 6.0;
         if controller.ephemeral_secret.is_some() {
             strip_top += 40.0;
         }
         let strip_bottom = (h - FOOTER_HEIGHT - 6.0).max(strip_top + 60.0);
-        self.ensure_selected_visible(
-            controller.selected_index,
+
+        // Keep ScrollPhysics bounds strictly synced with current visible_clips.len().
+        self.update_scroll_bounds(
+            controller.visible_clips.len(),
             w,
             strip_bottom - strip_top,
             edge,
@@ -323,6 +763,7 @@ impl PanelRenderer {
 
         unsafe {
             target.BeginDraw();
+            set_render_transform(&target, &identity_matrix());
 
             // 1. Panel background surface with directional CornerMask & specular inner-edge rim.
             let bg_alpha = if dwm_acrylic_active && palette.uses_vibrancy {
@@ -396,11 +837,11 @@ impl PanelRenderer {
                 target.FillRectangle(&rim_rect, &rim_brush);
             }
 
-            // 2. Adaptive chrome bar: left vector tabs + right borderless vector toolbar icons.
+            // 2. Adaptive chrome bar: tabs, Queue pill, Morphing Search Capsule, right borderless tools.
             self.draw_chrome_bar(&target, w, controller, &palette);
 
             // 3. Optional Secret Guard top banner card (ADR-006).
-            let banner_top = chrome_h + search_h + 4.0;
+            let banner_top = chrome_h + 4.0;
             if let Some(ref secret) = controller.ephemeral_secret {
                 self.draw_secret_guard_banner(
                     &target,
@@ -411,7 +852,7 @@ impl PanelRenderer {
                 );
             }
 
-            // 4. Main body: Sync Pairing modal, Vault tab, or virtualized Card Strip.
+            // 4. Main body: Sync Pairing modal, Vault tab, or bounded virtualized Card Strip.
             if let Some(ref offer) = controller.active_pairing_offer {
                 self.draw_sync_pairing_panel(&target, w, strip_top, strip_bottom, offer, &palette);
             } else if controller.active_tab == ActiveTab::Vault {
@@ -423,8 +864,37 @@ impl PanelRenderer {
             // 5. Footer status & shortcut bar.
             self.draw_footer(&target, w, h, controller, &palette);
 
-            // 6. Lightweight Direct2D Quick Look overlay on Space.
-            if controller.quick_look_open {
+            // 6. Floating frosted Checkmark pill toast (when animating or visible).
+            self.draw_toast_pill(&target, w, h, controller.reduce_motion, &palette);
+
+            // 7. Overlays: Quick Look (Space), Detail Inspector (Ctrl+I), Inline Edit (Ctrl+E), Pinboard Rename.
+            if let Some(ref rename_id) = self.pinboard_rename_id.clone() {
+                let current_name = controller
+                    .collections
+                    .iter()
+                    .find(|c| c.collection.id == *rename_id)
+                    .map(|c| c.collection.name.as_str())
+                    .unwrap_or("Pinboard");
+                self.draw_pinboard_rename_overlay(&target, w, h, current_name, &palette);
+            } else if let Some(ref edit_id) = controller.edit_clip_id {
+                let clip_opt = controller
+                    .visible_clips
+                    .iter()
+                    .find(|c| c.clip.id == *edit_id)
+                    .or_else(|| controller.selected_clip());
+                if let Some(clip) = clip_opt {
+                    self.draw_inline_edit_overlay(&target, w, h, clip, &palette);
+                }
+            } else if let Some(ref detail_id) = controller.detail_clip_id {
+                let clip_opt = controller
+                    .visible_clips
+                    .iter()
+                    .find(|c| c.clip.id == *detail_id)
+                    .or_else(|| controller.selected_clip());
+                if let Some(clip) = clip_opt {
+                    self.draw_detail_inspector_overlay(&target, w, h, clip, controller, &palette);
+                }
+            } else if controller.quick_look_open {
                 if let Some(clip) = controller.selected_clip() {
                     self.draw_quick_look_overlay(&target, w, h, clip, &palette);
                 }
@@ -564,13 +1034,8 @@ impl PanelRenderer {
         let is_floating = matches!(controller.settings.frame_mode, PanelFrameMode::FloatingDeck)
             || palette.dock_margin > 0.0;
 
+        // Right-side non-search tools (Search is rendered separately as the Morphing Search Capsule)
         let right_tools: Vec<ToolbarTool> = vec![
-            ToolbarTool {
-                icon: GlazeIcon::Search,
-                label: None,
-                action: ChromeAction::ToggleSearch,
-                active: controller.search_expanded,
-            },
             ToolbarTool {
                 icon: GlazeIcon::ChevronDown,
                 label: filter_label,
@@ -618,7 +1083,6 @@ impl PanelRenderer {
                 })
                 .unwrap_or(false);
 
-            // Borderless chrome icon: NO box outline, NO idle background — soft wash on hover/active only.
             if hovered || tool.active {
                 let rr = D2D1_ROUNDED_RECT {
                     rect,
@@ -801,7 +1265,7 @@ impl PanelRenderer {
         };
 
         if edge.is_horizontal() {
-            // Single-row chrome bar: right borderless vector toolbar + left tabs.
+            // 1. Right borderless toolbar buttons (right-to-left)
             let mut rx = width - STRIP_PADDING_X;
             for tool in right_tools.iter().rev() {
                 let w_btn = match &tool.label {
@@ -818,7 +1282,38 @@ impl PanelRenderer {
                 rx -= w_btn + 4.0;
             }
 
-            let max_left = (rx - 8.0).max(STRIP_PADDING_X + 60.0);
+            // 2. Morphing Search Capsule anchored to `rx` (expands leftward 28px -> 248px)
+            let max_capsule_w = SEARCH_EXPANDED_W.min((rx - STRIP_PADDING_X - 80.0).max(120.0));
+            let capsule_left = self.draw_morphing_search_capsule(
+                target,
+                rx,
+                row1_top - 1.0,
+                max_capsule_w,
+                controller,
+                palette,
+                &hover_wash,
+                &accent_wash,
+                &accent_fg,
+                &text_primary,
+                &text_secondary,
+            );
+            rx = capsule_left - 6.0;
+
+            // 3. Optional Paste Queue chrome pill (`Queue N · Paste Next` + clear `×`)
+            if !controller.paste_queue.is_empty() {
+                let queue_left = self.draw_queue_chrome_pill(
+                    target,
+                    rx,
+                    row1_top,
+                    pill_h,
+                    controller.paste_queue.len(),
+                    palette,
+                );
+                rx = queue_left - 6.0;
+            }
+
+            // 4. Left tabs dynamically clamped against `rx - 8.0` so nothing collides
+            let max_left = (rx - 4.0).max(STRIP_PADDING_X + 60.0);
             let mut lx = STRIP_PADDING_X;
             for item in &left_items {
                 let w_pill = if item.icon_only {
@@ -861,25 +1356,403 @@ impl PanelRenderer {
             }
 
             let row2_top = row1_top + CHROME_ROW_HEIGHT;
-            let mut rx = STRIP_PADDING_X;
-            for tool in &right_tools {
-                let w_btn = match &tool.label {
-                    Some(lbl) => (lbl.chars().count() as f32 * 6.8 + 26.0).clamp(48.0, 88.0),
-                    None => 28.0,
-                };
-                if rx + w_btn > width - STRIP_PADDING_X {
-                    break;
-                }
-                let rect = D2D_RECT_F {
+            let t_search = self.search_width_t.value.clamp(0.0, 1.0);
+            if t_search > 0.02 {
+                let max_capsule_w = (width - 2.0 * STRIP_PADDING_X).clamp(120.0, SEARCH_EXPANDED_W);
+                let _ = self.draw_morphing_search_capsule(
+                    target,
+                    width - STRIP_PADDING_X,
+                    row2_top - 1.0,
+                    max_capsule_w,
+                    controller,
+                    palette,
+                    &hover_wash,
+                    &accent_wash,
+                    &accent_fg,
+                    &text_primary,
+                    &text_secondary,
+                );
+            } else {
+                let mut rx = STRIP_PADDING_X;
+                // Search trigger icon on left of row 2
+                let srch_rect = D2D_RECT_F {
                     left: rx,
                     top: row2_top,
-                    right: rx + w_btn,
+                    right: rx + 28.0,
                     bottom: row2_top + pill_h,
                 };
-                draw_toolbar_button(self, rect, tool);
-                rx += w_btn + 4.0;
+                let srch_tool = ToolbarTool {
+                    icon: GlazeIcon::Search,
+                    label: None,
+                    action: ChromeAction::ToggleSearch,
+                    active: controller.search_expanded,
+                };
+                draw_toolbar_button(self, srch_rect, &srch_tool);
+                rx += 32.0;
+
+                for tool in &right_tools {
+                    let w_btn = match &tool.label {
+                        Some(lbl) => (lbl.chars().count() as f32 * 6.8 + 26.0).clamp(48.0, 88.0),
+                        None => 28.0,
+                    };
+                    if rx + w_btn > width - STRIP_PADDING_X {
+                        break;
+                    }
+                    let rect = D2D_RECT_F {
+                        left: rx,
+                        top: row2_top,
+                        right: rx + w_btn,
+                        bottom: row2_top + pill_h,
+                    };
+                    draw_toolbar_button(self, rect, tool);
+                    rx += w_btn + 4.0;
+                }
+
+                if !controller.paste_queue.is_empty() && width - STRIP_PADDING_X - rx >= 110.0 {
+                    let _ = self.draw_queue_chrome_pill(
+                        target,
+                        width - STRIP_PADDING_X,
+                        row2_top,
+                        pill_h,
+                        controller.paste_queue.len(),
+                        palette,
+                    );
+                }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_morphing_search_capsule(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        capsule_right: f32,
+        capsule_top: f32,
+        target_expanded_w: f32,
+        controller: &AppController,
+        palette: &ThemePalette,
+        hover_wash: &ID2D1SolidColorBrush,
+        accent_wash: &ID2D1SolidColorBrush,
+        accent_fg: &ID2D1SolidColorBrush,
+        text_primary: &ID2D1SolidColorBrush,
+        text_secondary: &ID2D1SolidColorBrush,
+    ) -> f32 {
+        let t = self.search_width_t.value.clamp(0.0, 1.0);
+        let alpha_t = self.search_opacity_t.value.clamp(0.0, 1.0);
+        let capsule_w = SEARCH_COLLAPSED_W + (target_expanded_w - SEARCH_COLLAPSED_W) * t;
+        let rect = D2D_RECT_F {
+            left: (capsule_right - capsule_w).max(STRIP_PADDING_X),
+            top: capsule_top,
+            right: capsule_right,
+            bottom: capsule_top + SEARCH_CAPSULE_H,
+        };
+
+        if t <= 0.02 {
+            // Collapsed state: borderless 28×28 GlazeIcon::Search button
+            let hovered = self
+                .hover_pos
+                .map(|(hx, hy)| {
+                    hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom
+                })
+                .unwrap_or(false);
+            if hovered {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    hover_wash,
+                );
+            }
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Search,
+                D2D_RECT_F {
+                    left: cx - 7.0,
+                    top: cy - 7.0,
+                    right: cx + 7.0,
+                    bottom: cy + 7.0,
+                },
+                if hovered {
+                    text_primary
+                } else {
+                    text_secondary
+                },
+                self.stroke_style.as_ref(),
+            );
+            self.chrome_hits.push(HitRect {
+                rect,
+                target: ChromeAction::ToggleSearch,
+            });
+            return rect.left;
+        }
+
+        // Expanded / morphing frosted capsule (`radius = 14px`)
+        let radius = SEARCH_CAPSULE_H * 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let fill_color = if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.065 * alpha_t.max(t),
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.11 * alpha_t.max(t),
+            }
+        };
+        if let Ok(fill_brush) = create_solid_brush(target, &fill_color) {
+            target.FillRoundedRectangle(&rr, &fill_brush);
+        }
+
+        let border_color = if controller.search_expanded {
+            rgba_to_d2d(palette.accent, Some(0.75 * alpha_t.max(t)))
+        } else if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.10 * alpha_t.max(t),
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.14 * alpha_t.max(t),
+            }
+        };
+        if let Ok(border_brush) = create_solid_brush(target, &border_color) {
+            target.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+        }
+
+        // Leading GlazeIcon::Search spatially continuous with collapsed icon
+        let cy = (rect.top + rect.bottom) * 0.5;
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            GlazeIcon::Search,
+            D2D_RECT_F {
+                left: rect.left + 8.0,
+                top: cy - 6.5,
+                right: rect.left + 21.0,
+                bottom: cy + 6.5,
+            },
+            if controller.search_expanded {
+                accent_fg
+            } else {
+                text_secondary
+            },
+            self.stroke_style.as_ref(),
+        );
+
+        let mut trailing_reserve = 26.0;
+
+        // Clear `×` button (`20×20` hit target on right end of capsule)
+        if capsule_w >= 64.0 {
+            let clear_rect = D2D_RECT_F {
+                left: rect.right - 24.0,
+                top: cy - 10.0,
+                right: rect.right - 4.0,
+                bottom: cy + 10.0,
+            };
+            let clear_hovered = self
+                .hover_pos
+                .map(|(hx, hy)| {
+                    hx >= clear_rect.left
+                        && hx <= clear_rect.right
+                        && hy >= clear_rect.top
+                        && hy <= clear_rect.bottom
+                })
+                .unwrap_or(false);
+            if clear_hovered {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: clear_rect,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    hover_wash,
+                );
+            }
+            draw_close_x(
+                &self.d2d_factory,
+                target,
+                D2D_RECT_F {
+                    left: clear_rect.left + 4.5,
+                    top: clear_rect.top + 4.5,
+                    right: clear_rect.right - 4.5,
+                    bottom: clear_rect.bottom - 4.5,
+                },
+                if clear_hovered {
+                    text_primary
+                } else {
+                    text_secondary
+                },
+                self.stroke_style.as_ref(),
+            );
+            self.chrome_hits.push(HitRect {
+                rect: clear_rect,
+                target: ChromeAction::ClearSearch,
+            });
+        }
+
+        // Live match-count badge when search_query is non-empty
+        if !controller.search_query.is_empty() && capsule_w >= 112.0 {
+            let count_str = controller.visible_clips.len().to_string();
+            let badge_w = ((count_str.len() as f32) * 6.5 + 12.0).clamp(22.0, 44.0);
+            let badge_right = rect.right - 26.0;
+            let badge_rect = D2D_RECT_F {
+                left: badge_right - badge_w,
+                top: cy - 9.0,
+                right: badge_right,
+                bottom: cy + 9.0,
+            };
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: badge_rect,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                },
+                accent_wash,
+            );
+            draw_text(
+                target,
+                &count_str,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: badge_rect.left + 5.5,
+                    top: badge_rect.top + 1.5,
+                    right: badge_rect.right - 2.0,
+                    bottom: badge_rect.bottom,
+                },
+                accent_fg,
+            );
+            trailing_reserve += badge_w + 6.0;
+        }
+
+        // Inner rect for the borderless Win32 EDIT control
+        let edit_left = rect.left + 26.0;
+        let edit_right = (rect.right - trailing_reserve).max(edit_left + 16.0);
+        if edit_right > edit_left + 18.0 {
+            self.search_edit_rect = Some(D2D_RECT_F {
+                left: edit_left,
+                top: cy - 9.0,
+                right: edit_right,
+                bottom: cy + 9.0,
+            });
+        }
+
+        rect.left
+    }
+
+    unsafe fn draw_queue_chrome_pill(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        right_x: f32,
+        top: f32,
+        height: f32,
+        queue_len: usize,
+        palette: &ThemePalette,
+    ) -> f32 {
+        let label = format!("Queue {queue_len} · Paste Next");
+        let text_w = (label.chars().count() as f32) * 6.2;
+        let pill_w = (24.0 + text_w + 26.0).clamp(132.0, 210.0);
+        let rect = D2D_RECT_F {
+            left: (right_x - pill_w).max(STRIP_PADDING_X),
+            top,
+            right: right_x,
+            bottom: top + height,
+        };
+        let queue_accent = Rgba::rgb(0x8B, 0x5C, 0xF6);
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: height * 0.5,
+            radiusY: height * 0.5,
+        };
+        if let Ok(bg) = create_solid_brush(target, &rgba_to_d2d(queue_accent, Some(0.24))) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(queue_accent, Some(0.70))) {
+            target.DrawRoundedRectangle(&rr, &border, 1.0, None);
+        }
+        let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) else {
+            return rect.left;
+        };
+        let cy = (rect.top + rect.bottom) * 0.5;
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            GlazeIcon::Paste,
+            D2D_RECT_F {
+                left: rect.left + 8.0,
+                top: cy - 6.0,
+                right: rect.left + 20.0,
+                bottom: cy + 6.0,
+            },
+            &fg,
+            self.stroke_style.as_ref(),
+        );
+        draw_text(
+            target,
+            &label,
+            &self.font_badge,
+            D2D_RECT_F {
+                left: rect.left + 23.0,
+                top: rect.top + 5.5,
+                right: rect.right - 22.0,
+                bottom: rect.bottom,
+            },
+            &fg,
+        );
+
+        let paste_rect = D2D_RECT_F {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right - 22.0,
+            bottom: rect.bottom,
+        };
+        self.chrome_hits.push(HitRect {
+            rect: paste_rect,
+            target: ChromeAction::PasteNextQueue,
+        });
+
+        let clear_rect = D2D_RECT_F {
+            left: rect.right - 22.0,
+            top: rect.top + 3.0,
+            right: rect.right - 3.0,
+            bottom: rect.bottom - 3.0,
+        };
+        draw_close_x(
+            &self.d2d_factory,
+            target,
+            D2D_RECT_F {
+                left: clear_rect.left + 4.0,
+                top: clear_rect.top + 4.5,
+                right: clear_rect.right - 4.0,
+                bottom: clear_rect.bottom - 4.5,
+            },
+            &fg,
+            self.stroke_style.as_ref(),
+        );
+        self.chrome_hits.push(HitRect {
+            rect: clear_rect,
+            target: ChromeAction::ClearQueue,
+        });
+
+        rect.left
     }
 
     unsafe fn draw_secret_guard_banner(
@@ -969,18 +1842,34 @@ impl PanelRenderer {
         let now_ms = AppController::now_ms();
         let edge = controller.settings.panel_edge;
         let density = controller.settings.density;
+        let scroll_offset = self.scroll.offset;
+
+        // Clip cards strictly inside the strip viewport so rubber-band & vertical scroll never bleed
+        target.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: 0.0,
+                top: (top - 2.0).max(0.0),
+                right: width,
+                bottom: bottom + 2.0,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
 
         if edge.is_horizontal() {
             let (card_w, max_card_h) = density.horizontal_card_size();
             let stride = card_w + CARD_GAP;
-            let first_idx = ((self.scroll_x - STRIP_PADDING_X).max(0.0) / stride).floor() as usize;
-            let visible_count = ((width / stride).ceil() as usize) + 2;
+            let first_idx =
+                ((scroll_offset - STRIP_PADDING_X - card_w).max(0.0) / stride).floor() as usize;
+            let visible_count = ((width / stride).ceil() as usize) + 3;
             let last_idx = (first_idx + visible_count).min(controller.visible_clips.len());
-            let card_h = (bottom - top).min(max_card_h);
+            let card_h = (bottom - top - 6.0).clamp(60.0, max_card_h);
 
             for idx in first_idx..last_idx {
                 let clip = &controller.visible_clips[idx];
-                let x = STRIP_PADDING_X + (idx as f32) * stride - self.scroll_x;
+                let x = STRIP_PADDING_X + (idx as f32) * stride - scroll_offset;
+                if x + card_w < -24.0 || x > width + 24.0 {
+                    continue;
+                }
                 let rect = D2D_RECT_F {
                     left: x,
                     top,
@@ -994,6 +1883,7 @@ impl PanelRenderer {
                     idx,
                     clip,
                     idx == controller.selected_index,
+                    controller,
                     palette,
                     now_ms,
                 );
@@ -1002,21 +1892,21 @@ impl PanelRenderer {
             let card_h = density.vertical_card_height();
             let stride = card_h + CARD_GAP;
             let viewport_h = (bottom - top).max(card_h);
-            let first_idx = (self.scroll_y.max(0.0) / stride).floor() as usize;
-            let visible_count = ((viewport_h / stride).ceil() as usize) + 2;
+            let first_idx = ((scroll_offset - card_h).max(0.0) / stride).floor() as usize;
+            let visible_count = ((viewport_h / stride).ceil() as usize) + 3;
             let last_idx = (first_idx + visible_count).min(controller.visible_clips.len());
 
             for idx in first_idx..last_idx {
                 let clip = &controller.visible_clips[idx];
-                let y = top + (idx as f32) * stride - self.scroll_y;
-                if y + card_h < top || y > bottom {
+                let y = top + (idx as f32) * stride - scroll_offset;
+                if y + card_h < top - 24.0 || y > bottom + 24.0 {
                     continue;
                 }
                 let rect = D2D_RECT_F {
                     left: STRIP_PADDING_X,
                     top: y,
-                    right: (width - STRIP_PADDING_X).max(STRIP_PADDING_X + 120.0),
-                    bottom: (y + card_h).min(bottom),
+                    right: (width - STRIP_PADDING_X - 4.0).max(STRIP_PADDING_X + 120.0),
+                    bottom: y + card_h,
                 };
                 self.card_hits.push(HitRect { rect, target: idx });
                 self.draw_clip_card(
@@ -1025,10 +1915,234 @@ impl PanelRenderer {
                     idx,
                     clip,
                     idx == controller.selected_index,
+                    controller,
                     palette,
                     now_ms,
                 );
             }
+        }
+
+        // Dynamic 28px edge scroll-fade gradients (`can_scroll_start` / `can_scroll_end`)
+        self.draw_edge_scroll_fades(target, width, top, bottom, edge, palette);
+
+        target.PopAxisAlignedClip();
+
+        // Auto-hiding 4px capsule scrollbar thumb (`thumb_fraction`)
+        self.draw_capsule_scrollbar(target, width, top, bottom, edge, palette);
+    }
+
+    unsafe fn draw_edge_scroll_fades(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        top: f32,
+        bottom: f32,
+        edge: PanelEdge,
+        palette: &ThemePalette,
+    ) {
+        const FADE_SPAN: f32 = 28.0;
+        let base = palette.panel_bg;
+
+        if edge.is_horizontal() {
+            if self.scroll.can_scroll_start() {
+                let strength = (self.scroll.offset / 24.0).clamp(0.0, 1.0);
+                let rect = D2D_RECT_F {
+                    left: 0.0,
+                    top,
+                    right: FADE_SPAN,
+                    bottom,
+                };
+                if let Some(brush) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F { x: 0.0, y: top },
+                    D2D_POINT_2F {
+                        x: FADE_SPAN,
+                        y: top,
+                    },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(base, Some(0.92 * strength)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(base, Some(0.0)),
+                        },
+                    ],
+                ) {
+                    target.FillRectangle(&rect, &brush);
+                }
+            }
+            if self.scroll.can_scroll_end() {
+                let remaining = (self.scroll.max_scroll - self.scroll.offset).max(0.0);
+                let strength = (remaining / 24.0).clamp(0.0, 1.0);
+                let rect = D2D_RECT_F {
+                    left: (width - FADE_SPAN).max(0.0),
+                    top,
+                    right: width,
+                    bottom,
+                };
+                if let Some(brush) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F {
+                        x: rect.left,
+                        y: top,
+                    },
+                    D2D_POINT_2F {
+                        x: rect.right,
+                        y: top,
+                    },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(base, Some(0.0)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(base, Some(0.92 * strength)),
+                        },
+                    ],
+                ) {
+                    target.FillRectangle(&rect, &brush);
+                }
+            }
+        } else {
+            if self.scroll.can_scroll_start() {
+                let strength = (self.scroll.offset / 24.0).clamp(0.0, 1.0);
+                let rect = D2D_RECT_F {
+                    left: 0.0,
+                    top,
+                    right: width,
+                    bottom: (top + FADE_SPAN).min(bottom),
+                };
+                if let Some(brush) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F { x: 0.0, y: top },
+                    D2D_POINT_2F {
+                        x: 0.0,
+                        y: rect.bottom,
+                    },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(base, Some(0.92 * strength)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(base, Some(0.0)),
+                        },
+                    ],
+                ) {
+                    target.FillRectangle(&rect, &brush);
+                }
+            }
+            if self.scroll.can_scroll_end() {
+                let remaining = (self.scroll.max_scroll - self.scroll.offset).max(0.0);
+                let strength = (remaining / 24.0).clamp(0.0, 1.0);
+                let rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: (bottom - FADE_SPAN).max(top),
+                    right: width,
+                    bottom,
+                };
+                if let Some(brush) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F {
+                        x: 0.0,
+                        y: rect.top,
+                    },
+                    D2D_POINT_2F { x: 0.0, y: bottom },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(base, Some(0.0)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(base, Some(0.92 * strength)),
+                        },
+                    ],
+                ) {
+                    target.FillRectangle(&rect, &brush);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_capsule_scrollbar(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        top: f32,
+        bottom: f32,
+        edge: PanelEdge,
+        palette: &ThemePalette,
+    ) {
+        if self.scrollbar_alpha <= 0.01 {
+            return;
+        }
+        let Some((start_frac, len_frac)) = self
+            .scroll
+            .thumb_fraction(self.last_viewport_span, self.last_content_span)
+        else {
+            return;
+        };
+
+        let thumb_color = rgba_to_d2d(palette.text_primary, Some(self.scrollbar_alpha));
+        let Ok(brush) = create_solid_brush(target, &thumb_color) else {
+            return;
+        };
+
+        if edge.is_horizontal() {
+            let track_start = STRIP_PADDING_X;
+            let track_len = (width - 2.0 * STRIP_PADDING_X).max(40.0);
+            let thumb_len = (track_len * len_frac).max(28.0).min(track_len);
+            let travel = (track_len - thumb_len).max(0.0);
+            let progress = if len_frac < 0.999 {
+                (start_frac / (1.0 - len_frac)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let tx = track_start + travel * progress;
+            let ty = (bottom - 5.0).max(top + 2.0);
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: tx,
+                        top: ty,
+                        right: tx + thumb_len,
+                        bottom: ty + 4.0,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &brush,
+            );
+        } else {
+            let track_start = top + 4.0;
+            let track_len = (bottom - top - 8.0).max(40.0);
+            let thumb_len = (track_len * len_frac).max(28.0).min(track_len);
+            let travel = (track_len - thumb_len).max(0.0);
+            let progress = if len_frac < 0.999 {
+                (start_frac / (1.0 - len_frac)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ty = track_start + travel * progress;
+            let tx = (width - 8.0).max(4.0);
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: tx,
+                        top: ty,
+                        right: tx + 4.0,
+                        bottom: ty + thumb_len,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &brush,
+            );
         }
     }
 
@@ -1040,6 +2154,7 @@ impl PanelRenderer {
         index: usize,
         stored: &StoredClip,
         selected: bool,
+        controller: &AppController,
         palette: &ThemePalette,
         now_ms: i64,
     ) {
@@ -1049,6 +2164,19 @@ impl PanelRenderer {
                 hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom
             })
             .unwrap_or(false);
+
+        let is_celebrating = self.celebration.card_idx == Some(index);
+        let scale = if is_celebrating && !controller.reduce_motion {
+            self.celebration.press_scale.value
+        } else {
+            1.0
+        };
+        let transformed = (scale - 1.0).abs() > 0.0005;
+        if transformed {
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            set_render_transform(target, &scale_around_matrix(scale, cx, cy));
+        }
 
         let kind_accent = AppController::card_accent(stored.clip.kind);
         let rr = D2D1_ROUNDED_RECT {
@@ -1077,12 +2205,12 @@ impl PanelRenderer {
             target.DrawRoundedRectangle(&rr, &border_brush, if selected { 2.0 } else { 1.0 }, None);
         }
 
-        // Top kind-accent header bar with top-only directional rounding.
+        // Top subtle kind-accent header wash with top-only directional rounding.
         let header_rect = D2D_RECT_F {
             left: rect.left,
             top: rect.top,
             right: rect.right,
-            bottom: rect.top + 28.0,
+            bottom: rect.top + 30.0,
         };
         if let Ok(header_geo) = create_directional_rounded_rect(
             &self.d2d_factory,
@@ -1095,7 +2223,7 @@ impl PanelRenderer {
                 bottom_right: false,
             },
         ) {
-            if let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.20)))
+            if let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.16)))
             {
                 target.FillGeometry(&header_geo, &accent_bg, None);
             }
@@ -1103,56 +2231,153 @@ impl PanelRenderer {
 
         let Ok(fg_primary) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None))
         else {
+            if transformed {
+                set_render_transform(target, &identity_matrix());
+            }
             return;
         };
         let Ok(fg_secondary) =
             create_solid_brush(target, &rgba_to_d2d(palette.text_secondary, None))
         else {
+            if transformed {
+                set_render_transform(target, &identity_matrix());
+            }
             return;
         };
         let Ok(fg_muted) = create_solid_brush(target, &rgba_to_d2d(palette.text_muted, None))
         else {
+            if transformed {
+                set_render_transform(target, &identity_matrix());
+            }
             return;
         };
 
-        // Header left kind vector glyph
-        draw_icon(
-            &self.d2d_factory,
-            target,
-            icon_for_clip_kind(stored.clip.kind),
-            D2D_RECT_F {
-                left: rect.left + 8.0,
-                top: rect.top + 7.5,
-                right: rect.left + 21.0,
-                bottom: rect.top + 20.5,
-            },
-            &fg_primary,
-            self.stroke_style.as_ref(),
-        );
+        // 1:1 CLEAN CARD HEADER:
+        // Left: crisp 20x20 rounded app/kind icon badge ONLY (no noisy app-name text!).
+        let icon_badge = D2D_RECT_F {
+            left: rect.left + 8.0,
+            top: rect.top + 5.0,
+            right: rect.left + 28.0,
+            bottom: rect.top + 25.0,
+        };
+        if let Ok(badge_fill) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.24))) {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: icon_badge,
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &badge_fill,
+            );
+        }
+        if let Ok(icon_fg) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(1.0))) {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                icon_for_clip_kind(stored.clip.kind),
+                D2D_RECT_F {
+                    left: icon_badge.left + 3.5,
+                    top: icon_badge.top + 3.5,
+                    right: icon_badge.right - 3.5,
+                    bottom: icon_badge.bottom - 3.5,
+                },
+                &icon_fg,
+                self.stroke_style.as_ref(),
+            );
+        }
 
-        // PastePal blue Ctrl+1..Ctrl+9 quick-paste badge on top-right of header for slots 0..8
-        let mut header_text_right = rect.right - 8.0;
+        // Dynamic Ctrl+1..Ctrl+9 badge beside top-left icon (staggered SNAPPY reveal on Ctrl hold,
+        // or permanently visible when settings.always_show_shortcuts is true).
+        let mut header_left_end = icon_badge.right + 6.0;
         if index < 9 {
-            let badge_w = 44.0;
-            let badge_h = 17.0;
-            let badge_rect = D2D_RECT_F {
-                left: (rect.right - badge_w - 7.0).max(rect.left + 80.0),
-                top: rect.top + 5.5,
-                right: rect.right - 7.0,
-                bottom: rect.top + 5.5 + badge_h,
+            let t = if controller.settings.always_show_shortcuts {
+                1.0
+            } else {
+                self.badge_springs[index].value.clamp(0.0, 1.0)
             };
-            header_text_right = badge_rect.left - 6.0;
+            if t > 0.02 {
+                let badge_scale = if controller.reduce_motion {
+                    1.0
+                } else {
+                    CMD_BADGE_MIN_SCALE + (1.0 - CMD_BADGE_MIN_SCALE) * t
+                };
+                let dy = if controller.reduce_motion {
+                    0.0
+                } else {
+                    -3.0 * (1.0 - t)
+                };
+                let bw = 42.0 * badge_scale;
+                let bh = 18.0 * badge_scale;
+                let cx = header_left_end + 21.0;
+                let cy = rect.top + 15.0 + dy;
+                let badge_rect = D2D_RECT_F {
+                    left: cx - bw * 0.5,
+                    top: cy - bh * 0.5,
+                    right: cx + bw * 0.5,
+                    bottom: cy + bh * 0.5,
+                };
 
-            let surfaces = SettingsSurfaces::for_appearance(palette.is_light);
-            if let Ok(blue_bg) = create_solid_brush(target, &rgba_to_d2d(surfaces.blue, Some(0.95)))
-            {
+                let surfaces = SettingsSurfaces::for_appearance(palette.is_light);
+                if let Ok(blue_bg) =
+                    create_solid_brush(target, &rgba_to_d2d(surfaces.blue, Some(0.95 * t)))
+                {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: badge_rect,
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        },
+                        &blue_bg,
+                    );
+                }
+                if let Ok(white_fg) = create_solid_brush(
+                    target,
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: t,
+                    },
+                ) {
+                    let shortcut_label = format!("Ctrl+{}", index + 1);
+                    draw_text(
+                        target,
+                        &shortcut_label,
+                        &self.font_shortcut,
+                        D2D_RECT_F {
+                            left: badge_rect.left + 4.5,
+                            top: badge_rect.top + 2.5,
+                            right: badge_rect.right - 2.0,
+                            bottom: badge_rect.bottom,
+                        },
+                        &white_fg,
+                    );
+                }
+                header_left_end += 46.0;
+            }
+        }
+
+        // Top-right header slot: optional Q1/Q2/Q3 Paste Queue badge + optional Pin icon + tabular relative timestamp
+        let mut header_right = rect.right - 8.0;
+
+        if let Some(qpos) = controller.queue_position(&stored.clip.id) {
+            let q_label = format!("Q{qpos}");
+            let qw = ((q_label.len() as f32) * 6.4 + 12.0).clamp(24.0, 42.0);
+            let q_rect = D2D_RECT_F {
+                left: header_right - qw,
+                top: rect.top + 6.0,
+                right: header_right,
+                bottom: rect.top + 24.0,
+            };
+            let q_color = Rgba::rgb(0x8B, 0x5C, 0xF6);
+            if let Ok(q_bg) = create_solid_brush(target, &rgba_to_d2d(q_color, Some(0.94))) {
                 target.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: badge_rect,
-                        radiusX: 5.0,
-                        radiusY: 5.0,
+                        rect: q_rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
                     },
-                    &blue_bg,
+                    &q_bg,
                 );
             }
             if let Ok(white_fg) = create_solid_brush(
@@ -1164,43 +2389,64 @@ impl PanelRenderer {
                     a: 1.0,
                 },
             ) {
-                let shortcut_label = format!("Ctrl+{}", index + 1);
                 draw_text(
                     target,
-                    &shortcut_label,
+                    &q_label,
                     &self.font_shortcut,
                     D2D_RECT_F {
-                        left: badge_rect.left + 5.5,
-                        top: badge_rect.top + 2.0,
-                        right: badge_rect.right - 2.0,
-                        bottom: badge_rect.bottom,
+                        left: q_rect.left + 5.5,
+                        top: q_rect.top + 2.5,
+                        right: q_rect.right - 2.0,
+                        bottom: q_rect.bottom,
                     },
                     &white_fg,
                 );
             }
+            header_right = q_rect.left - 6.0;
         }
 
-        let badge = card_header_label(stored);
+        if stored.clip.pinned {
+            if let Ok(pin_brush) =
+                create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(245, 158, 11), Some(1.0)))
+            {
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::PinFill,
+                    D2D_RECT_F {
+                        left: header_right - 12.0,
+                        top: rect.top + 9.0,
+                        right: header_right,
+                        bottom: rect.top + 21.0,
+                    },
+                    &pin_brush,
+                    self.stroke_style.as_ref(),
+                );
+            }
+            header_right -= 16.0;
+        }
+
         let rel_time = format_relative_time(stored.clip.created_at_ms, now_ms);
-        let header_text = format!("{badge} · {rel_time}");
-        draw_text(
-            target,
-            &header_text,
-            &self.font_badge,
-            D2D_RECT_F {
-                left: rect.left + 25.0,
-                top: rect.top + 7.0,
-                right: header_text_right,
-                bottom: rect.top + 26.0,
-            },
-            &fg_primary,
-        );
+        if header_right > header_left_end + 18.0 {
+            draw_text(
+                target,
+                &rel_time,
+                &self.font_badge_right,
+                D2D_RECT_F {
+                    left: header_left_end,
+                    top: rect.top + 8.0,
+                    right: header_right,
+                    bottom: rect.top + 24.0,
+                },
+                &fg_secondary,
+            );
+        }
 
         let body_rect = D2D_RECT_F {
             left: rect.left + 10.0,
-            top: rect.top + 34.0,
+            top: rect.top + 36.0,
             right: rect.right - 10.0,
-            bottom: (rect.bottom - 26.0).max(rect.top + 52.0),
+            bottom: (rect.bottom - 26.0).max(rect.top + 54.0),
         };
 
         match stored.clip.kind {
@@ -1273,30 +2519,15 @@ impl PanelRenderer {
                 );
             }
             ClipKind::Link => {
-                let domain = stored.clip.domain.as_deref().unwrap_or("link");
-                draw_text(
+                self.draw_link_card_body(
                     target,
-                    domain,
-                    &self.font_title,
-                    D2D_RECT_F {
-                        left: body_rect.left,
-                        top: body_rect.top,
-                        right: body_rect.right,
-                        bottom: body_rect.top + 20.0,
-                    },
+                    body_rect,
+                    stored,
+                    kind_accent,
+                    palette,
                     &fg_primary,
-                );
-                draw_text(
-                    target,
-                    &stored.clip.preview,
-                    &self.font_body,
-                    D2D_RECT_F {
-                        left: body_rect.left,
-                        top: body_rect.top + 22.0,
-                        right: body_rect.right,
-                        bottom: body_rect.bottom,
-                    },
                     &fg_secondary,
+                    &fg_muted,
                 );
             }
             ClipKind::File => {
@@ -1439,42 +2670,448 @@ impl PanelRenderer {
             });
         }
 
-        // Source app + pin vector star + size footer inside card
-        let mut footer_left = rect.left + 10.0;
-        if stored.clip.pinned {
-            if let Ok(star_brush) =
-                create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(245, 158, 11), Some(1.0)))
-            {
+        // Clean card footer: favicon/globe host for Links, or subtle size/type metadata
+        let footer_left = rect.left + 10.0;
+        if stored.clip.kind == ClipKind::Link {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Link,
+                D2D_RECT_F {
+                    left: footer_left,
+                    top: rect.bottom - 18.0,
+                    right: footer_left + 11.0,
+                    bottom: rect.bottom - 7.0,
+                },
+                &fg_muted,
+                self.stroke_style.as_ref(),
+            );
+            let host = stored
+                .clip
+                .domain
+                .as_deref()
+                .unwrap_or(stored.clip.preview.as_str());
+            draw_text(
+                target,
+                host,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: footer_left + 15.0,
+                    top: rect.bottom - 20.0,
+                    right: footer_right,
+                    bottom: rect.bottom - 4.0,
+                },
+                &fg_muted,
+            );
+        } else {
+            let meta = match stored.clip.kind {
+                ClipKind::Code => {
+                    let lang = stored.clip.language.as_deref().unwrap_or("code");
+                    format!("{lang} · {}", format_byte_size(stored.clip.byte_size))
+                }
+                _ => format_byte_size(stored.clip.byte_size),
+            };
+            draw_text(
+                target,
+                &meta,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: footer_left,
+                    top: rect.bottom - 20.0,
+                    right: footer_right,
+                    bottom: rect.bottom - 4.0,
+                },
+                &fg_muted,
+            );
+        }
+
+        // 260ms Cyan-Violet Prism Shimmer Sweep (or subtle Reduce Motion border flash)
+        if is_celebrating {
+            if self.celebration.shimmer_active && !controller.reduce_motion {
+                self.draw_prism_shimmer(target, rect, palette);
+            } else if self.celebration.reduce_flash_ms > 0.0 {
+                let flash_a = (self.celebration.reduce_flash_ms / 160.0).clamp(0.0, 1.0) * 0.35;
+                if let Ok(flash_brush) =
+                    create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(flash_a)))
+                {
+                    target.DrawRoundedRectangle(&rr, &flash_brush, 2.5, None);
+                }
+            }
+        }
+
+        if transformed {
+            set_render_transform(target, &identity_matrix());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_link_card_body(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        body_rect: D2D_RECT_F,
+        stored: &StoredClip,
+        kind_accent: Rgba,
+        palette: &ThemePalette,
+        fg_primary: &ID2D1SolidColorBrush,
+        fg_secondary: &ID2D1SolidColorBrush,
+        fg_muted: &ID2D1SolidColorBrush,
+    ) {
+        let is_rich = stored.link_title.is_some() || stored.thumb_path.is_some();
+        let body_h = (body_rect.bottom - body_rect.top).max(20.0);
+
+        if is_rich {
+            let mut cursor_y = body_rect.top;
+            // Rounded OG thumbnail placeholder/bitmap frame when thumb_path is present or space allows
+            if body_h >= 68.0 {
+                let thumb_h = (body_h * 0.44).clamp(32.0, 56.0);
+                let thumb_rect = D2D_RECT_F {
+                    left: body_rect.left,
+                    top: cursor_y,
+                    right: body_rect.right,
+                    bottom: cursor_y + thumb_h,
+                };
+                let thumb_rr = D2D1_ROUNDED_RECT {
+                    rect: thumb_rect,
+                    radiusX: palette.inner_radius,
+                    radiusY: palette.inner_radius,
+                };
+
+                // Prism gradient backdrop inside OG thumbnail frame
+                let cyan = Rgba::rgb(0x06, 0xB6, 0xD4);
+                let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
+                if let Some(grad) = create_linear_gradient(
+                    target,
+                    D2D_POINT_2F {
+                        x: thumb_rect.left,
+                        y: thumb_rect.top,
+                    },
+                    D2D_POINT_2F {
+                        x: thumb_rect.right,
+                        y: thumb_rect.bottom,
+                    },
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: rgba_to_d2d(
+                                cyan,
+                                Some(if palette.is_light { 0.16 } else { 0.24 }),
+                            ),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: rgba_to_d2d(
+                                violet,
+                                Some(if palette.is_light { 0.16 } else { 0.24 }),
+                            ),
+                        },
+                    ],
+                ) {
+                    target.FillRoundedRectangle(&thumb_rr, &grad);
+                } else if let Ok(bg) =
+                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.16)))
+                {
+                    target.FillRoundedRectangle(&thumb_rr, &bg);
+                }
+
+                if let Ok(border) =
+                    create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
+                {
+                    target.DrawRoundedRectangle(&thumb_rr, &border, 1.0, None);
+                }
+
+                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
+                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+                let frame_icon = if stored.thumb_path.is_some() {
+                    GlazeIcon::Image
+                } else {
+                    GlazeIcon::Link
+                };
                 draw_icon(
                     &self.d2d_factory,
                     target,
-                    GlazeIcon::StarFill,
+                    frame_icon,
                     D2D_RECT_F {
-                        left: footer_left,
-                        top: rect.bottom - 18.5,
-                        right: footer_left + 11.0,
-                        bottom: rect.bottom - 7.5,
+                        left: cx - 10.0,
+                        top: cy - 10.0,
+                        right: cx + 10.0,
+                        bottom: cy + 10.0,
                     },
-                    &star_brush,
+                    fg_secondary,
                     self.stroke_style.as_ref(),
                 );
+                cursor_y = thumb_rect.bottom + 5.0;
             }
-            footer_left += 14.0;
+
+            let title = stored
+                .link_title
+                .as_deref()
+                .or(stored.clip.domain.as_deref())
+                .unwrap_or("Link");
+            let title_bottom = (cursor_y + 19.0).min(body_rect.bottom);
+            draw_text(
+                target,
+                title,
+                &self.font_title,
+                D2D_RECT_F {
+                    left: body_rect.left,
+                    top: cursor_y,
+                    right: body_rect.right,
+                    bottom: title_bottom,
+                },
+                fg_primary,
+            );
+
+            let sub_top = title_bottom + 2.0;
+            if sub_top + 12.0 <= body_rect.bottom {
+                let subtitle = stored
+                    .link_description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(stored.clip.preview.as_str());
+                draw_text(
+                    target,
+                    subtitle,
+                    &self.font_badge,
+                    D2D_RECT_F {
+                        left: body_rect.left,
+                        top: sub_top,
+                        right: body_rect.right,
+                        bottom: body_rect.bottom,
+                    },
+                    fg_muted,
+                );
+            }
+        } else {
+            let domain = stored.clip.domain.as_deref().unwrap_or("link");
+            draw_text(
+                target,
+                domain,
+                &self.font_title,
+                D2D_RECT_F {
+                    left: body_rect.left,
+                    top: body_rect.top,
+                    right: body_rect.right,
+                    bottom: (body_rect.top + 20.0).min(body_rect.bottom),
+                },
+                fg_primary,
+            );
+            draw_text(
+                target,
+                &stored.clip.preview,
+                &self.font_body,
+                D2D_RECT_F {
+                    left: body_rect.left,
+                    top: body_rect.top + 22.0,
+                    right: body_rect.right,
+                    bottom: body_rect.bottom,
+                },
+                fg_secondary,
+            );
         }
-        let source = stored.clip.source_app.as_deref().unwrap_or("Clipboard");
-        let size_str = format_byte_size(stored.clip.byte_size);
-        draw_text(
-            target,
-            &format!("{source} · {size_str}"),
-            &self.font_badge,
-            D2D_RECT_F {
-                left: footer_left,
-                top: rect.bottom - 20.0,
-                right: footer_right,
-                bottom: rect.bottom - 4.0,
+    }
+
+    unsafe fn draw_prism_shimmer(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        palette: &ThemePalette,
+    ) {
+        let raw_t = (self.celebration.shimmer_elapsed_ms / SHIMMER_DURATION_MS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw_t).powi(3);
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        let band_w = w * 0.38;
+        let start_x = rect.left - band_w + eased * (w + band_w * 2.0);
+        let peak_alpha = if palette.is_light { 0.30 } else { 0.24 };
+
+        let cyan = Rgba::rgb(0x06, 0xB6, 0xD4);
+        let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
+        let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
+
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba_to_d2d(cyan, Some(0.0)),
             },
-            &fg_muted,
-        );
+            D2D1_GRADIENT_STOP {
+                position: 0.30,
+                color: rgba_to_d2d(cyan, Some(peak_alpha * 0.85)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.50,
+                color: rgba_to_d2d(white, Some(peak_alpha)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.72,
+                color: rgba_to_d2d(violet, Some(peak_alpha * 0.85)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba_to_d2d(violet, Some(0.0)),
+            },
+        ];
+
+        // ~24° diagonal sweep across the card
+        let dy = h * 0.42;
+        if let Some(grad) = create_linear_gradient(
+            target,
+            D2D_POINT_2F {
+                x: start_x,
+                y: rect.top,
+            },
+            D2D_POINT_2F {
+                x: start_x + band_w,
+                y: rect.top + dy,
+            },
+            &stops,
+        ) {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: palette.card_radius,
+                    radiusY: palette.card_radius,
+                },
+                &grad,
+            );
+        }
+    }
+
+    unsafe fn draw_toast_pill(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        height: f32,
+        reduce_motion: bool,
+        palette: &ThemePalette,
+    ) {
+        let Some(ref msg) = self.celebration.toast_text else {
+            return;
+        };
+        let t = self.celebration.toast_t.value.clamp(0.0, 1.0);
+        if t <= 0.01 {
+            return;
+        }
+
+        let scale = if reduce_motion { 1.0 } else { 0.92 + 0.08 * t };
+        let dy = if reduce_motion { 0.0 } else { 8.0 * (1.0 - t) };
+        let pill_w =
+            ((msg.chars().count() as f32) * 6.5 + 48.0).clamp(124.0, (width - 36.0).max(124.0));
+        let pill_h = 30.0;
+        let cx = width * 0.5;
+        let cy = (height - FOOTER_HEIGHT - pill_h * 0.5 - 8.0 + dy).max(24.0);
+        let half_w = pill_w * 0.5 * scale;
+        let half_h = pill_h * 0.5 * scale;
+        let rect = D2D_RECT_F {
+            left: cx - half_w,
+            top: cy - half_h,
+            right: cx + half_w,
+            bottom: cy + half_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: half_h,
+            radiusY: half_h,
+        };
+
+        let pill_bg = if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.97,
+                g: 0.98,
+                b: 0.99,
+                a: 0.94 * t,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.11,
+                g: 0.13,
+                b: 0.18,
+                a: 0.94 * t,
+            }
+        };
+        if let Ok(bg) = create_solid_brush(target, &pill_bg) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        let rim_color = if palette.is_light {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.12 * t,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.22 * t,
+            }
+        };
+        if let Ok(rim) = create_solid_brush(target, &rim_color) {
+            target.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+        }
+
+        // Leading emerald #30D158 circular badge with animated checkmark draw
+        let badge_r = 9.0 * scale;
+        let badge_cx = rect.left + 15.0 * scale;
+        let badge_cy = cy;
+        if let Ok(emerald) =
+            create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(0x30, 0xD1, 0x58), Some(t)))
+        {
+            target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: badge_cx,
+                        y: badge_cy,
+                    },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &emerald,
+            );
+        }
+        if let Ok(white) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: t,
+            },
+        ) {
+            let check_half = 5.5 * scale;
+            draw_checkmark_progress(
+                &self.d2d_factory,
+                target,
+                D2D_RECT_F {
+                    left: badge_cx - check_half,
+                    top: badge_cy - check_half,
+                    right: badge_cx + check_half,
+                    bottom: badge_cy + check_half,
+                },
+                if reduce_motion {
+                    1.0
+                } else {
+                    self.celebration.check_progress
+                },
+                &white,
+                self.stroke_style.as_ref(),
+            );
+        }
+
+        if let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, Some(t))) {
+            draw_text(
+                target,
+                msg,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: badge_cx + badge_r + 8.0 * scale,
+                    top: rect.top + 7.5 * scale,
+                    right: rect.right - 10.0 * scale,
+                    bottom: rect.bottom,
+                },
+                &fg,
+            );
+        }
     }
 
     unsafe fn draw_code_card_body(
@@ -1722,7 +3359,7 @@ impl PanelRenderer {
         };
 
         let mut left_x = STRIP_PADDING_X;
-        if controller.settings.panel_pinned && controller.toast_message.is_none() {
+        if controller.settings.panel_pinned {
             if let Ok(accent_fg) =
                 create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(1.0)))
             {
@@ -1749,12 +3386,16 @@ impl PanelRenderer {
             ""
         };
         let default_status = format!(
-            "{pinned_prefix}Enter: Paste · Ctrl+1-9: Quick Paste · Ctrl+C: Copy · Ctrl+F: Search · Tab: Tabs · Ctrl+,: Settings"
+            "{pinned_prefix}Enter: Paste · Hold Ctrl: 1–9 · Ctrl+I: Details · Ctrl+E: Edit · Ctrl+Shift+Q: Queue · Ctrl+F: Search · Ctrl+,: Settings"
         );
-        let status = controller
-            .toast_message
-            .as_deref()
-            .unwrap_or(&default_status);
+        let status = if self.celebration.toast_text.is_some() {
+            default_status.as_str()
+        } else {
+            controller
+                .toast_message
+                .as_deref()
+                .unwrap_or(&default_status)
+        };
         draw_text(
             target,
             status,
@@ -1767,6 +3408,528 @@ impl PanelRenderer {
             },
             &fg,
         );
+    }
+
+    unsafe fn draw_detail_inspector_overlay(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        height: f32,
+        stored: &StoredClip,
+        controller: &AppController,
+        palette: &ThemePalette,
+    ) {
+        if let Ok(scrim) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 0.04,
+                g: 0.05,
+                b: 0.08,
+                a: 0.80,
+            },
+        ) {
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width,
+                    bottom: height,
+                },
+                &scrim,
+            );
+        }
+
+        let modal = D2D_RECT_F {
+            left: 24.0,
+            top: 18.0,
+            right: (width - 24.0).max(160.0),
+            bottom: (height - 18.0).max(120.0),
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: modal,
+            radiusX: palette.card_radius,
+            radiusY: palette.card_radius,
+        };
+        if let Ok(bg) = create_solid_brush(target, &rgba_to_d2d(palette.panel_bg, Some(0.97))) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.75))) {
+            target.DrawRoundedRectangle(&rr, &border, 1.5, None);
+        }
+
+        let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) else {
+            return;
+        };
+        let Ok(fg_sec) = create_solid_brush(target, &rgba_to_d2d(palette.text_secondary, None))
+        else {
+            return;
+        };
+
+        let kind_accent = AppController::card_accent(stored.clip.kind);
+        if let Ok(accent_brush) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(1.0))) {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                icon_for_clip_kind(stored.clip.kind),
+                D2D_RECT_F {
+                    left: modal.left + 14.0,
+                    top: modal.top + 11.0,
+                    right: modal.left + 30.0,
+                    bottom: modal.top + 27.0,
+                },
+                &accent_brush,
+                self.stroke_style.as_ref(),
+            );
+        }
+
+        let title = stored
+            .title
+            .as_deref()
+            .or(stored.link_title.as_deref())
+            .unwrap_or("Clip Inspector");
+        draw_text(
+            target,
+            &format!("{title} — Detail Inspector (Esc to close)"),
+            &self.font_title,
+            D2D_RECT_F {
+                left: modal.left + 36.0,
+                top: modal.top + 10.0,
+                right: modal.right - 38.0,
+                bottom: modal.top + 30.0,
+            },
+            &fg,
+        );
+
+        let close_rect = D2D_RECT_F {
+            left: modal.right - 30.0,
+            top: modal.top + 8.0,
+            right: modal.right - 10.0,
+            bottom: modal.top + 28.0,
+        };
+        draw_close_x(
+            &self.d2d_factory,
+            target,
+            D2D_RECT_F {
+                left: close_rect.left + 4.0,
+                top: close_rect.top + 4.0,
+                right: close_rect.right - 4.0,
+                bottom: close_rect.bottom - 4.0,
+            },
+            &fg_sec,
+            self.stroke_style.as_ref(),
+        );
+        self.chrome_hits.push(HitRect {
+            rect: close_rect,
+            target: ChromeAction::CloseDetail,
+        });
+
+        let now_ms = AppController::now_ms();
+        let source_app = stored.clip.source_app.as_deref().unwrap_or("Unknown App");
+        let size_str = format_byte_size(stored.clip.byte_size);
+        let rel = format_relative_time(stored.clip.created_at_ms, now_ms);
+        let body = stored
+            .clip
+            .text_content
+            .as_deref()
+            .unwrap_or(&stored.clip.preview);
+        let chars = body.chars().count();
+        let words = body.split_whitespace().count();
+        let lines = body.lines().count().max(1);
+        let q_tag = controller
+            .queue_position(&stored.clip.id)
+            .map(|p| format!(" · Queue Q{p}"))
+            .unwrap_or_default();
+        let meta_line = format!(
+            "{} · {} · {} · {} · {} chars · {} words · {} lines{q_tag}",
+            card_header_label(stored),
+            source_app,
+            size_str,
+            rel,
+            chars,
+            words,
+            lines
+        );
+        draw_text(
+            target,
+            &meta_line,
+            &self.font_badge,
+            D2D_RECT_F {
+                left: modal.left + 14.0,
+                top: modal.top + 34.0,
+                right: modal.right - 14.0,
+                bottom: modal.top + 52.0,
+            },
+            &fg_sec,
+        );
+
+        let body_top = modal.top + 56.0;
+        let display_body = if let Some(ref desc) = stored.link_description {
+            format!("{desc}\n\n{body}")
+        } else {
+            body.to_string()
+        };
+        draw_text(
+            target,
+            &display_body,
+            if stored.clip.kind == ClipKind::Code {
+                &self.font_mono
+            } else {
+                &self.font_body
+            },
+            D2D_RECT_F {
+                left: modal.left + 14.0,
+                top: body_top,
+                right: modal.right - 14.0,
+                bottom: modal.bottom - 12.0,
+            },
+            &fg,
+        );
+    }
+
+    unsafe fn draw_inline_edit_overlay(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        height: f32,
+        stored: &StoredClip,
+        palette: &ThemePalette,
+    ) {
+        if let Ok(scrim) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 0.04,
+                g: 0.05,
+                b: 0.08,
+                a: 0.80,
+            },
+        ) {
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width,
+                    bottom: height,
+                },
+                &scrim,
+            );
+        }
+
+        let modal = D2D_RECT_F {
+            left: 24.0,
+            top: 18.0,
+            right: (width - 24.0).max(200.0),
+            bottom: (height - 18.0).max(130.0),
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: modal,
+            radiusX: palette.card_radius,
+            radiusY: palette.card_radius,
+        };
+        if let Ok(bg) = create_solid_brush(target, &rgba_to_d2d(palette.panel_bg, Some(0.97))) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.85))) {
+            target.DrawRoundedRectangle(&rr, &border, 1.5, None);
+        }
+
+        let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) else {
+            return;
+        };
+        let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.95)))
+        else {
+            return;
+        };
+        let Ok(white_fg) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+        ) else {
+            return;
+        };
+
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            GlazeIcon::Edit,
+            D2D_RECT_F {
+                left: modal.left + 14.0,
+                top: modal.top + 11.0,
+                right: modal.left + 29.0,
+                bottom: modal.top + 26.0,
+            },
+            &fg,
+            self.stroke_style.as_ref(),
+        );
+        draw_text(
+            target,
+            &format!(
+                "Edit {} — Ctrl+Enter to Save · Esc to Cancel",
+                card_header_label(stored)
+            ),
+            &self.font_title,
+            D2D_RECT_F {
+                left: modal.left + 35.0,
+                top: modal.top + 10.0,
+                right: modal.right - 166.0,
+                bottom: modal.top + 30.0,
+            },
+            &fg,
+        );
+
+        let save_rect = D2D_RECT_F {
+            left: modal.right - 76.0,
+            top: modal.top + 8.0,
+            right: modal.right - 12.0,
+            bottom: modal.top + 30.0,
+        };
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: save_rect,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            },
+            &accent_bg,
+        );
+        draw_text(
+            target,
+            "Save",
+            &self.font_badge,
+            D2D_RECT_F {
+                left: save_rect.left + 18.0,
+                top: save_rect.top + 4.0,
+                right: save_rect.right - 4.0,
+                bottom: save_rect.bottom,
+            },
+            &white_fg,
+        );
+        self.chrome_hits.push(HitRect {
+            rect: save_rect,
+            target: ChromeAction::SaveInlineEdit,
+        });
+
+        let cancel_rect = D2D_RECT_F {
+            left: save_rect.left - 70.0,
+            top: modal.top + 8.0,
+            right: save_rect.left - 8.0,
+            bottom: modal.top + 30.0,
+        };
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.card_border, None)) {
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: cancel_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &border,
+                1.0,
+                None,
+            );
+        }
+        draw_text(
+            target,
+            "Cancel",
+            &self.font_badge,
+            D2D_RECT_F {
+                left: cancel_rect.left + 12.0,
+                top: cancel_rect.top + 4.0,
+                right: cancel_rect.right - 4.0,
+                bottom: cancel_rect.bottom,
+            },
+            &fg,
+        );
+        self.chrome_hits.push(HitRect {
+            rect: cancel_rect,
+            target: ChromeAction::CancelInlineEdit,
+        });
+
+        let edit_frame = D2D_RECT_F {
+            left: modal.left + 12.0,
+            top: modal.top + 38.0,
+            right: modal.right - 12.0,
+            bottom: modal.bottom - 12.0,
+        };
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.card_border, None)) {
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: edit_frame,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                &border,
+                1.0,
+                None,
+            );
+        }
+        self.overlay_edit_rect = Some(D2D_RECT_F {
+            left: edit_frame.left + 4.0,
+            top: edit_frame.top + 4.0,
+            right: edit_frame.right - 4.0,
+            bottom: edit_frame.bottom - 4.0,
+        });
+    }
+
+    unsafe fn draw_pinboard_rename_overlay(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        width: f32,
+        height: f32,
+        current_name: &str,
+        palette: &ThemePalette,
+    ) {
+        if let Ok(scrim) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 0.04,
+                g: 0.05,
+                b: 0.08,
+                a: 0.72,
+            },
+        ) {
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width,
+                    bottom: height,
+                },
+                &scrim,
+            );
+        }
+
+        let box_w = 340.0_f32.min((width - 36.0).max(220.0));
+        let box_h = 96.0;
+        let modal = D2D_RECT_F {
+            left: (width - box_w) * 0.5,
+            top: ((height - box_h) * 0.5).max(18.0),
+            right: (width + box_w) * 0.5,
+            bottom: ((height + box_h) * 0.5).max(114.0),
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: modal,
+            radiusX: palette.card_radius,
+            radiusY: palette.card_radius,
+        };
+        if let Ok(bg) = create_solid_brush(target, &rgba_to_d2d(palette.panel_bg, Some(0.98))) {
+            target.FillRoundedRectangle(&rr, &bg);
+        }
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.85))) {
+            target.DrawRoundedRectangle(&rr, &border, 1.5, None);
+        }
+
+        let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) else {
+            return;
+        };
+        let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.95)))
+        else {
+            return;
+        };
+        let Ok(white_fg) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+        ) else {
+            return;
+        };
+
+        draw_text(
+            target,
+            &format!("Rename Pinboard \"{current_name}\""),
+            &self.font_title,
+            D2D_RECT_F {
+                left: modal.left + 14.0,
+                top: modal.top + 10.0,
+                right: modal.right - 14.0,
+                bottom: modal.top + 30.0,
+            },
+            &fg,
+        );
+
+        let input_rect = D2D_RECT_F {
+            left: modal.left + 14.0,
+            top: modal.top + 36.0,
+            right: modal.right - 14.0,
+            bottom: modal.top + 62.0,
+        };
+        if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.card_border, None)) {
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: input_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &border,
+                1.0,
+                None,
+            );
+        }
+        self.overlay_edit_rect = Some(D2D_RECT_F {
+            left: input_rect.left + 4.0,
+            top: input_rect.top + 3.0,
+            right: input_rect.right - 4.0,
+            bottom: input_rect.bottom - 3.0,
+        });
+
+        let save_rect = D2D_RECT_F {
+            left: modal.right - 74.0,
+            top: modal.bottom - 28.0,
+            right: modal.right - 14.0,
+            bottom: modal.bottom - 8.0,
+        };
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: save_rect,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &accent_bg,
+        );
+        draw_text(
+            target,
+            "Rename",
+            &self.font_badge,
+            D2D_RECT_F {
+                left: save_rect.left + 9.0,
+                top: save_rect.top + 3.0,
+                right: save_rect.right - 2.0,
+                bottom: save_rect.bottom,
+            },
+            &white_fg,
+        );
+        self.chrome_hits.push(HitRect {
+            rect: save_rect,
+            target: ChromeAction::SavePinboardRename,
+        });
+
+        let cancel_rect = D2D_RECT_F {
+            left: save_rect.left - 66.0,
+            top: modal.bottom - 28.0,
+            right: save_rect.left - 8.0,
+            bottom: modal.bottom - 8.0,
+        };
+        draw_text(
+            target,
+            "Cancel",
+            &self.font_badge,
+            D2D_RECT_F {
+                left: cancel_rect.left + 10.0,
+                top: cancel_rect.top + 3.0,
+                right: cancel_rect.right - 2.0,
+                bottom: cancel_rect.bottom,
+            },
+            &fg,
+        );
+        self.chrome_hits.push(HitRect {
+            rect: cancel_rect,
+            target: ChromeAction::CancelPinboardRename,
+        });
     }
 
     unsafe fn draw_quick_look_overlay(
@@ -1852,6 +4015,81 @@ impl PanelRenderer {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawMatrix3x2 {
+    m11: f32,
+    m12: f32,
+    m21: f32,
+    m22: f32,
+    m31: f32,
+    m32: f32,
+}
+
+fn identity_matrix() -> RawMatrix3x2 {
+    RawMatrix3x2 {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        m31: 0.0,
+        m32: 0.0,
+    }
+}
+
+fn scale_around_matrix(scale: f32, cx: f32, cy: f32) -> RawMatrix3x2 {
+    RawMatrix3x2 {
+        m11: scale,
+        m12: 0.0,
+        m21: 0.0,
+        m22: scale,
+        m31: cx * (1.0 - scale),
+        m32: cy * (1.0 - scale),
+    }
+}
+
+unsafe fn set_render_transform(target: &ID2D1HwndRenderTarget, matrix: &RawMatrix3x2) {
+    type SetTransformFn = unsafe extern "system" fn(*mut c_void, *const RawMatrix3x2);
+
+    let raw = target.as_raw();
+    let vtbl = *(raw as *const *const usize);
+    // ID2D1RenderTarget::SetTransform is COM vtable slot 30.
+    let func: SetTransformFn = std::mem::transmute(*vtbl.add(30));
+    func(raw, matrix);
+}
+
+unsafe fn create_linear_gradient(
+    target: &ID2D1HwndRenderTarget,
+    start: D2D_POINT_2F,
+    end: D2D_POINT_2F,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Option<ID2D1LinearGradientBrush> {
+    type CreateLinearGradientBrushFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    let collection = target
+        .CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: start,
+        endPoint: end,
+    };
+
+    let raw = target.as_raw();
+    let vtbl = *(raw as *const *const usize);
+    // ID2D1RenderTarget::CreateLinearGradientBrush is COM vtable slot 10.
+    let func: CreateLinearGradientBrushFn = std::mem::transmute(*vtbl.add(10));
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = func(raw, &props, std::ptr::null(), collection.as_raw(), &mut out);
+    hr.ok().ok()?;
+    Some(ID2D1LinearGradientBrush::from_raw(out))
+}
+
 fn icon_for_clip_kind(kind: ClipKind) -> GlazeIcon {
     match kind {
         ClipKind::Text => GlazeIcon::PlainText,
@@ -1863,7 +4101,7 @@ fn icon_for_clip_kind(kind: ClipKind) -> GlazeIcon {
     }
 }
 
-fn parse_hex_rgba(hex: &str) -> Option<Rgba> {
+pub(crate) fn parse_hex_rgba(hex: &str) -> Option<Rgba> {
     let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
     if trimmed.len() != 6 {
         return None;

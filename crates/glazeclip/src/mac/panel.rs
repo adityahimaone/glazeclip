@@ -1,9 +1,11 @@
 //! Non-activating 4-edge Liquid Glass `GlazePanel` (`NSPanel`), flush screen-edge docking,
-//! borderless vector chrome bar, PastePal 1:1 keyboard/auto-scroll/menu flow,
-//! spring slide-in animation, and tactile Core Graphics + AppKit card renderer.
+//! on-demand 120Hz spring driver (0% idle CPU), bounded rubber-band `ScrollPhysics`,
+//! morphing frosted search capsule, dynamic `⌘` modifier badge reveal, rich link cards,
+//! joyful copy/paste prism celebration + trackpad haptics, Pinboard management, and Paste Queue.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -13,6 +15,7 @@ use glaze_core::glass::{accent_for_kind, contrast_ratio};
 use glaze_core::highlight::{tokenize, TokenKind};
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::{ClipKind, Rgba};
+use glaze_core::spring::{ease_out_expo, ScrollPhysics, SpringConfig, SpringState};
 use glaze_core::theme::{
     format_byte_size, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
 };
@@ -22,25 +25,37 @@ use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSColor, NSCompositingOperation,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSScreen,
-    NSStringDrawing, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventModifierFlags, NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSImage,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSScreen, NSStringDrawing, NSText, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGContext, CGMutablePath};
+use objc2_core_graphics::{
+    CGColorSpace, CGContext, CGGradient, CGGradientDrawingOptions, CGMutablePath,
+};
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRange, NSRect, NSSize, NSString, NSTimer,
 };
 
 use crate::controller::{ActiveTab, AppController};
+use crate::mac::detail_window::{
+    close_detail_and_edit_windows, open_detail_window, open_edit_window,
+    open_rename_pinboard_window,
+};
 use crate::mac::glass::{
     create_themed_glass_view_for_edge, system_is_dark, system_reduce_motion,
     system_reduce_transparency,
 };
-use crate::mac::icons::{colored_dot_nsimage, draw_icon, icon_template_nsimage};
+use crate::mac::icons::{
+    colored_dot_nsimage, draw_animated_checkmark, draw_close_x_icon, draw_icon,
+    icon_template_nsimage, pinboard_icon_from_name, PINBOARD_COLOR_SWATCHES, PINBOARD_ICON_CHOICES,
+};
 use crate::mac::settings_window::{open_settings_window, refresh_settings_window};
 
 pub const PANEL_WIDTH: f64 = 720.0;
@@ -51,6 +66,17 @@ const CARD_GAP: CGFloat = 12.0;
 const CARD_PADDING: CGFloat = 12.0;
 const BANNER_HEIGHT: CGFloat = 40.0;
 const AUTO_SCROLL_MARGIN: CGFloat = 16.0;
+
+const SEARCH_COLLAPSED_W: CGFloat = 28.0;
+const SEARCH_EXPANDED_W: CGFloat = 248.0;
+const SEARCH_CAPSULE_H: CGFloat = 28.0;
+
+const CMD_BADGE_STAGGER_SECS: f32 = 0.015; // 15ms per card (0..9)
+const CMD_BADGE_MIN_SCALE: f64 = 0.88;
+const SHIMMER_DURATION_MS: f32 = 260.0;
+const TOAST_HOLD_MS: f32 = 1400.0;
+const SCROLLBAR_HOLD_MS: f32 = 650.0;
+const DISCRETE_WHEEL_RELEASE_MS: f32 = 90.0;
 
 /// Exact macOS ANSI virtual keycodes for top-row digits `1` through `9`.
 /// Note: macOS keycodes are NOT sequential (`5` is `23`, `6` is `22`, `7` is `26`, `8` is `28`, `9` is `25`).
@@ -63,6 +89,7 @@ struct PanelUiHandles {
     strip_view: Retained<CardStripView>,
     _search_delegate: Retained<SearchFieldDelegate>,
     _ctx_target: Retained<CardContextMenuTarget>,
+    _pb_target: Retained<PinboardMenuTarget>,
 }
 
 #[derive(Clone)]
@@ -70,6 +97,7 @@ enum ChromeAction {
     SelectTab(ActiveTab),
     CreatePinboard,
     ToggleSearch,
+    ClearSearch,
     CycleFilter,
     TogglePin,
     CycleEdge,
@@ -79,6 +107,8 @@ enum ChromeAction {
     CleanCardUrl(usize),
     OpenCardMenu(usize, CGRect),
     SelectAndPasteCard(usize),
+    PasteNextQueue,
+    ClearPasteQueue,
 }
 
 struct HitBox {
@@ -86,16 +116,90 @@ struct HitBox {
     action: ChromeAction,
 }
 
+struct JoyfulFeedbackState {
+    card_idx: Option<usize>,
+    press_scale: SpringState,
+    press_rebound_ms: f32,
+    shimmer_elapsed_ms: f32,
+    shimmer_active: bool,
+    toast_t: SpringState,
+    toast_check_progress: f32,
+    toast_hold_ms: f32,
+    toast_text: String,
+}
+
+impl Default for JoyfulFeedbackState {
+    fn default() -> Self {
+        Self {
+            card_idx: None,
+            press_scale: SpringState::new(1.0),
+            press_rebound_ms: 0.0,
+            shimmer_elapsed_ms: 0.0,
+            shimmer_active: false,
+            toast_t: SpringState::new(0.0),
+            toast_check_progress: 0.0,
+            toast_hold_ms: 0.0,
+            toast_text: String::new(),
+        }
+    }
+}
+
+struct PanelMotionState {
+    panel_progress: SpringState,
+    panel_hiding: bool,
+    panel_target: NSRect,
+    panel_edge: PanelEdge,
+    panel_reduce_motion: bool,
+    scroll: ScrollPhysics,
+    scroll_idle_release_ms: Option<f32>,
+    scrollbar_alpha: SpringState,
+    scrollbar_hold_ms: f32,
+    search_width_t: SpringState,
+    search_opacity_t: SpringState,
+    cmd_held: bool,
+    cmd_held_since: Option<Instant>,
+    cmd_badge_springs: [SpringState; 9],
+    celebration: JoyfulFeedbackState,
+    last_tick: Option<Instant>,
+}
+
+impl Default for PanelMotionState {
+    fn default() -> Self {
+        Self {
+            panel_progress: SpringState::new(0.0),
+            panel_hiding: false,
+            panel_target: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(PANEL_WIDTH, PANEL_HEIGHT),
+            ),
+            panel_edge: PanelEdge::Bottom,
+            panel_reduce_motion: false,
+            scroll: ScrollPhysics::new(),
+            scroll_idle_release_ms: None,
+            scrollbar_alpha: SpringState::new(0.0),
+            scrollbar_hold_ms: 0.0,
+            search_width_t: SpringState::new(0.0),
+            search_opacity_t: SpringState::new(0.0),
+            cmd_held: false,
+            cmd_held_since: None,
+            cmd_badge_springs: [SpringState::new(0.0); 9],
+            celebration: JoyfulFeedbackState::default(),
+            last_tick: None,
+        }
+    }
+}
+
 thread_local! {
     static SHARED_CTRL: RefCell<Option<AppController>> = const { RefCell::new(None) };
     static PANEL_UI: RefCell<Option<PanelUiHandles>> = const { RefCell::new(None) };
-    static SCROLL_OFFSET: Cell<f64> = const { Cell::new(0.0) };
+    static MOTION: RefCell<PanelMotionState> = RefCell::new(PanelMotionState::default());
+    static ANIM_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     static HOVER_POINT: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
     static HOVER_CARD_IDX: Cell<Option<usize>> = const { Cell::new(None) };
     static HOVER_HIT_IDX: Cell<Option<usize>> = const { Cell::new(None) };
     static CONTEXT_CARD_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+    static CONTEXT_PINBOARD_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static HIT_BOXES: RefCell<Vec<HitBox>> = const { RefCell::new(Vec::new()) };
-    static SLIDE_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
 
     // Main-thread icon & thumbnail caches
     static APP_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::new(HashMap::new());
@@ -117,7 +221,7 @@ pub fn with_controller<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> 
 
 /// Registers the live panel UI handles on the main thread.
 pub fn install_panel_ui(mtm: MainThreadMarker, dark_mode: bool) {
-    let (panel, glass_view, search_field, strip_view, search_delegate, ctx_target) =
+    let (panel, glass_view, search_field, strip_view, search_delegate, ctx_target, pb_target) =
         GlazePanel::create_with_parts(mtm, dark_mode);
     panel.orderOut(None);
     PANEL_UI.with(|slot| {
@@ -128,9 +232,359 @@ pub fn install_panel_ui(mtm: MainThreadMarker, dark_mode: bool) {
             strip_view,
             _search_delegate: search_delegate,
             _ctx_target: ctx_target,
+            _pb_target: pb_target,
         });
     });
     apply_theme_and_layout();
+}
+
+/// Returns whether Reduce Motion is active via macOS Accessibility or controller state.
+fn effective_reduce_motion() -> bool {
+    let ctrl_rm = with_controller(|c| c.reduce_motion).unwrap_or(false);
+    ctrl_rm || system_reduce_motion()
+}
+
+/// Triggers native Force Touch trackpad haptic tap when `settings.haptics_enabled` is true.
+fn perform_haptic_tap() {
+    let enabled = with_controller(|c| c.settings.haptics_enabled).unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    let performer = NSHapticFeedbackManager::defaultPerformer();
+    performer.performFeedbackPattern_performanceTime(
+        NSHapticFeedbackPattern::Generic,
+        NSHapticFeedbackPerformanceTime::Now,
+    );
+}
+
+/// Triggers joyful copy/paste/action feedback:
+/// - Trackpad haptic tap (when `haptics_enabled == true`)
+/// - Card press compression (`1.0 -> 0.975 -> 1.0`, `SpringConfig::BOUNCY_JOY`)
+/// - `260ms` diagonal cyan-violet prism shimmer sweep across the card
+/// - Animated Liquid Glass Checkmark pill toast with `1400ms` auto-dismiss
+pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
+    perform_haptic_tap();
+    let rm = effective_reduce_motion();
+    let fallback_msg = with_controller(|c| c.toast_message.clone()).flatten();
+    let toast_label = label
+        .map(ToString::to_string)
+        .or(fallback_msg)
+        .unwrap_or_else(|| "Copied".to_string());
+
+    with_controller(|c| {
+        c.toast_message = Some(toast_label.clone());
+    });
+
+    MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        let cel = &mut st.celebration;
+        if let Some(idx) = card_idx {
+            cel.card_idx = Some(idx);
+            if !rm {
+                cel.press_scale.set_target(0.975);
+                cel.press_rebound_ms = 85.0;
+                cel.shimmer_elapsed_ms = 0.0;
+                cel.shimmer_active = true;
+            } else {
+                cel.press_scale = SpringState::new(1.0);
+                cel.press_rebound_ms = 0.0;
+                cel.shimmer_active = false;
+            }
+        }
+        cel.toast_text = toast_label;
+        cel.toast_t.set_target(1.0);
+        cel.toast_hold_ms = TOAST_HOLD_MS;
+        cel.toast_check_progress = if rm { 1.0 } else { 0.0 };
+    });
+
+    wake_animation_driver();
+}
+
+/// Wakes the single unified on-demand 120Hz (`~8.33ms`) animation driver.
+/// Automatically invalidates and drops itself (`0%` idle CPU) as soon as all springs settle.
+fn wake_animation_driver() {
+    let already_running = ANIM_TIMER.with(|t| t.borrow().is_some());
+    if already_running {
+        return;
+    }
+
+    MOTION.with(|m| {
+        m.borrow_mut().last_tick = Some(Instant::now());
+    });
+
+    let block = RcBlock::new(move |timer: NonNull<NSTimer>| {
+        if !step_all_animations() {
+            unsafe { timer.as_ref().invalidate() };
+            ANIM_TIMER.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            MOTION.with(|m| {
+                m.borrow_mut().last_tick = None;
+            });
+        }
+    });
+
+    let timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 120.0, true, &block) };
+    ANIM_TIMER.with(|slot| {
+        *slot.borrow_mut() = Some(timer);
+    });
+}
+
+fn step_all_animations() -> bool {
+    let rm = effective_reduce_motion();
+    let mut any_moving = false;
+    let mut needs_repaint = false;
+    let mut panel_frame_update: Option<(NSRect, f64)> = None;
+    let mut should_order_out = false;
+    let mut search_sync: Option<(f64, bool)> = None;
+    let mut clear_toast = false;
+
+    MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        let now = Instant::now();
+        let dt = st
+            .last_tick
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 120.0)
+            .clamp(0.001, 0.033);
+        st.last_tick = Some(now);
+        let dt_ms = dt * 1000.0;
+
+        // 1. Interruptible panel reveal / dismiss spring
+        let prev_panel_v = st.panel_progress.value;
+        let panel_cfg = if st.panel_reduce_motion || rm {
+            SpringConfig {
+                duration_ms: 140.0,
+                epsilon: 0.001,
+            }
+        } else {
+            SpringConfig::SNAPPY
+        };
+        // Note: under reduce_motion we still animate opacity smoothly over 140ms (zero slide/scale!)
+        let panel_moving = st.panel_progress.step(dt, panel_cfg, false);
+        if panel_moving || (st.panel_progress.value - prev_panel_v).abs() > 1e-4 {
+            let p = st.panel_progress.value.clamp(0.0, 1.0) as f64;
+            let frame = interpolated_panel_frame(
+                st.panel_target,
+                st.panel_edge,
+                p,
+                st.panel_reduce_motion || rm,
+            );
+            panel_frame_update = Some((frame, p));
+            any_moving |= panel_moving;
+        }
+        if st.panel_hiding && st.panel_progress.target <= 0.01 && st.panel_progress.value <= 0.01 {
+            st.panel_hiding = false;
+            st.panel_progress = SpringState::new(0.0);
+            should_order_out = true;
+        }
+
+        // 2. Bounded Rubber-Band Scroller (`ScrollPhysics`) + discrete-wheel release debounce
+        if let Some(ref mut rem) = st.scroll_idle_release_ms {
+            *rem -= dt_ms;
+            if *rem <= 0.0 {
+                st.scroll_idle_release_ms = None;
+                st.scroll.release_overscroll();
+                any_moving = true;
+            } else {
+                any_moving = true;
+            }
+        }
+        let prev_scroll = st.scroll.offset;
+        let scroll_moving = st.scroll.step(dt, rm);
+        if scroll_moving || (st.scroll.offset - prev_scroll).abs() > 0.05 {
+            needs_repaint = true;
+            any_moving |= scroll_moving;
+        }
+
+        // 3. Auto-hiding capsule scrollbar alpha
+        if st.scrollbar_hold_ms > 0.0 {
+            st.scrollbar_hold_ms = (st.scrollbar_hold_ms - dt_ms).max(0.0);
+            if st.scrollbar_hold_ms <= 0.0 && HOVER_CARD_IDX.get().is_none() {
+                st.scrollbar_alpha.set_target(0.0);
+            }
+            any_moving = true;
+        }
+        let prev_sb = st.scrollbar_alpha.value;
+        let sb_moving = st.scrollbar_alpha.step(dt, SpringConfig::SMOOTH, rm);
+        if sb_moving || (st.scrollbar_alpha.value - prev_sb).abs() > 0.002 {
+            needs_repaint = true;
+            any_moving |= sb_moving;
+        }
+
+        // 4. Morphing Search Capsule (`SpringConfig::SEARCH_MORPH`, 28pt <-> 248pt)
+        let prev_sw = st.search_width_t.value;
+        let sw_moving = st.search_width_t.step(dt, SpringConfig::SEARCH_MORPH, rm);
+        let prev_so = st.search_opacity_t.value;
+        let so_moving = st.search_opacity_t.step(dt, SpringConfig::SNAPPY, false);
+        if sw_moving
+            || so_moving
+            || (st.search_width_t.value - prev_sw).abs() > 0.001
+            || (st.search_opacity_t.value - prev_so).abs() > 0.001
+        {
+            needs_repaint = true;
+            any_moving |= sw_moving || so_moving;
+            search_sync = Some((
+                st.search_width_t.value.clamp(0.0, 1.0) as f64,
+                st.search_width_t.target > 0.5,
+            ));
+        }
+
+        // 5. Dynamic `⌘` modifier reveal (`SpringConfig::SNAPPY`, 15ms per-card stagger)
+        let cmd_held = st.cmd_held;
+        let elapsed_cmd = st
+            .cmd_held_since
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.0);
+        for (i, sp) in st.cmd_badge_springs.iter_mut().enumerate() {
+            if cmd_held {
+                let delay = if rm {
+                    0.0
+                } else {
+                    i as f32 * CMD_BADGE_STAGGER_SECS
+                };
+                if elapsed_cmd >= delay {
+                    sp.set_target(1.0);
+                } else {
+                    any_moving = true;
+                }
+            } else {
+                sp.set_target(0.0);
+            }
+            let prev = sp.value;
+            // Under reduce_motion, fade opacity over 120ms (zero scale/stagger in renderer)
+            let moving = sp.step(dt, SpringConfig::SNAPPY, false);
+            if moving || (sp.value - prev).abs() > 0.002 {
+                needs_repaint = true;
+                any_moving |= moving;
+            }
+        }
+
+        // 6. Joyful Copy/Paste Celebration (BOUNCY_JOY press + 260ms shimmer + Checkmark toast)
+        {
+            let cel = &mut st.celebration;
+            if cel.press_rebound_ms > 0.0 {
+                cel.press_rebound_ms = (cel.press_rebound_ms - dt_ms).max(0.0);
+                if cel.press_rebound_ms <= 0.0 {
+                    cel.press_scale.set_target(1.0);
+                }
+                any_moving = true;
+            }
+            let prev_ps = cel.press_scale.value;
+            let ps_moving = cel.press_scale.step_damped(
+                dt,
+                SpringConfig::BOUNCY_JOY.duration_ms,
+                SpringConfig::BOUNCY_JOY_ZETA,
+                rm,
+            );
+            if ps_moving || (cel.press_scale.value - prev_ps).abs() > 0.0005 {
+                needs_repaint = true;
+                any_moving |= ps_moving;
+            }
+
+            if cel.shimmer_active {
+                cel.shimmer_elapsed_ms += dt_ms;
+                needs_repaint = true;
+                if cel.shimmer_elapsed_ms >= SHIMMER_DURATION_MS {
+                    cel.shimmer_active = false;
+                } else {
+                    any_moving = true;
+                }
+            }
+
+            if cel.toast_hold_ms > 0.0 {
+                cel.toast_hold_ms = (cel.toast_hold_ms - dt_ms).max(0.0);
+                if cel.toast_hold_ms <= 0.0 {
+                    cel.toast_t.set_target(0.0);
+                }
+                any_moving = true;
+            }
+            let toast_cfg = if cel.toast_t.target > 0.5 {
+                SpringConfig::STANDARD
+            } else {
+                SpringConfig::SNAPPY
+            };
+            let prev_tt = cel.toast_t.value;
+            let tt_moving = cel.toast_t.step(dt, toast_cfg, false);
+            if cel.toast_t.target > 0.5 && cel.toast_check_progress < 1.0 {
+                cel.toast_check_progress = if rm {
+                    1.0
+                } else {
+                    (cel.toast_check_progress + dt_ms / 190.0).min(1.0)
+                };
+                needs_repaint = true;
+                any_moving = true;
+            }
+            if tt_moving || (cel.toast_t.value - prev_tt).abs() > 0.002 {
+                needs_repaint = true;
+                any_moving |= tt_moving;
+            }
+            if cel.toast_t.target <= 0.01 && cel.toast_t.value <= 0.01 && !cel.toast_text.is_empty()
+            {
+                cel.toast_text.clear();
+                clear_toast = true;
+                needs_repaint = true;
+            }
+        }
+    });
+
+    if clear_toast {
+        with_controller(|c| {
+            c.toast_message = None;
+        });
+    }
+
+    if let Some((frame, alpha)) = panel_frame_update {
+        PANEL_UI.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref() {
+                ui.panel.setFrame_display(frame, true);
+                ui.panel.setAlphaValue(alpha);
+            }
+        });
+    }
+
+    if let Some((t, expanding)) = search_sync {
+        sync_search_field_layout(t, expanding);
+    }
+
+    if should_order_out {
+        PANEL_UI.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref() {
+                ui.panel.orderOut(None);
+            }
+        });
+    } else if needs_repaint {
+        PANEL_UI.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref() {
+                if ui.panel.isVisible() {
+                    ui.strip_view.setNeedsDisplay(true);
+                }
+            }
+        });
+    }
+
+    any_moving
+}
+
+fn interpolated_panel_frame(
+    target: NSRect,
+    edge: PanelEdge,
+    progress: f64,
+    reduce_motion: bool,
+) -> NSRect {
+    if reduce_motion {
+        return target;
+    }
+    let (dx, dy) = edge.slide_vector(24.0);
+    let rem = (1.0 - progress).clamp(0.0, 1.0);
+    NSRect::new(
+        NSPoint::new(
+            target.origin.x + f64::from(dx) * rem,
+            target.origin.y - f64::from(dy) * rem,
+        ),
+        target.size,
+    )
 }
 
 /// Computes the exact 4-edge panel `NSRect` on the active screen.
@@ -241,6 +695,97 @@ pub fn default_bottom_strip_frame(mtm: MainThreadMarker) -> NSRect {
     compute_panel_frame(mtm, PanelEdge::Bottom, 0.0, ShelfDensity::Comfortable)
 }
 
+/// Computes `(capsule_rect_flipped, field_rect_nonflipped, clear_rect_flipped, count_rect_flipped)`
+/// anchored right-to-left from the `search` trigger icon.
+fn compute_search_capsule_geometry(
+    edge: PanelEdge,
+    size: NSSize,
+    t: f64,
+    has_kind_filter: bool,
+    has_query: bool,
+) -> (CGRect, NSRect, CGRect, CGRect) {
+    let is_horiz = edge.is_horizontal();
+    let ry = if is_horiz { 8.0 } else { 42.0 };
+    let btn_sz = 30.0;
+    let gap = 2.0;
+
+    // Right edge of the search trigger icon sits left of: Gear, WindowFrame, MoveArrows, Pin, Filter
+    let filter_w = if has_kind_filter { 68.0 } else { btn_sz };
+    let trigger_right = if is_horiz {
+        size.width - 12.0 - (btn_sz + gap) * 4.0 - (filter_w + gap)
+    } else {
+        (size.width - 12.0 - (btn_sz + gap) * 4.0 - (filter_w + gap)).max(size.width - 12.0)
+    };
+
+    let expanded_w = if is_horiz {
+        SEARCH_EXPANDED_W.min((size.width * 0.32).max(168.0))
+    } else {
+        (size.width - 24.0).clamp(140.0, SEARCH_EXPANDED_W)
+    };
+    let cap_w = SEARCH_COLLAPSED_W + (expanded_w - SEARCH_COLLAPSED_W) * t.clamp(0.0, 1.0);
+    let cap_x = if is_horiz {
+        (trigger_right - cap_w).max(14.0)
+    } else {
+        12.0
+    };
+    let cap_rect = CGRect::new(
+        CGPoint::new(cap_x, ry),
+        CGSize::new(cap_w, SEARCH_CAPSULE_H),
+    );
+
+    let clear_rect = CGRect::new(
+        CGPoint::new(cap_rect.origin.x + cap_rect.size.width - 24.0, ry + 4.0),
+        CGSize::new(20.0, 20.0),
+    );
+    let count_w = if has_query { 28.0 } else { 0.0 };
+    let count_rect = CGRect::new(
+        CGPoint::new(clear_rect.origin.x - count_w - 4.0, ry + 5.0),
+        CGSize::new(count_w, 18.0),
+    );
+
+    let trailing_reserve = 28.0 + if has_query { count_w + 6.0 } else { 0.0 };
+    let field_x = cap_rect.origin.x + 28.0;
+    let field_w = (cap_rect.size.width - 28.0 - trailing_reserve).max(16.0);
+    let field_h = 18.0;
+    // Convert flipped `ry + 5.0` into non-flipped AppKit `glass_view` coordinates
+    let field_y_nonflipped = size.height - (ry + 5.0 + field_h);
+    let field_rect = NSRect::new(
+        NSPoint::new(field_x, field_y_nonflipped),
+        NSSize::new(field_w, field_h),
+    );
+
+    (cap_rect, field_rect, clear_rect, count_rect)
+}
+
+fn sync_search_field_layout(t: f64, expanding: bool) {
+    let info = with_controller(|ctrl| {
+        (
+            ctrl.settings.panel_edge,
+            ctrl.filter.kind.is_some(),
+            !ctrl.search_query.is_empty(),
+        )
+    });
+    let Some((edge, has_filter, has_query)) = info else {
+        return;
+    };
+
+    PANEL_UI.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref() {
+            let size = ui.glass_view.bounds().size;
+            let (_, field_rect, _, _) =
+                compute_search_capsule_geometry(edge, size, t, has_filter, has_query);
+            ui.search_field.setFrame(field_rect);
+            if expanding || t >= 0.25 {
+                if ui.search_field.isHidden() {
+                    ui.search_field.setHidden(false);
+                }
+            } else if !ui.search_field.isHidden() {
+                ui.search_field.setHidden(true);
+            }
+        }
+    });
+}
+
 /// Applies the current theme, appearance, directional edge geometry, and search field layout live.
 pub fn apply_theme_and_layout() {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -258,10 +803,12 @@ pub fn apply_theme_and_layout() {
             ctrl.settings.panel_edge,
             ctrl.settings.density,
             ctrl.search_expanded || !ctrl.search_query.is_empty(),
+            ctrl.filter.kind.is_some(),
+            !ctrl.search_query.is_empty(),
         )
     });
 
-    let Some((palette, edge, density, show_search)) = params else {
+    let Some((palette, edge, density, show_search, has_filter, has_query)) = params else {
         return;
     };
 
@@ -270,6 +817,18 @@ pub fn apply_theme_and_layout() {
         NSPoint::new(0.0, 0.0),
         NSSize::new(target_frame.size.width, target_frame.size.height),
     );
+
+    let search_t = MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.panel_target = target_frame;
+        st.panel_edge = edge;
+        st.panel_reduce_motion = reduce_mot;
+        if show_search && st.search_width_t.target < 0.5 {
+            st.search_width_t = SpringState::new(1.0);
+            st.search_opacity_t = SpringState::new(1.0);
+        }
+        st.search_width_t.value.clamp(0.0, 1.0) as f64
+    });
 
     PANEL_UI.with(|slot| {
         if let Some(ui) = slot.borrow_mut().as_mut() {
@@ -282,9 +841,15 @@ pub fn apply_theme_and_layout() {
             ui.strip_view.setFrame(content_rect);
             new_glass.addSubview(&ui.strip_view);
 
-            let search_rect = compute_search_field_rect(edge, content_rect.size);
+            let (_, search_rect, _, _) = compute_search_capsule_geometry(
+                edge,
+                content_rect.size,
+                search_t,
+                has_filter,
+                has_query,
+            );
             ui.search_field.setFrame(search_rect);
-            ui.search_field.setHidden(!show_search);
+            ui.search_field.setHidden(!show_search && search_t < 0.25);
             ui.search_field
                 .setTextColor(Some(&rgba_to_nscolor(palette.text_primary.to_f32_array())));
             new_glass.addSubview(&ui.search_field);
@@ -294,23 +859,81 @@ pub fn apply_theme_and_layout() {
             ui.strip_view.setNeedsDisplay(true);
         }
     });
+
+    sync_scroll_bounds();
 }
 
-fn compute_search_field_rect(edge: PanelEdge, size: NSSize) -> NSRect {
-    if edge.is_horizontal() {
-        // Right side of chrome bar, just left of the 6 borderless toolbar icons (~220pt wide)
-        let w = 210.0f64.min((size.width * 0.28).max(130.0));
-        let x = (size.width - w - 224.0).max(260.0);
-        // NSView non-flipped coordinates inside glass_view: top is size.height
-        NSRect::new(NSPoint::new(x, size.height - 35.0), NSSize::new(w, 24.0))
+/// Computes `(content_extent, viewport_extent, card_primary_len, step, content_top)` for the active strip.
+fn compute_strip_metrics(
+    vw: f64,
+    vh: f64,
+    is_horiz: bool,
+    density: ShelfDensity,
+    count: usize,
+    has_banner: bool,
+) -> (f32, f32, f64, f64, f64) {
+    let chrome_h = if is_horiz {
+        CHROME_H_HORIZ
     } else {
-        // Row 2 left side of the 76pt vertical header, leaving room for toolbar icons
-        let w = (size.width - 216.0).max(96.0);
-        NSRect::new(NSPoint::new(12.0, size.height - 68.0), NSSize::new(w, 24.0))
+        CHROME_H_VERT
+    };
+    let content_top = chrome_h + 4.0 + if has_banner { BANNER_HEIGHT + 8.0 } else { 0.0 };
+
+    if is_horiz {
+        let (cw_f32, _) = density.horizontal_card_size();
+        let cw = f64::from(cw_f32);
+        let step = cw + CARD_GAP;
+        let content_len = if count == 0 {
+            0.0
+        } else {
+            (14.0 + count as f64 * step - CARD_GAP + 14.0) as f32
+        };
+        (content_len, vw.max(1.0) as f32, cw, step, content_top)
+    } else {
+        let ch = f64::from(density.vertical_card_height());
+        let step = ch + CARD_GAP;
+        let viewport_h = (vh - content_top - 10.0).max(120.0);
+        let content_len = if count == 0 {
+            0.0
+        } else {
+            (count as f64 * step - CARD_GAP + 14.0) as f32
+        };
+        (content_len, viewport_h as f32, ch, step, content_top)
     }
 }
 
-/// Shows the non-activating Liquid Glass panel with a 140ms spring slide-in (or instant if Reduce Motion).
+/// Recomputes exact `content_extent` & `viewport_extent` and updates `ScrollPhysics::set_bounds`.
+fn sync_scroll_bounds() -> (f32, f32) {
+    let view_size = PANEL_UI.with(|slot| {
+        slot.borrow().as_ref().map(|ui| {
+            let b = ui.strip_view.bounds();
+            (b.size.width, b.size.height)
+        })
+    });
+    let Some((vw, vh)) = view_size else {
+        return (0.0, 0.0);
+    };
+    let info = with_controller(|ctrl| {
+        (
+            ctrl.settings.panel_edge.is_horizontal(),
+            ctrl.settings.density,
+            ctrl.visible_clips.len(),
+            ctrl.ephemeral_secret.is_some(),
+        )
+    });
+    let Some((is_horiz, density, count, has_banner)) = info else {
+        return (0.0, 0.0);
+    };
+    let (content_len, viewport_len, _, _, _) =
+        compute_strip_metrics(vw, vh, is_horiz, density, count, has_banner);
+    MOTION.with(|m| {
+        m.borrow_mut().scroll.set_bounds(content_len, viewport_len);
+    });
+    (content_len, viewport_len)
+}
+
+/// Shows the non-activating Liquid Glass panel with an interruptible `SNAPPY` spring reveal
+/// (or a `140ms` opacity-only fade with zero slide/scale under Reduce Motion).
 pub fn show_panel() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -329,87 +952,60 @@ pub fn show_panel() {
     })
     .unwrap_or((PanelEdge::Bottom, 0.0, ShelfDensity::Comfortable, false));
 
-    apply_theme_and_layout();
-    let target = compute_panel_frame(mtm, edge, dock_margin, density);
-
-    if reduce_motion {
-        PANEL_UI.with(|slot| {
-            if let Some(ui) = slot.borrow().as_ref() {
-                ui.panel.setAlphaValue(1.0);
-                ui.panel.setFrame_display(target, true);
-                ui.panel.orderFrontRegardless();
-                ui.panel.makeKeyWindow();
-                ui.strip_view.setNeedsDisplay(true);
-            }
+    let already_settled_open = is_panel_visible()
+        && MOTION.with(|m| {
+            let st = m.borrow();
+            !st.panel_hiding && (st.panel_progress.value - 1.0).abs() < 0.01
         });
+    if already_settled_open {
+        refresh_strip();
         return;
     }
 
-    // Spring slide-in from edge.slide_vector(24.0) -> (0, 0) over 140ms
-    let (dx, dy) = edge.slide_vector(24.0);
-    let start_frame = NSRect::new(
-        NSPoint::new(
-            target.origin.x + f64::from(dx),
-            target.origin.y - f64::from(dy),
-        ),
-        target.size,
-    );
+    let was_mid_flight = MOTION.with(|m| {
+        let st = m.borrow();
+        st.panel_progress.value > 0.01 && st.panel_progress.value < 0.99
+    });
 
+    if !was_mid_flight {
+        apply_theme_and_layout();
+    }
+
+    let target = compute_panel_frame(mtm, edge, dock_margin, density);
+    let cur_p = MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.panel_hiding = false;
+        st.panel_target = target;
+        st.panel_edge = edge;
+        st.panel_reduce_motion = reduce_motion;
+        st.panel_progress.set_target(1.0);
+        st.panel_progress.value.clamp(0.0, 1.0) as f64
+    });
+
+    let live_frame = interpolated_panel_frame(target, edge, cur_p, reduce_motion);
     PANEL_UI.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref() {
-            ui.panel.setAlphaValue(0.0);
-            ui.panel.setFrame_display(start_frame, true);
+            ui.panel.setFrame_display(live_frame, true);
+            ui.panel.setAlphaValue(cur_p);
             ui.panel.orderFrontRegardless();
             ui.panel.makeKeyWindow();
             ui.strip_view.setNeedsDisplay(true);
         }
     });
 
-    SLIDE_TIMER.with(|slot| {
-        if let Some(old) = slot.borrow_mut().take() {
-            old.invalidate();
-        }
-    });
-
-    let start_time = Instant::now();
-    let block = RcBlock::new(move |timer: NonNull<NSTimer>| {
-        let elapsed = start_time.elapsed().as_secs_f64();
-        let raw_t = (elapsed / 0.14).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - raw_t).powi(3);
-        let cur_frame = NSRect::new(
-            NSPoint::new(
-                start_frame.origin.x + (target.origin.x - start_frame.origin.x) * eased,
-                start_frame.origin.y + (target.origin.y - start_frame.origin.y) * eased,
-            ),
-            target.size,
-        );
-        PANEL_UI.with(|slot| {
-            if let Some(ui) = slot.borrow().as_ref() {
-                ui.panel.setFrame_display(cur_frame, true);
-                ui.panel.setAlphaValue(eased);
-            }
-        });
-        if raw_t >= 1.0 {
-            unsafe { timer.as_ref().invalidate() };
-            SLIDE_TIMER.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-        }
-    });
-
-    let timer =
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.016, true, &block) };
-    SLIDE_TIMER.with(|slot| {
-        *slot.borrow_mut() = Some(timer);
-    });
+    sync_scroll_bounds();
+    wake_animation_driver();
 }
 
-/// Hides the Liquid Glass panel and closes Quick Look if open.
+/// Interruptibly dismisses the Liquid Glass panel with `SNAPPY` spring exit
+/// (or `140ms` opacity-only fade under Reduce Motion) and closes Quick Look / Detail / Edit.
 pub fn hide_panel() {
     let close_ql = with_controller(|ctrl| {
         ctrl.panel_visible = false;
         let was_ql = ctrl.quick_look_open;
         ctrl.quick_look_open = false;
+        ctrl.detail_clip_id = None;
+        ctrl.edit_clip_id = None;
         was_ql
     })
     .unwrap_or(false);
@@ -417,21 +1013,39 @@ pub fn hide_panel() {
     if close_ql {
         close_native_quick_look();
     }
+    close_detail_and_edit_windows();
 
-    SLIDE_TIMER.with(|slot| {
-        if let Some(old) = slot.borrow_mut().take() {
-            old.invalidate();
+    let rm = effective_reduce_motion();
+    let already_hidden = MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.cmd_held = false;
+        st.cmd_held_since = None;
+        for sp in &mut st.cmd_badge_springs {
+            sp.set_target(0.0);
         }
+        st.panel_reduce_motion = rm;
+        st.panel_hiding = true;
+        st.panel_progress.set_target(0.0);
+        st.panel_progress.value <= 0.01
     });
 
-    PANEL_UI.with(|slot| {
-        if let Some(ui) = slot.borrow().as_ref() {
-            ui.panel.orderOut(None);
-        }
-    });
+    if already_hidden {
+        MOTION.with(|m| {
+            let mut st = m.borrow_mut();
+            st.panel_hiding = false;
+            st.panel_progress = SpringState::new(0.0);
+        });
+        PANEL_UI.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref() {
+                ui.panel.orderOut(None);
+            }
+        });
+    } else {
+        wake_animation_driver();
+    }
 }
 
-/// Toggles panel visibility.
+/// Toggles panel visibility (interruptible mid-flight!).
 pub fn toggle_panel() {
     if is_panel_visible() {
         hide_panel();
@@ -440,17 +1054,22 @@ pub fn toggle_panel() {
     }
 }
 
-/// Returns whether the panel window is currently visible on screen.
+/// Returns whether the panel is currently open (visible and not currently dismissing).
 pub fn is_panel_visible() -> bool {
-    PANEL_UI.with(|slot| {
+    let win_vis = PANEL_UI.with(|slot| {
         slot.borrow()
             .as_ref()
             .is_some_and(|ui| ui.panel.isVisible())
-    })
+    });
+    if !win_vis {
+        return false;
+    }
+    MOTION.with(|m| !m.borrow().panel_hiding)
 }
 
 /// Repaints the card strip if the panel is currently visible.
 pub fn refresh_strip() {
+    sync_scroll_bounds();
     PANEL_UI.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref() {
             if ui.panel.isVisible() {
@@ -460,16 +1079,36 @@ pub fn refresh_strip() {
     });
 }
 
-/// Expands and focuses the search bar (`⌘F`), making the panel key so typing starts immediately.
+/// Expands and focuses the Morphing Search Capsule (`⌘F` / search icon), capturing keystrokes immediately.
 pub fn expand_and_focus_search() {
-    let edge = with_controller(|ctrl| {
+    let info = with_controller(|ctrl| {
         ctrl.search_expanded = true;
-        ctrl.settings.panel_edge
-    })
-    .unwrap_or(PanelEdge::Bottom);
+        (
+            ctrl.settings.panel_edge,
+            ctrl.filter.kind.is_some(),
+            !ctrl.search_query.is_empty(),
+        )
+    });
+    let Some((edge, has_filter, has_query)) = info else {
+        return;
+    };
+
+    let t = MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.search_width_t.set_target(1.0);
+        st.search_opacity_t.set_target(1.0);
+        st.search_width_t.value.clamp(0.0, 1.0) as f64
+    });
+
     PANEL_UI.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref() {
-            let rect = compute_search_field_rect(edge, ui.glass_view.bounds().size);
+            let (_, rect, _, _) = compute_search_capsule_geometry(
+                edge,
+                ui.glass_view.bounds().size,
+                t.max(0.35),
+                has_filter,
+                has_query,
+            );
             ui.search_field.setFrame(rect);
             ui.search_field.setHidden(false);
             ui.panel.makeKeyWindow();
@@ -477,6 +1116,30 @@ pub fn expand_and_focus_search() {
             ui.strip_view.setNeedsDisplay(true);
         }
     });
+    wake_animation_driver();
+}
+
+/// Smoothly collapses the Morphing Search Capsule back to the `28pt` search icon and clears query.
+pub fn collapse_and_clear_search() {
+    clear_search_field();
+    with_controller(|ctrl| {
+        ctrl.search_expanded = false;
+        let _ = ctrl.set_search_query(String::new());
+    });
+    MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.search_width_t.set_target(0.0);
+        st.search_opacity_t.set_target(0.0);
+        st.scroll.scroll_to(0.0);
+    });
+    PANEL_UI.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref() {
+            ui.panel.makeFirstResponder(Some(&ui.strip_view));
+            ui.strip_view.setNeedsDisplay(true);
+        }
+    });
+    sync_scroll_bounds();
+    wake_animation_driver();
 }
 
 /// Clears the native search field text.
@@ -515,12 +1178,45 @@ fn is_search_field_focused() -> bool {
         if resp_ptr == field_ptr {
             return true;
         }
-        // When an NSTextField is being edited, the window's field editor (NSTextView / NSText) is firstResponder.
         resp.isKindOfClass(NSText::class())
     })
 }
 
-/// Adjusts `SCROLL_OFFSET` so the currently selected card is cleanly visible with `16pt` margin.
+/// Tracks `NSEventModifierFlags::Command` from `FlagsChanged` monitors to drive the
+/// staggered `120ms` `SNAPPY` `⌘1`–`⌘9` badge reveal.
+pub fn handle_panel_flags_changed(event: &NSEvent) {
+    if !is_panel_visible() {
+        return;
+    }
+    if event.r#type() != NSEventType::FlagsChanged {
+        return;
+    }
+    let cmd_now = event
+        .modifierFlags()
+        .contains(NSEventModifierFlags::Command);
+    let changed = MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        if st.cmd_held == cmd_now {
+            return false;
+        }
+        st.cmd_held = cmd_now;
+        if cmd_now {
+            st.cmd_held_since = Some(Instant::now());
+        } else {
+            st.cmd_held_since = None;
+            for sp in &mut st.cmd_badge_springs {
+                sp.set_target(0.0);
+            }
+        }
+        true
+    });
+    if changed {
+        wake_animation_driver();
+    }
+}
+
+/// Smoothly spring-scrolls the strip via `ScrollPhysics::ensure_visible` so the selected card
+/// is cleanly visible with `16pt` margin.
 pub fn ensure_selected_visible() {
     let view_info = PANEL_UI.with(|slot| {
         slot.borrow().as_ref().map(|ui| {
@@ -533,67 +1229,57 @@ pub fn ensure_selected_visible() {
     };
 
     let layout = with_controller(|ctrl| {
-        let edge = ctrl.settings.panel_edge;
-        let density = ctrl.settings.density;
-        let has_banner = ctrl.ephemeral_secret.is_some();
         (
-            edge.is_horizontal(),
-            density,
+            ctrl.settings.panel_edge.is_horizontal(),
+            ctrl.settings.density,
             ctrl.selected_index,
             ctrl.visible_clips.len(),
-            has_banner,
+            ctrl.ephemeral_secret.is_some(),
         )
     });
     let Some((is_horiz, density, selected, count, has_banner)) = layout else {
         return;
     };
-    if count == 0 {
-        SCROLL_OFFSET.set(0.0);
-        return;
-    }
 
-    let mut scroll = SCROLL_OFFSET.get();
-    if is_horiz {
-        let (cw_f32, _) = density.horizontal_card_size();
-        let cw = f64::from(cw_f32);
-        let step = cw + CARD_GAP;
-        let card_left = 14.0 + selected as f64 * step;
-        let card_right = card_left + cw;
-        let max_scroll = (14.0 + count as f64 * step + 14.0 - vw).max(0.0);
+    let (content_len, viewport_len, card_len, step, _) =
+        compute_strip_metrics(vw, vh, is_horiz, density, count, has_banner);
 
-        if card_left - scroll < AUTO_SCROLL_MARGIN {
-            scroll = (card_left - AUTO_SCROLL_MARGIN).max(0.0);
-        } else if card_right - scroll > vw - AUTO_SCROLL_MARGIN {
-            scroll = (card_right - (vw - AUTO_SCROLL_MARGIN)).min(max_scroll);
-        }
-        scroll = scroll.clamp(0.0, max_scroll);
-    } else {
-        let ch = f64::from(density.vertical_card_height());
-        let step = ch + CARD_GAP;
-        let content_top = CHROME_H_VERT
-            + 6.0
-            + if has_banner {
-                BANNER_HEIGHT + 10.0
+    MOTION.with(|m| {
+        let mut st = m.borrow_mut();
+        st.scroll.set_bounds(content_len, viewport_len);
+        if count == 0 {
+            st.scroll.scroll_to(0.0);
+        } else {
+            let item_start = if is_horiz {
+                (14.0 + selected as f64 * step) as f32
             } else {
-                0.0
+                (selected as f64 * step) as f32
             };
-        let viewport_h = (vh - content_top).max(120.0);
-        let card_top = selected as f64 * step;
-        let card_bottom = card_top + ch;
-        let max_scroll = (count as f64 * step + 14.0 - viewport_h).max(0.0);
-
-        if card_top - scroll < AUTO_SCROLL_MARGIN {
-            scroll = (card_top - AUTO_SCROLL_MARGIN).max(0.0);
-        } else if card_bottom - scroll > viewport_h - AUTO_SCROLL_MARGIN {
-            scroll = (card_bottom - (viewport_h - AUTO_SCROLL_MARGIN)).min(max_scroll);
+            st.scroll.ensure_visible(
+                item_start,
+                card_len as f32,
+                viewport_len,
+                AUTO_SCROLL_MARGIN as f32,
+            );
         }
-        scroll = scroll.clamp(0.0, max_scroll);
-    }
-
-    SCROLL_OFFSET.set(scroll);
+        if st.scroll.max_scroll > 2.0 {
+            st.scrollbar_alpha.set_target(1.0);
+            st.scrollbar_hold_ms = SCROLLBAR_HOLD_MS;
+        }
+    });
+    wake_animation_driver();
 }
 
-/// Handles 1:1 PastePal keyboard shortcuts intercepted by the local event monitor.
+/// Smoothly scrolls strip back to offset `0.0`.
+fn scroll_strip_to_start() {
+    sync_scroll_bounds();
+    MOTION.with(|m| {
+        m.borrow_mut().scroll.scroll_to(0.0);
+    });
+    wake_animation_driver();
+}
+
+/// Handles 1:1 PastePal + Kinetic Prism keyboard shortcuts intercepted by the local event monitor.
 pub fn handle_panel_key_event(event: &NSEvent) -> bool {
     if !is_panel_visible() {
         return false;
@@ -610,18 +1296,22 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
     if cmd {
         if let Some(slot) = DIGIT_KEYCODES.iter().position(|&kc| kc == key_code) {
             let backend = glaze_clipboard::native_backend();
-            let should_hide = with_controller(|ctrl| {
+            let result = with_controller(|ctrl| {
                 let ok = ctrl
                     .paste_clip_by_index(slot, shift, backend.as_ref())
                     .is_ok();
-                ok && ctrl.should_hide_after_paste()
+                (ok, ok && ctrl.should_hide_after_paste())
             })
-            .unwrap_or(false);
-            if should_hide {
-                hide_panel();
-            } else {
-                ensure_selected_visible();
-                refresh_strip();
+            .unwrap_or((false, false));
+            if result.0 {
+                if result.1 {
+                    perform_haptic_tap();
+                    hide_panel();
+                } else {
+                    trigger_copy_feedback(Some(slot), Some("Pasted"));
+                    ensure_selected_visible();
+                    refresh_strip();
+                }
             }
             return true;
         }
@@ -642,27 +1332,89 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             refresh_settings_window();
             true
         }
-        // ⌘F (3) -> Expand & focus search immediately
+        // ⌘F (3) -> Expand & focus Morphing Search Capsule
         3 if cmd => {
             expand_and_focus_search();
             true
         }
+        // ⌘I (34) -> Open Detail Inspector for selected clip
+        34 if cmd => {
+            let idx = with_controller(|ctrl| {
+                if ctrl.selected_clip().is_some() {
+                    Some(ctrl.selected_index)
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(i) = idx {
+                open_detail_window(i);
+                refresh_strip();
+                return true;
+            }
+            false
+        }
+        // ⌘E (14) -> Open Quick Inline Text Editor for selected clip
+        14 if cmd => {
+            let idx = with_controller(|ctrl| {
+                if ctrl
+                    .selected_clip()
+                    .and_then(|c| c.clip.text_content.as_ref())
+                    .is_some()
+                {
+                    Some(ctrl.selected_index)
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(i) = idx {
+                open_edit_window(i);
+                refresh_strip();
+                return true;
+            }
+            false
+        }
+        // ⌘⇧Q (12) -> Toggle selected clip in/out of Sequential Paste Queue
+        12 if cmd && shift => {
+            let outcome = with_controller(|ctrl| {
+                let idx = ctrl.selected_index;
+                let pos = ctrl.toggle_queue_clip_by_index(idx);
+                (idx, pos, ctrl.toast_message.clone())
+            });
+            if let Some((idx, _pos, toast)) = outcome {
+                trigger_copy_feedback(Some(idx), toast.as_deref());
+                refresh_strip();
+                return true;
+            }
+            false
+        }
         // ⌘C (8) / ⇧⌘C -> Copy selected clip without pasting or closing (when search not focused or empty)
         8 if cmd && (!search_focused || search_empty) => {
             let backend = glaze_clipboard::native_backend();
-            with_controller(|ctrl| {
+            let copied = with_controller(|ctrl| {
                 let idx = ctrl.selected_index;
-                let _ = ctrl.copy_clip_by_index(idx, shift, backend.as_ref());
+                let ok = ctrl
+                    .copy_clip_by_index(idx, shift, backend.as_ref())
+                    .is_ok();
+                (ok, idx, ctrl.toast_message.clone())
             });
+            if let Some((true, idx, toast)) = copied {
+                trigger_copy_feedback(Some(idx), toast.as_deref());
+            }
             refresh_strip();
             true
         }
         // ⌘L (37) -> Toggle pin / lock on selected clip
         37 if cmd => {
-            with_controller(|ctrl| {
+            let pinned_res = with_controller(|ctrl| {
                 let idx = ctrl.selected_index;
-                let _ = ctrl.toggle_pin_by_index(idx);
+                let ok = ctrl.toggle_pin_by_index(idx).unwrap_or(false);
+                (ok, ctrl.toast_message.clone())
             });
+            if let Some((true, toast)) = pinned_res {
+                trigger_copy_feedback(None, toast.as_deref());
+            }
             refresh_strip();
             true
         }
@@ -671,7 +1423,7 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             with_controller(|ctrl| {
                 let _ = ctrl.cycle_tab_prev();
             });
-            SCROLL_OFFSET.set(0.0);
+            scroll_strip_to_start();
             refresh_strip();
             true
         }
@@ -680,7 +1432,7 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             with_controller(|ctrl| {
                 let _ = ctrl.cycle_tab_next();
             });
-            SCROLL_OFFSET.set(0.0);
+            scroll_strip_to_start();
             refresh_strip();
             true
         }
@@ -693,20 +1445,32 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
                     let _ = ctrl.cycle_tab_next();
                 }
             });
-            SCROLL_OFFSET.set(0.0);
+            scroll_strip_to_start();
             refresh_strip();
             true
         }
-        // Home (115) or ⌘← (123 + Cmd) -> Jump to newest clip & scroll to 0
+        // Home (115) or ⌘← (123 + Cmd) -> Jump to newest clip & smoothly scroll to 0
         115 => {
             with_controller(|ctrl| ctrl.select_first());
-            SCROLL_OFFSET.set(0.0);
+            scroll_strip_to_start();
             refresh_strip();
             true
         }
         123 if cmd && (!search_focused || search_empty) => {
             with_controller(|ctrl| ctrl.select_first());
-            SCROLL_OFFSET.set(0.0);
+            scroll_strip_to_start();
+            refresh_strip();
+            true
+        }
+        // ⌘→ (124 + Cmd) -> Jump to last clip & smoothly spring-scroll to end
+        124 if cmd && (!search_focused || search_empty) => {
+            with_controller(|ctrl| {
+                let len = ctrl.current_list_len();
+                if len > 0 {
+                    ctrl.selected_index = len - 1;
+                }
+            });
+            ensure_selected_visible();
             refresh_strip();
             true
         }
@@ -720,28 +1484,37 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             refresh_strip();
             true
         }
-        // Esc (53) -> cascade: close Quick Look -> clear search -> collapse search -> hide
+        // Esc (53) -> cascade: Edit -> Detail -> Quick Look -> clear search -> collapse search -> hide
         53 => {
             let outcome = with_controller(|ctrl| {
+                let had_aux = ctrl.edit_clip_id.is_some() || ctrl.detail_clip_id.is_some();
                 let was_ql = ctrl.quick_look_open;
                 let had_query = !ctrl.search_query.is_empty();
+                let was_expanded = ctrl.search_expanded;
                 let _ = ctrl.handle_escape();
-                (was_ql, had_query, ctrl.search_expanded, !ctrl.panel_visible)
+                (
+                    had_aux,
+                    was_ql,
+                    had_query,
+                    was_expanded,
+                    ctrl.search_expanded,
+                    !ctrl.panel_visible,
+                )
             });
-            if let Some((was_ql, had_query, search_expanded, hide)) = outcome {
+            if let Some((had_aux, was_ql, had_query, was_expanded, search_expanded, hide)) = outcome
+            {
+                if had_aux {
+                    close_detail_and_edit_windows();
+                }
                 if was_ql {
                     close_native_quick_look();
                 }
                 if had_query {
                     clear_search_field();
+                    scroll_strip_to_start();
                 }
-                if !search_expanded {
-                    PANEL_UI.with(|slot| {
-                        if let Some(ui) = slot.borrow().as_ref() {
-                            ui.search_field.setHidden(true);
-                            ui.panel.makeFirstResponder(Some(&ui.strip_view));
-                        }
-                    });
+                if was_expanded && !search_expanded {
+                    collapse_and_clear_search();
                 }
                 if hide {
                     hide_panel();
@@ -756,18 +1529,22 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
         // Return / Enter (36) -> paste selected clip (hide only if !panel_pinned)
         36 => {
             let backend = glaze_clipboard::native_backend();
-            let should_hide = with_controller(|ctrl| {
+            let result = with_controller(|ctrl| {
                 let idx = ctrl.selected_index;
                 let ok = ctrl
                     .paste_clip_by_index(idx, shift, backend.as_ref())
                     .is_ok();
-                ok && ctrl.should_hide_after_paste()
+                (ok, idx, ok && ctrl.should_hide_after_paste())
             })
-            .unwrap_or(false);
-            if should_hide {
-                hide_panel();
-            } else {
-                refresh_strip();
+            .unwrap_or((false, 0, false));
+            if result.0 {
+                if result.2 {
+                    perform_haptic_tap();
+                    hide_panel();
+                } else {
+                    trigger_copy_feedback(Some(result.1), Some("Pasted"));
+                    refresh_strip();
+                }
             }
             true
         }
@@ -778,14 +1555,14 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             refresh_strip();
             true
         }
-        // Left (123) / Up (126) -> previous card + auto-scroll
+        // Left (123) / Up (126) -> previous card + smooth spring auto-scroll
         123 | 126 if !search_focused || search_empty => {
             with_controller(|ctrl| ctrl.select_prev());
             ensure_selected_visible();
             refresh_strip();
             true
         }
-        // Right (124) / Down (125) -> next card + auto-scroll
+        // Right (124) / Down (125) -> next card + smooth spring auto-scroll
         124 | 125 if !search_focused || search_empty => {
             with_controller(|ctrl| ctrl.select_next());
             ensure_selected_visible();
@@ -799,9 +1576,13 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
         }
         // ⌘Z (6) -> undo delete when search empty
         6 if cmd && search_empty => {
-            with_controller(|ctrl| {
-                let _ = ctrl.undo_delete();
+            let restored = with_controller(|ctrl| {
+                let ok = ctrl.undo_delete().ok().flatten().is_some();
+                (ok, ctrl.toast_message.clone())
             });
+            if let Some((true, toast)) = restored {
+                trigger_copy_feedback(None, toast.as_deref());
+            }
             ensure_selected_visible();
             refresh_strip();
             true
@@ -830,7 +1611,9 @@ define_class!(
             with_controller(|ctrl| {
                 let _ = ctrl.set_search_query(query);
             });
-            SCROLL_OFFSET.set(0.0);
+            let t = MOTION.with(|m| m.borrow().search_width_t.value.clamp(0.0, 1.0) as f64);
+            sync_search_field_layout(t, true);
+            scroll_strip_to_start();
             refresh_strip();
         }
     }
@@ -874,6 +1657,35 @@ define_class!(
             paste_context_card(true);
         }
 
+        #[unsafe(method(ctxDetail:))]
+        fn ctx_detail(&self, _sender: Option<&AnyObject>) {
+            if let Some(idx) = CONTEXT_CARD_IDX.get() {
+                open_detail_window(idx);
+                refresh_strip();
+            }
+        }
+
+        #[unsafe(method(ctxEdit:))]
+        fn ctx_edit(&self, _sender: Option<&AnyObject>) {
+            if let Some(idx) = CONTEXT_CARD_IDX.get() {
+                open_edit_window(idx);
+                refresh_strip();
+            }
+        }
+
+        #[unsafe(method(ctxToggleQueue:))]
+        fn ctx_toggle_queue(&self, _sender: Option<&AnyObject>) {
+            if let Some(idx) = CONTEXT_CARD_IDX.get() {
+                let toast = with_controller(|ctrl| {
+                    let _ = ctrl.toggle_queue_clip_by_index(idx);
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(Some(idx), toast.as_deref());
+                refresh_strip();
+            }
+        }
+
         #[unsafe(method(ctxView:))]
         fn ctx_view(&self, _sender: Option<&AnyObject>) {
             if let Some(idx) = CONTEXT_CARD_IDX.get() {
@@ -902,9 +1714,12 @@ define_class!(
         #[unsafe(method(ctxTogglePin:))]
         fn ctx_toggle_pin(&self, _sender: Option<&AnyObject>) {
             if let Some(idx) = CONTEXT_CARD_IDX.get() {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     let _ = ctrl.toggle_pin_by_index(idx);
-                });
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(None, toast.as_deref());
                 refresh_strip();
             }
         }
@@ -918,7 +1733,7 @@ define_class!(
             }
             let col_idx = tag as usize;
             if let Some(card_idx) = CONTEXT_CARD_IDX.get() {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     if let Some(col_id) = ctrl
                         .collections
                         .get(col_idx)
@@ -926,7 +1741,10 @@ define_class!(
                     {
                         let _ = ctrl.add_clip_by_index_to_collection(card_idx, &col_id);
                     }
-                });
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(Some(card_idx), toast.as_deref());
                 refresh_strip();
             }
         }
@@ -934,11 +1752,14 @@ define_class!(
         #[unsafe(method(ctxNewCollectionAndAdd:))]
         fn ctx_new_collection_and_add(&self, _sender: Option<&AnyObject>) {
             if let Some(card_idx) = CONTEXT_CARD_IDX.get() {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     if let Ok(col_id) = ctrl.create_quick_pinboard() {
                         let _ = ctrl.add_clip_by_index_to_collection(card_idx, &col_id);
                     }
-                });
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(Some(card_idx), toast.as_deref());
                 refresh_strip();
                 refresh_settings_window();
             }
@@ -967,9 +1788,12 @@ define_class!(
         #[unsafe(method(ctxSaveVault:))]
         fn ctx_save_vault(&self, _sender: Option<&AnyObject>) {
             if let Some(idx) = CONTEXT_CARD_IDX.get() {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     let _ = ctrl.save_clip_to_vault(idx);
-                });
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(Some(idx), toast.as_deref());
                 refresh_strip();
             }
         }
@@ -993,15 +1817,258 @@ impl CardContextMenuTarget {
     }
 }
 
+define_class!(
+    /// Target for Pinboard pill right-click / double-click management menu.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlazePinboardMenuTarget"]
+    struct PinboardMenuTarget;
+
+    unsafe impl NSObjectProtocol for PinboardMenuTarget {}
+
+    impl PinboardMenuTarget {
+        #[unsafe(method(pbRename:))]
+        fn pb_rename(&self, _sender: Option<&AnyObject>) {
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            let cur_name = with_controller(|ctrl| {
+                ctrl.collections
+                    .iter()
+                    .find(|c| c.collection.id == id)
+                    .map(|c| c.collection.name.clone())
+            })
+            .flatten()
+            .unwrap_or_default();
+            open_rename_pinboard_window(id, cur_name);
+        }
+
+        #[unsafe(method(pbSetColor:))]
+        fn pb_set_color(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            let Some((_, hex)) = PINBOARD_COLOR_SWATCHES.get(tag as usize) else {
+                return;
+            };
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            with_controller(|ctrl| {
+                let _ = ctrl.set_collection_style(&id, Some(hex), None);
+            });
+            refresh_strip();
+            refresh_settings_window();
+        }
+
+        #[unsafe(method(pbSetIcon:))]
+        fn pb_set_icon(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            let Some((key, _, _)) = PINBOARD_ICON_CHOICES.get(tag as usize) else {
+                return;
+            };
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            with_controller(|ctrl| {
+                let _ = ctrl.set_collection_style(&id, None, Some(key));
+            });
+            refresh_strip();
+            refresh_settings_window();
+        }
+
+        #[unsafe(method(pbMoveLeft:))]
+        fn pb_move_left(&self, _sender: Option<&AnyObject>) {
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            with_controller(|ctrl| {
+                let _ = ctrl.reorder_collection(&id, -1);
+            });
+            refresh_strip();
+            refresh_settings_window();
+        }
+
+        #[unsafe(method(pbMoveRight:))]
+        fn pb_move_right(&self, _sender: Option<&AnyObject>) {
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            with_controller(|ctrl| {
+                let _ = ctrl.reorder_collection(&id, 1);
+            });
+            refresh_strip();
+            refresh_settings_window();
+        }
+
+        #[unsafe(method(pbDelete:))]
+        fn pb_delete(&self, _sender: Option<&AnyObject>) {
+            let Some(id) = CONTEXT_PINBOARD_ID.with(|s| s.borrow().clone()) else {
+                return;
+            };
+            with_controller(|ctrl| {
+                let _ = ctrl.delete_collection(&id);
+            });
+            scroll_strip_to_start();
+            refresh_strip();
+            refresh_settings_window();
+        }
+    }
+);
+
+impl PinboardMenuTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+fn build_pinboard_menu(
+    mtm: MainThreadMarker,
+    col_id: &str,
+    target: &PinboardMenuTarget,
+) -> Option<Retained<NSMenu>> {
+    CONTEXT_PINBOARD_ID.with(|s| *s.borrow_mut() = Some(col_id.to_string()));
+    let info = with_controller(|ctrl| {
+        let idx = ctrl
+            .collections
+            .iter()
+            .position(|c| c.collection.id == col_id)?;
+        let col = &ctrl.collections[idx].collection;
+        Some((
+            col.color_hex.clone(),
+            col.icon.clone(),
+            idx > 0,
+            idx + 1 < ctrl.collections.len(),
+        ))
+    })
+    .flatten()?;
+
+    let (cur_color, cur_icon, can_left, can_right) = info;
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Pinboard"));
+
+    let make = |title: &str, action: Option<Sel>, icon: GlazeIcon| -> Retained<NSMenuItem> {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                action,
+                &NSString::from_str(""),
+            )
+        };
+        item.setImage(Some(&icon_template_nsimage(icon, 15.0)));
+        if action.is_some() {
+            unsafe { item.setTarget(Some(target)) };
+        }
+        item
+    };
+
+    menu.addItem(&make(
+        "Rename Pinboard…",
+        Some(sel!(pbRename:)),
+        GlazeIcon::Edit,
+    ));
+
+    // Color submenu (8 swatches)
+    let color_parent = make("Color", None, GlazeIcon::Palette);
+    let color_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Color"));
+    for (i, (name, hex)) in PINBOARD_COLOR_SWATCHES.iter().enumerate() {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(name),
+                Some(sel!(pbSetColor:)),
+                &NSString::from_str(""),
+            )
+        };
+        item.setTag(i as isize);
+        item.setImage(Some(&colored_dot_nsimage(parse_hex_color(hex), 12.0)));
+        let active = cur_color
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(hex));
+        item.setState(if active {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        unsafe { item.setTarget(Some(target)) };
+        color_sub.addItem(&item);
+    }
+    color_parent.setSubmenu(Some(&color_sub));
+    menu.addItem(&color_parent);
+
+    // Icon submenu (8 GlazeIcons)
+    let icon_parent = make("Icon", None, GlazeIcon::Sparkles);
+    let icon_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Icon"));
+    for (i, (key, name, glyph)) in PINBOARD_ICON_CHOICES.iter().enumerate() {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(name),
+                Some(sel!(pbSetIcon:)),
+                &NSString::from_str(""),
+            )
+        };
+        item.setTag(i as isize);
+        item.setImage(Some(&icon_template_nsimage(*glyph, 15.0)));
+        let active = cur_icon
+            .as_deref()
+            .unwrap_or("folder")
+            .eq_ignore_ascii_case(key);
+        item.setState(if active {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        unsafe { item.setTarget(Some(target)) };
+        icon_sub.addItem(&item);
+    }
+    icon_parent.setSubmenu(Some(&icon_sub));
+    menu.addItem(&icon_parent);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    if can_left {
+        menu.addItem(&make(
+            "Move Left",
+            Some(sel!(pbMoveLeft:)),
+            GlazeIcon::MoveArrows,
+        ));
+    }
+    if can_right {
+        menu.addItem(&make(
+            "Move Right",
+            Some(sel!(pbMoveRight:)),
+            GlazeIcon::MoveArrows,
+        ));
+    }
+    if can_left || can_right {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+
+    menu.addItem(&make(
+        "Delete Pinboard",
+        Some(sel!(pbDelete:)),
+        GlazeIcon::Trash,
+    ));
+
+    Some(menu)
+}
+
 fn copy_context_card(force_plain: bool) {
     let Some(idx) = CONTEXT_CARD_IDX.get() else {
         return;
     };
     let backend = glaze_clipboard::native_backend();
-    with_controller(|ctrl| {
+    let res = with_controller(|ctrl| {
         let shift = force_plain ^ ctrl.always_plain_text;
-        let _ = ctrl.copy_clip_by_index(idx, shift, backend.as_ref());
+        let ok = ctrl
+            .copy_clip_by_index(idx, shift, backend.as_ref())
+            .is_ok();
+        (ok, ctrl.toast_message.clone())
     });
+    if let Some((true, toast)) = res {
+        trigger_copy_feedback(Some(idx), toast.as_deref());
+    }
     refresh_strip();
 }
 
@@ -1010,18 +2077,22 @@ fn paste_context_card(force_plain: bool) {
         return;
     };
     let backend = glaze_clipboard::native_backend();
-    let should_hide = with_controller(|ctrl| {
+    let res = with_controller(|ctrl| {
         let shift = force_plain ^ ctrl.always_plain_text;
         let ok = ctrl
             .paste_clip_by_index(idx, shift, backend.as_ref())
             .is_ok();
-        ok && ctrl.should_hide_after_paste()
+        (ok, ok && ctrl.should_hide_after_paste())
     })
-    .unwrap_or(false);
-    if should_hide {
-        hide_panel();
-    } else {
-        refresh_strip();
+    .unwrap_or((false, false));
+    if res.0 {
+        if res.1 {
+            perform_haptic_tap();
+            hide_panel();
+        } else {
+            trigger_copy_feedback(Some(idx), Some("Pasted"));
+            refresh_strip();
+        }
     }
 }
 
@@ -1030,13 +2101,21 @@ fn transform_context_card(transform: TextTransform) {
         return;
     };
     let backend = glaze_clipboard::native_backend();
-    with_controller(|ctrl| {
-        let _ = ctrl.apply_transform_by_index(idx, transform, backend.as_ref());
+    let res = with_controller(|ctrl| {
+        let ok = ctrl
+            .apply_transform_by_index(idx, transform, backend.as_ref())
+            .ok()
+            .flatten()
+            .is_some();
+        (ok, ctrl.toast_message.clone())
     });
+    if let Some((true, toast)) = res {
+        trigger_copy_feedback(Some(idx), toast.as_deref());
+    }
     refresh_strip();
 }
 
-/// Builds the full PastePal 1:1 native `NSMenu` for clip `idx`, with monochrome vector
+/// Builds the full PastePal + v0.4 native `NSMenu` for clip `idx`, with monochrome vector
 /// template icons on every row.
 fn build_card_action_menu(
     mtm: MainThreadMarker,
@@ -1048,6 +2127,8 @@ fn build_card_action_menu(
     let info = with_controller(|ctrl| {
         ctrl.selected_index = idx;
         let clip = ctrl.visible_clips.get(idx)?;
+        let in_queue = ctrl.queue_position(&clip.clip.id).is_some();
+        let has_text = clip.clip.text_content.is_some();
         let collections: Vec<(String, String)> = ctrl
             .collections
             .iter()
@@ -1061,11 +2142,11 @@ fn build_card_action_menu(
                 )
             })
             .collect();
-        Some((clip.clip.pinned, collections))
+        Some((clip.clip.pinned, in_queue, has_text, collections))
     })
     .flatten()?;
 
-    let (is_pinned, collections) = info;
+    let (is_pinned, in_queue, has_text, collections) = info;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Card"));
     let icon_sz = 15.0;
 
@@ -1122,6 +2203,17 @@ fn build_card_action_menu(
         NSEventModifierFlags::Shift,
         GlazeIcon::PlainText,
     ));
+    menu.addItem(&make_item(
+        if in_queue {
+            "Remove from Queue"
+        } else {
+            "Add to Queue"
+        },
+        Some(sel!(ctxToggleQueue:)),
+        "q",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        GlazeIcon::Sparkles,
+    ));
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1164,7 +2256,23 @@ fn build_card_action_menu(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    // View / Pin / Transform / Vault group
+    // Detail / Edit / View / Pin / Transform / Vault group
+    menu.addItem(&make_item(
+        "Detail",
+        Some(sel!(ctxDetail:)),
+        "i",
+        NSEventModifierFlags::Command,
+        GlazeIcon::Info,
+    ));
+    if has_text {
+        menu.addItem(&make_item(
+            "Edit",
+            Some(sel!(ctxEdit:)),
+            "e",
+            NSEventModifierFlags::Command,
+            GlazeIcon::Edit,
+        ));
+    }
     menu.addItem(&make_item(
         "View",
         Some(sel!(ctxView:)),
@@ -1293,7 +2401,7 @@ define_class!(
 impl GlazePanel {
     /// Creates the default panel (used by smoke tests; `defer: true` for `< 100 ms` boot).
     pub fn create(mtm: MainThreadMarker, dark_mode: bool) -> Retained<Self> {
-        let (panel, _, _, _, _, _) = Self::create_with_parts(mtm, dark_mode);
+        let (panel, _, _, _, _, _, _) = Self::create_with_parts(mtm, dark_mode);
         panel
     }
 
@@ -1308,6 +2416,7 @@ impl GlazePanel {
         Retained<CardStripView>,
         Retained<SearchFieldDelegate>,
         Retained<CardContextMenuTarget>,
+        Retained<PinboardMenuTarget>,
     ) {
         let frame = default_bottom_strip_frame(mtm);
         let style = NSWindowStyleMask::NonactivatingPanel
@@ -1360,11 +2469,20 @@ impl GlazePanel {
         let strip_view = CardStripView::new(mtm, content_rect);
         glass_view.addSubview(&strip_view);
 
-        let search_frame = compute_search_field_rect(PanelEdge::Bottom, content_rect.size);
+        // Borderless NSTextField nested inside the custom Core Graphics frosted search capsule
+        let (_, search_frame, _, _) = compute_search_capsule_geometry(
+            PanelEdge::Bottom,
+            content_rect.size,
+            0.0,
+            false,
+            false,
+        );
         let search_field = NSTextField::initWithFrame(NSTextField::alloc(mtm), search_frame);
         search_field.setPlaceholderString(Some(&NSString::from_str("Search clips…")));
-        search_field.setBezeled(true);
+        search_field.setBezeled(false);
+        search_field.setBordered(false);
         search_field.setDrawsBackground(false);
+        search_field.setFocusRingType(NSFocusRingType::None);
         search_field.setFont(Some(&NSFont::systemFontOfSize(12.5)));
         search_field.setHidden(true);
         let search_delegate = SearchFieldDelegate::new(mtm);
@@ -1375,6 +2493,7 @@ impl GlazePanel {
 
         panel.setContentView(Some(&glass_view));
         let ctx_target = CardContextMenuTarget::new(mtm);
+        let pb_target = PinboardMenuTarget::new(mtm);
         (
             panel,
             glass_view,
@@ -1382,6 +2501,7 @@ impl GlazePanel {
             strip_view,
             search_delegate,
             ctx_target,
+            pb_target,
         )
     }
 }
@@ -1413,6 +2533,11 @@ define_class!(
             let _ = handle_panel_key_event(event);
         }
 
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            handle_panel_flags_changed(event);
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.handle_mouse_down(event);
@@ -1436,6 +2561,13 @@ define_class!(
             HOVER_POINT.set(None);
             HOVER_CARD_IDX.set(None);
             HOVER_HIT_IDX.set(None);
+            MOTION.with(|m| {
+                let mut st = m.borrow_mut();
+                if st.scrollbar_hold_ms <= 0.0 && st.scrollbar_alpha.target > 0.0 {
+                    st.scrollbar_alpha.set_target(0.0);
+                }
+            });
+            wake_animation_driver();
             if had_hover {
                 self.setNeedsDisplay(true);
             }
@@ -1452,9 +2584,43 @@ define_class!(
             } else {
                 dy
             };
-            let next = (SCROLL_OFFSET.get() - delta).max(0.0);
-            SCROLL_OFFSET.set(next);
-            self.setNeedsDisplay(true);
+
+            sync_scroll_bounds();
+            let rm = effective_reduce_motion();
+            let phase = event.phase();
+            let mphase = event.momentumPhase();
+            let ended = phase.contains(NSEventPhase::Ended)
+                || phase.contains(NSEventPhase::Cancelled)
+                || mphase.contains(NSEventPhase::Ended)
+                || mphase.contains(NSEventPhase::Cancelled);
+            let is_discrete = phase.is_empty() && mphase.is_empty();
+
+            MOTION.with(|m| {
+                let mut st = m.borrow_mut();
+                if rm {
+                    let next = (st.scroll.target - delta as f32).clamp(0.0, st.scroll.max_scroll);
+                    st.scroll.scroll_to(next);
+                } else {
+                    st.scroll.is_dragging = !ended;
+                    st.scroll.apply_wheel(-(delta as f32));
+                }
+
+                if ended {
+                    st.scroll.release_overscroll();
+                    st.scroll_idle_release_ms = None;
+                } else if is_discrete {
+                    st.scroll_idle_release_ms = Some(DISCRETE_WHEEL_RELEASE_MS);
+                } else {
+                    st.scroll_idle_release_ms = None;
+                }
+
+                if st.scroll.max_scroll > 2.0 {
+                    st.scrollbar_alpha.set_target(1.0);
+                    st.scrollbar_hold_ms = SCROLLBAR_HOLD_MS;
+                }
+            });
+
+            wake_animation_driver();
         }
     }
 );
@@ -1508,6 +2674,21 @@ impl CardStripView {
             (hit_idx, card_idx)
         });
 
+        // Show subtle capsule scrollbar when hovering the scrollable card strip
+        if hovered_card.is_some() {
+            let needs_wake = MOTION.with(|m| {
+                let mut st = m.borrow_mut();
+                if st.scroll.max_scroll > 2.0 && st.scrollbar_alpha.target < 0.5 {
+                    st.scrollbar_alpha.set_target(1.0);
+                    return true;
+                }
+                false
+            });
+            if needs_wake {
+                wake_animation_driver();
+            }
+        }
+
         if hovered_hit != HOVER_HIT_IDX.get() || hovered_card != HOVER_CARD_IDX.get() {
             HOVER_HIT_IDX.set(hovered_hit);
             HOVER_CARD_IDX.set(hovered_card);
@@ -1519,26 +2700,53 @@ impl CardStripView {
         let win_pt = event.locationInWindow();
         let pt = self.convertPoint_fromView(win_pt, None);
         let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let click_count = event.clickCount();
 
-        let action = HIT_BOXES.with(|boxes| {
+        let matched = HIT_BOXES.with(|boxes| {
             for b in boxes.borrow().iter().rev() {
                 if point_in_rect(pt, b.rect) {
-                    return Some(b.action.clone());
+                    return Some((b.rect, b.action.clone()));
                 }
             }
             None
         });
 
-        let Some(action) = action else {
+        let Some((hit_rect, action)) = matched else {
             return;
         };
 
         match action {
             ChromeAction::SelectTab(tab) => {
+                // Double-clicking a Pinboard pill opens its full management menu
+                if click_count >= 2 {
+                    if let ActiveTab::Collection(ref col_id) = tab {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            PANEL_UI.with(|slot| {
+                                let binding = slot.borrow();
+                                let Some(ui) = binding.as_ref() else {
+                                    return;
+                                };
+                                if let Some(menu) = build_pinboard_menu(mtm, col_id, &ui._pb_target)
+                                {
+                                    let loc = NSPoint::new(
+                                        hit_rect.origin.x,
+                                        hit_rect.origin.y + hit_rect.size.height + 2.0,
+                                    );
+                                    menu.popUpMenuPositioningItem_atLocation_inView(
+                                        None,
+                                        loc,
+                                        Some(self),
+                                    );
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
                 with_controller(|ctrl| {
                     let _ = ctrl.set_tab(tab);
                 });
-                SCROLL_OFFSET.set(0.0);
+                scroll_strip_to_start();
                 self.setNeedsDisplay(true);
             }
             ChromeAction::CreatePinboard => {
@@ -1549,32 +2757,21 @@ impl CardStripView {
                 refresh_settings_window();
             }
             ChromeAction::ToggleSearch => {
-                let expanded = with_controller(|ctrl| {
-                    ctrl.search_expanded = !ctrl.search_expanded;
-                    ctrl.search_expanded
-                })
-                .unwrap_or(false);
-                if expanded {
+                let expanded = with_controller(|ctrl| ctrl.search_expanded).unwrap_or(false);
+                if !expanded {
                     expand_and_focus_search();
                 } else {
-                    clear_search_field();
-                    with_controller(|ctrl| {
-                        let _ = ctrl.set_search_query(String::new());
-                    });
-                    PANEL_UI.with(|slot| {
-                        if let Some(ui) = slot.borrow().as_ref() {
-                            ui.search_field.setHidden(true);
-                            ui.panel.makeFirstResponder(Some(&ui.strip_view));
-                        }
-                    });
-                    self.setNeedsDisplay(true);
+                    collapse_and_clear_search();
                 }
+            }
+            ChromeAction::ClearSearch => {
+                collapse_and_clear_search();
             }
             ChromeAction::CycleFilter => {
                 with_controller(|ctrl| {
                     ctrl.cycle_kind_filter();
                 });
-                SCROLL_OFFSET.set(0.0);
+                scroll_strip_to_start();
                 self.setNeedsDisplay(true);
             }
             ChromeAction::TogglePin => {
@@ -1588,7 +2785,7 @@ impl CardStripView {
                 with_controller(|ctrl| {
                     ctrl.cycle_panel_edge();
                 });
-                SCROLL_OFFSET.set(0.0);
+                scroll_strip_to_start();
                 apply_theme_and_layout();
                 refresh_settings_window();
             }
@@ -1611,16 +2808,54 @@ impl CardStripView {
                 open_settings_window();
             }
             ChromeAction::SaveSecretToVault => {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     let _ = ctrl.save_ephemeral_secret_to_vault();
-                });
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(None, toast.as_deref());
                 self.setNeedsDisplay(true);
             }
             ChromeAction::CleanCardUrl(idx) => {
-                with_controller(|ctrl| {
+                let toast = with_controller(|ctrl| {
                     ctrl.selected_index = idx;
                     let _ = ctrl.strip_selected_url();
+                    ctrl.toast_message.clone()
+                })
+                .flatten();
+                trigger_copy_feedback(Some(idx), toast.as_deref());
+                self.setNeedsDisplay(true);
+            }
+            ChromeAction::PasteNextQueue => {
+                let backend = glaze_clipboard::native_backend();
+                let res = with_controller(|ctrl| {
+                    let pasted = ctrl
+                        .paste_next_in_queue(shift, backend.as_ref())
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    (
+                        pasted,
+                        pasted && ctrl.should_hide_after_paste(),
+                        ctrl.toast_message.clone(),
+                    )
+                })
+                .unwrap_or((false, false, None));
+                if res.0 {
+                    if res.1 {
+                        perform_haptic_tap();
+                        hide_panel();
+                    } else {
+                        trigger_copy_feedback(None, res.2.as_deref());
+                        self.setNeedsDisplay(true);
+                    }
+                }
+            }
+            ChromeAction::ClearPasteQueue => {
+                with_controller(|ctrl| {
+                    ctrl.clear_paste_queue();
                 });
+                trigger_copy_feedback(None, Some("Paste Queue cleared"));
                 self.setNeedsDisplay(true);
             }
             ChromeAction::OpenCardMenu(idx, gear_rect) => {
@@ -1644,21 +2879,25 @@ impl CardStripView {
             }
             ChromeAction::SelectAndPasteCard(idx) => {
                 let backend = glaze_clipboard::native_backend();
-                let should_hide = with_controller(|ctrl| {
+                let res = with_controller(|ctrl| {
                     if idx < ctrl.visible_clips.len() {
                         let ok = ctrl
                             .paste_clip_by_index(idx, shift, backend.as_ref())
                             .is_ok();
-                        ok && ctrl.should_hide_after_paste()
+                        (ok, ok && ctrl.should_hide_after_paste())
                     } else {
-                        false
+                        (false, false)
                     }
                 })
-                .unwrap_or(false);
-                if should_hide {
-                    hide_panel();
-                } else {
-                    self.setNeedsDisplay(true);
+                .unwrap_or((false, false));
+                if res.0 {
+                    if res.1 {
+                        perform_haptic_tap();
+                        hide_panel();
+                    } else {
+                        trigger_copy_feedback(Some(idx), Some("Pasted"));
+                        self.setNeedsDisplay(true);
+                    }
                 }
             }
         }
@@ -1671,13 +2910,23 @@ impl CardStripView {
         let win_pt = event.locationInWindow();
         let pt = self.convertPoint_fromView(win_pt, None);
 
-        let card_idx = HIT_BOXES.with(|boxes| {
+        enum RightTarget {
+            Card(usize),
+            Pinboard(String),
+        }
+
+        let target = HIT_BOXES.with(|boxes| {
             for b in boxes.borrow().iter().rev() {
                 if point_in_rect(pt, b.rect) {
-                    match b.action {
+                    match &b.action {
+                        ChromeAction::SelectTab(ActiveTab::Collection(col_id)) => {
+                            return Some(RightTarget::Pinboard(col_id.clone()));
+                        }
                         ChromeAction::SelectAndPasteCard(idx)
                         | ChromeAction::OpenCardMenu(idx, _)
-                        | ChromeAction::CleanCardUrl(idx) => return Some(idx),
+                        | ChromeAction::CleanCardUrl(idx) => {
+                            return Some(RightTarget::Card(*idx));
+                        }
                         _ => {}
                     }
                 }
@@ -1685,7 +2934,7 @@ impl CardStripView {
             None
         });
 
-        let Some(idx) = card_idx else {
+        let Some(target) = target else {
             return;
         };
 
@@ -1694,8 +2943,17 @@ impl CardStripView {
             let Some(ui) = binding.as_ref() else {
                 return;
             };
-            if let Some(menu) = build_card_action_menu(mtm, idx, &ui._ctx_target) {
-                NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+            match target {
+                RightTarget::Pinboard(col_id) => {
+                    if let Some(menu) = build_pinboard_menu(mtm, &col_id, &ui._pb_target) {
+                        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+                    }
+                }
+                RightTarget::Card(idx) => {
+                    if let Some(menu) = build_card_action_menu(mtm, idx, &ui._ctx_target) {
+                        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+                    }
+                }
             }
         });
     }
@@ -1711,8 +2969,51 @@ impl CardStripView {
         let sys_dark = system_is_dark(mtm);
         let bounds = self.bounds();
         let hover_pt = HOVER_POINT.get().map(|(x, y)| NSPoint::new(x, y));
+        let rm = effective_reduce_motion();
 
         HIT_BOXES.with(|b| b.borrow_mut().clear());
+
+        let motion_snap = MOTION.with(|m| {
+            let st = m.borrow();
+            (
+                st.scroll,
+                st.scrollbar_alpha.value.clamp(0.0, 1.0) as f64,
+                st.search_width_t.value.clamp(0.0, 1.0) as f64,
+                st.search_opacity_t.value.clamp(0.0, 1.0) as f64,
+                [
+                    st.cmd_badge_springs[0].value,
+                    st.cmd_badge_springs[1].value,
+                    st.cmd_badge_springs[2].value,
+                    st.cmd_badge_springs[3].value,
+                    st.cmd_badge_springs[4].value,
+                    st.cmd_badge_springs[5].value,
+                    st.cmd_badge_springs[6].value,
+                    st.cmd_badge_springs[7].value,
+                    st.cmd_badge_springs[8].value,
+                ],
+                st.celebration.card_idx,
+                st.celebration.press_scale.value as f64,
+                st.celebration.shimmer_active,
+                st.celebration.shimmer_elapsed_ms,
+                st.celebration.toast_t.value.clamp(0.0, 1.0) as f64,
+                st.celebration.toast_check_progress as f64,
+                st.celebration.toast_text.clone(),
+            )
+        });
+        let (
+            scroll_phys,
+            scrollbar_alpha,
+            search_t,
+            search_opacity,
+            badge_vals,
+            cel_card_idx,
+            cel_press_scale,
+            cel_shimmer_active,
+            cel_shimmer_ms,
+            toast_t,
+            toast_check_p,
+            toast_text,
+        ) = motion_snap;
 
         with_controller(|ctrl| {
             let palette = ctrl.palette(sys_dark);
@@ -1724,6 +3025,19 @@ impl CardStripView {
             } else {
                 CHROME_H_VERT
             };
+            let (content_len, viewport_len, _, _, _) = compute_strip_metrics(
+                bounds.size.width,
+                bounds.size.height,
+                is_horiz,
+                density,
+                ctrl.visible_clips.len(),
+                ctrl.ephemeral_secret.is_some(),
+            );
+
+            // Keep scroll bounds exact during paint
+            MOTION.with(|m| {
+                m.borrow_mut().scroll.set_bounds(content_len, viewport_len);
+            });
 
             // Subtle specular inner-edge highlight rim (respecting flush vs floating geometry)
             let spec = palette.specular_rim.to_f32_array();
@@ -1769,14 +3083,16 @@ impl CardStripView {
                 ),
             }
 
-            // 1. Borderless Vector Chrome Toolbar
+            // 1. Borderless Vector Chrome Toolbar + Morphing Search Capsule + Paste Queue Pill
             paint_chrome_bar(
                 &cg_ctx,
                 ctrl,
                 &palette,
-                bounds.size.width,
-                is_horiz,
+                bounds.size,
+                edge,
                 hover_pt,
+                search_t,
+                search_opacity,
             );
 
             let mut content_top = chrome_h + 4.0;
@@ -1843,14 +3159,34 @@ impl CardStripView {
                     NSTextAlignment::Left,
                     rgba_to_nscolor(palette.text_muted.to_f32_array()),
                 );
-                paint_toast(&cg_ctx, ctrl, &palette, bounds.size);
+                paint_toast(
+                    &cg_ctx,
+                    ctrl,
+                    &palette,
+                    bounds.size,
+                    toast_t,
+                    toast_check_p,
+                    &toast_text,
+                    rm,
+                );
                 return;
             }
 
             // 4. Tactile Cards (Horizontal strip OR Vertical stack)
             let now_ms = AppController::now_ms();
-            let scroll = SCROLL_OFFSET.get();
+            let scroll = f64::from(scroll_phys.offset);
             let hovered_card = HOVER_CARD_IDX.get();
+            let always_show_badges = ctrl.settings.always_show_shortcuts;
+
+            let strip_clip = CGRect::new(
+                CGPoint::new(0.0, content_top - 2.0),
+                CGSize::new(
+                    bounds.size.width,
+                    (bounds.size.height - content_top + 2.0).max(40.0),
+                ),
+            );
+            CGContext::save_g_state(Some(&cg_ctx));
+            CGContext::clip_to_rect(Some(&cg_ctx), strip_clip);
 
             if is_horiz {
                 let (cw, ch) = density.horizontal_card_size();
@@ -1860,13 +3196,33 @@ impl CardStripView {
 
                 for (idx, stored) in ctrl.visible_clips.iter().enumerate() {
                     let card_rect = CGRect::new(CGPoint::new(x, content_top), CGSize::new(cw, ch));
-                    if card_rect.origin.x + card_rect.size.width < dirty_rect.origin.x {
+                    if card_rect.origin.x + card_rect.size.width < dirty_rect.origin.x - 16.0 {
                         x += cw + CARD_GAP;
                         continue;
                     }
-                    if card_rect.origin.x > dirty_rect.origin.x + dirty_rect.size.width {
+                    if card_rect.origin.x > dirty_rect.origin.x + dirty_rect.size.width + 16.0 {
                         break;
                     }
+                    let badge_t = if idx < 9 {
+                        if always_show_badges {
+                            1.0
+                        } else {
+                            f64::from(badge_vals[idx].clamp(0.0, 1.0))
+                        }
+                    } else {
+                        0.0
+                    };
+                    let q_pos = ctrl.queue_position(&stored.clip.id);
+                    let press_s = if cel_card_idx == Some(idx) && !rm {
+                        cel_press_scale
+                    } else {
+                        1.0
+                    };
+                    let shimmer_t = if cel_card_idx == Some(idx) && cel_shimmer_active && !rm {
+                        Some((cel_shimmer_ms / SHIMMER_DURATION_MS).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
                     paint_card(
                         &cg_ctx,
                         card_rect,
@@ -1877,6 +3233,11 @@ impl CardStripView {
                         hover_pt,
                         &palette,
                         now_ms,
+                        badge_t,
+                        q_pos,
+                        press_s,
+                        shimmer_t,
+                        rm,
                     );
                     x += cw + CARD_GAP;
                 }
@@ -1887,13 +3248,33 @@ impl CardStripView {
 
                 for (idx, stored) in ctrl.visible_clips.iter().enumerate() {
                     let card_rect = CGRect::new(CGPoint::new(14.0, y), CGSize::new(cw, ch));
-                    if card_rect.origin.y + card_rect.size.height < content_top {
+                    if card_rect.origin.y + card_rect.size.height < content_top - 16.0 {
                         y += ch + CARD_GAP;
                         continue;
                     }
-                    if card_rect.origin.y > bounds.size.height {
+                    if card_rect.origin.y > bounds.size.height + 16.0 {
                         break;
                     }
+                    let badge_t = if idx < 9 {
+                        if always_show_badges {
+                            1.0
+                        } else {
+                            f64::from(badge_vals[idx].clamp(0.0, 1.0))
+                        }
+                    } else {
+                        0.0
+                    };
+                    let q_pos = ctrl.queue_position(&stored.clip.id);
+                    let press_s = if cel_card_idx == Some(idx) && !rm {
+                        cel_press_scale
+                    } else {
+                        1.0
+                    };
+                    let shimmer_t = if cel_card_idx == Some(idx) && cel_shimmer_active && !rm {
+                        Some((cel_shimmer_ms / SHIMMER_DURATION_MS).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
                     paint_card(
                         &cg_ctx,
                         card_rect,
@@ -1904,13 +3285,45 @@ impl CardStripView {
                         hover_pt,
                         &palette,
                         now_ms,
+                        badge_t,
+                        q_pos,
+                        press_s,
+                        shimmer_t,
+                        rm,
                     );
                     y += ch + CARD_GAP;
                 }
             }
 
-            // 5. Crisp subtle toast pill (when toast_message is present)
-            paint_toast(&cg_ctx, ctrl, &palette, bounds.size);
+            // 5. Dynamic 28pt edge scroll-fade gradients (ONLY when can_scroll_start / can_scroll_end)
+            paint_edge_scroll_fades(&cg_ctx, strip_clip, is_horiz, &scroll_phys, &palette);
+
+            CGContext::restore_g_state(Some(&cg_ctx));
+
+            // 6. Auto-hiding 3pt capsule scrollbar thumb (`ScrollPhysics::thumb_fraction`)
+            paint_capsule_scrollbar(
+                &cg_ctx,
+                bounds.size,
+                content_top,
+                is_horiz,
+                &scroll_phys,
+                viewport_len,
+                content_len,
+                scrollbar_alpha,
+                palette.is_light,
+            );
+
+            // 7. Animated Liquid Glass Checkmark pill toast
+            paint_toast(
+                &cg_ctx,
+                ctrl,
+                &palette,
+                bounds.size,
+                toast_t,
+                toast_check_p,
+                &toast_text,
+                rm,
+            );
         });
     }
 }
@@ -1921,6 +3334,10 @@ fn active_blue(is_light: bool) -> (f64, f64, f64, f64) {
     } else {
         (10.0 / 255.0, 132.0 / 255.0, 1.0, 1.0) // #0A84FF
     }
+}
+
+fn prism_violet() -> (f64, f64, f64, f64) {
+    (139.0 / 255.0, 92.0 / 255.0, 246.0 / 255.0, 1.0) // #8B5CF6
 }
 
 fn hover_wash_rgba(is_light: bool) -> (f64, f64, f64, f64) {
@@ -1936,9 +3353,6 @@ fn icon_default_rgba(palette: &ThemePalette) -> (f64, f64, f64, f64) {
     (f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 0.92)
 }
 
-/// Draws a pure borderless toolbar icon (`16×16` centered inside `rect`, typically `30×30`).
-/// NO border outline and NO rectangular button box: ONLY a subtle soft rounded hover wash
-/// when hovered, and blue/accent tint when active.
 #[allow(clippy::too_many_arguments)]
 fn draw_borderless_icon_button(
     ctx: &CGContext,
@@ -1970,8 +3384,6 @@ fn draw_borderless_icon_button(
     draw_icon(ctx, icon, icon_rect, tint);
 }
 
-/// Draws a left-cluster navigation pill (solid blue `#0A84FF` pill when active; borderless with
-/// subtle hover wash when inactive — zero outline boxes).
 #[allow(clippy::too_many_arguments)]
 fn draw_nav_tab_pill(
     ctx: &CGContext,
@@ -2005,11 +3417,18 @@ fn draw_nav_tab_pill(
         } else {
             x
         };
+        let icon_rgba = if active {
+            (1.0, 1.0, 1.0, 1.0)
+        } else if let Some(hex) = dot_hex {
+            parse_hex_color(hex)
+        } else {
+            content_rgba
+        };
         let ir = CGRect::new(
             CGPoint::new(icon_x, rect.origin.y + (rect.size.height - sz) * 0.5),
             CGSize::new(sz, sz),
         );
-        draw_icon(ctx, ic, ir, content_rgba);
+        draw_icon(ctx, ic, ir, icon_rgba);
         x += sz + 6.0;
     } else if let Some(hex) = dot_hex {
         let dot = if active {
@@ -2051,27 +3470,47 @@ fn draw_nav_tab_pill(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_chrome_bar(
     ctx: &CGContext,
     ctrl: &AppController,
     palette: &ThemePalette,
-    width: f64,
-    is_horiz: bool,
+    size: NSSize,
+    edge: PanelEdge,
     hover_pt: Option<NSPoint>,
+    search_t: f64,
+    search_opacity: f64,
 ) {
+    let width = size.width;
+    let is_horiz = edge.is_horizontal();
     let is_hovered = |r: CGRect| hover_pt.is_some_and(|pt| point_in_rect(pt, r));
+    let has_filter = ctrl.filter.kind.is_some();
+    let has_query = !ctrl.search_query.is_empty();
 
-    // --- Left Cluster: Clock (History), Star (Favorites), Pinboards, Plus, Lock/Unlock (Vault) ---
+    let (cap_rect, _, clear_rect, count_rect) =
+        compute_search_capsule_geometry(edge, size, search_t, has_filter, has_query);
+    let search_morphing = search_t > 0.02;
+
+    // Paste Queue pill reserve when queue non-empty
+    let q_len = ctrl.paste_queue.len();
+    let queue_reserve = if is_horiz && q_len > 0 { 164.0 } else { 0.0 };
+
+    // --- Left Cluster: History, Favorites, Pinboards, Plus, Vault ---
     let mut lx = 14.0;
     let ly = 8.0;
     let pill_h = 28.0;
     let left_limit = if is_horiz {
-        width - 236.0
+        let right_edge = if search_morphing {
+            cap_rect.origin.x - 10.0
+        } else {
+            width - 236.0
+        };
+        (right_edge - queue_reserve).max(190.0)
     } else {
         width - 78.0
     };
 
-    // 1. History (Clock + "History", active blue pill like PastePal)
+    // 1. History
     let hist_w = if is_horiz { 84.0 } else { 78.0 };
     let hist_r = CGRect::new(CGPoint::new(lx, ly), CGSize::new(hist_w, pill_h));
     draw_nav_tab_pill(
@@ -2087,7 +3526,7 @@ fn paint_chrome_bar(
     register_hit(hist_r, ChromeAction::SelectTab(ActiveTab::History));
     lx += hist_w + 4.0;
 
-    // 2. Favorites (Star / StarFill)
+    // 2. Favorites
     let fav_active = ctrl.active_tab == ActiveTab::Favorites;
     let (fav_w, fav_label) = if is_horiz {
         (92.0, Some("Favorites"))
@@ -2112,10 +3551,17 @@ fn paint_chrome_bar(
     register_hit(fav_r, ChromeAction::SelectTab(ActiveTab::Favorites));
     lx += fav_w + 4.0;
 
-    // 3. Colored-dot Pinboard pills
+    // 3. Pinboard pills (colored dot OR custom GlazeIcon tinted with pinboard color; right-click or double-click manages!)
     let max_pinboards = if is_horiz { 5 } else { 2 };
     for col in ctrl.collections.iter().take(max_pinboards) {
-        let w = (col.collection.name.chars().count() as f64 * 6.8 + 30.0).clamp(62.0, 124.0);
+        let custom_icon = col
+            .collection
+            .icon
+            .as_deref()
+            .filter(|ic| !ic.eq_ignore_ascii_case("folder"))
+            .map(|ic| pinboard_icon_from_name(Some(ic)));
+        let extra = if custom_icon.is_some() { 34.0 } else { 30.0 };
+        let w = (col.collection.name.chars().count() as f64 * 6.8 + extra).clamp(62.0, 128.0);
         if lx + w > left_limit {
             break;
         }
@@ -2125,7 +3571,7 @@ fn paint_chrome_bar(
             ctx,
             r,
             Some(&col.collection.name),
-            None,
+            custom_icon,
             Some(col.collection.color_hex.as_deref().unwrap_or("#0A84FF")),
             ctrl.active_tab == tab,
             is_hovered(r),
@@ -2137,7 +3583,7 @@ fn paint_chrome_bar(
 
     // 4. Borderless Plus (+) icon
     let plus_r = CGRect::new(CGPoint::new(lx, ly - 1.0), CGSize::new(30.0, 30.0));
-    if lx + 30.0 <= width - 44.0 {
+    if lx + 30.0 <= left_limit + 34.0 {
         draw_borderless_icon_button(
             ctx,
             plus_r,
@@ -2153,7 +3599,7 @@ fn paint_chrome_bar(
 
     // 5. Borderless Lock / Unlock (Vault) icon
     let vault_r = CGRect::new(CGPoint::new(lx, ly - 1.0), CGSize::new(30.0, 30.0));
-    if lx + 30.0 <= width - 12.0 {
+    if lx + 30.0 <= left_limit + 64.0 {
         let vault_icon = if ctrl.vault_session.is_locked() {
             GlazeIcon::Lock
         } else {
@@ -2169,10 +3615,70 @@ fn paint_chrome_bar(
             palette,
         );
         register_hit(vault_r, ChromeAction::SelectTab(ActiveTab::Vault));
+        lx += 34.0;
     }
 
-    // --- Right Cluster: Search, Filter ChevronDown, Pin/PinFill, MoveArrows, WindowFrame, Gear ---
-    // Pure 16×16 vector icons inside 30×30 borderless hit areas (NO boxes / NO outlines).
+    // 6. Sequential Paste Queue pill (`Queue N · Paste Next` + `×`) when queue is non-empty
+    if q_len > 0 && is_horiz {
+        let q_label = format!("Queue {q_len} · Paste Next");
+        let q_w = (q_label.chars().count() as f64 * 6.4 + 34.0).clamp(132.0, 168.0);
+        let q_max_x = if search_morphing {
+            cap_rect.origin.x - 8.0
+        } else {
+            width - 236.0
+        };
+        let qx = lx.min((q_max_x - q_w).max(lx));
+        if qx + q_w <= q_max_x + 4.0 {
+            let qr = CGRect::new(CGPoint::new(qx, ly), CGSize::new(q_w, pill_h));
+            let pv = prism_violet();
+            let bg_a = if is_hovered(qr) { 0.28 } else { 0.20 };
+            fill_rounded_rect(ctx, qr, pill_h * 0.5, (pv.0, pv.1, pv.2, bg_a));
+            stroke_rounded_rect(ctx, qr, pill_h * 0.5, (pv.0, pv.1, pv.2, 0.55), 1.0);
+
+            let paste_hit = CGRect::new(
+                qr.origin,
+                CGSize::new((qr.size.width - 24.0).max(40.0), pill_h),
+            );
+            register_hit(paste_hit, ChromeAction::PasteNextQueue);
+
+            draw_text_styled(
+                &q_label,
+                NSRect::new(
+                    NSPoint::new(qr.origin.x + 10.0, qr.origin.y + 6.5),
+                    NSSize::new((qr.size.width - 32.0).max(40.0), 15.0),
+                ),
+                11.0,
+                true,
+                true,
+                NSTextAlignment::Left,
+                NSColor::colorWithSRGBRed_green_blue_alpha(
+                    if palette.is_light { 0.42 } else { 0.80 },
+                    if palette.is_light { 0.22 } else { 0.68 },
+                    1.0,
+                    1.0,
+                ),
+            );
+
+            let q_clear = CGRect::new(
+                CGPoint::new(qr.origin.x + qr.size.width - 22.0, qr.origin.y + 4.0),
+                CGSize::new(20.0, 20.0),
+            );
+            if is_hovered(q_clear) {
+                fill_rounded_rect(ctx, q_clear, 10.0, (pv.0, pv.1, pv.2, 0.28));
+            }
+            draw_close_x_icon(
+                ctx,
+                CGRect::new(
+                    CGPoint::new(q_clear.origin.x + 5.0, q_clear.origin.y + 5.0),
+                    CGSize::new(10.0, 10.0),
+                ),
+                (pv.0, pv.1, pv.2, 0.95),
+            );
+            register_hit(q_clear, ChromeAction::ClearPasteQueue);
+        }
+    }
+
+    // --- Right Cluster: Search (or Morphing Capsule), Filter, Pin, MoveArrows, WindowFrame, Gear ---
     let ry = if is_horiz { 7.0 } else { 41.0 };
     let mut rx = width - 12.0;
     let btn_sz = 30.0;
@@ -2221,7 +3727,7 @@ fn paint_chrome_bar(
     );
     register_hit(edge_r, ChromeAction::CycleEdge);
 
-    // 4. Pin / PinFill (Keep panel pinned)
+    // 4. Pin / PinFill
     rx -= btn_sz + gap;
     let pin_r = CGRect::new(CGPoint::new(rx, ry), CGSize::new(btn_sz, btn_sz));
     draw_borderless_icon_button(
@@ -2239,7 +3745,7 @@ fn paint_chrome_bar(
     );
     register_hit(pin_r, ChromeAction::TogglePin);
 
-    // 5. Filter ChevronDown (shows subtle active filter label only when filtered)
+    // 5. Filter ChevronDown
     if let Some(kind) = ctrl.filter.kind {
         let lbl = kind.as_str();
         let fw = (lbl.len() as f64 * 6.8 + 26.0).max(52.0);
@@ -2286,19 +3792,110 @@ fn paint_chrome_bar(
         register_hit(filt_r, ChromeAction::CycleFilter);
     }
 
-    // 6. Search icon
-    rx -= btn_sz + gap;
-    let srch_r = CGRect::new(CGPoint::new(rx, ry), CGSize::new(btn_sz, btn_sz));
-    draw_borderless_icon_button(
-        ctx,
-        srch_r,
-        GlazeIcon::Search,
-        16.0,
-        ctrl.search_expanded || !ctrl.search_query.is_empty(),
-        is_hovered(srch_r),
-        palette,
-    );
-    register_hit(srch_r, ChromeAction::ToggleSearch);
+    // 6. Morphing Frosted Search Capsule (`28pt -> 248pt`) OR collapsed search icon
+    if search_morphing {
+        let alpha = search_opacity.clamp(0.0, 1.0);
+        let focused = is_search_field_focused();
+        let blue = active_blue(palette.is_light);
+
+        let fill = if palette.is_light {
+            (0.0, 0.0, 0.0, 0.065 * alpha)
+        } else {
+            (1.0, 1.0, 1.0, 0.11 * alpha)
+        };
+        let border = if focused {
+            (blue.0, blue.1, blue.2, 0.78 * alpha)
+        } else if palette.is_light {
+            (0.0, 0.0, 0.0, 0.12 * alpha)
+        } else {
+            (1.0, 1.0, 1.0, 0.16 * alpha)
+        };
+        fill_rounded_rect(ctx, cap_rect, SEARCH_CAPSULE_H * 0.5, fill);
+        if focused {
+            // Subtle outer accent rim glow
+            let glow_rect = CGRect::new(
+                CGPoint::new(cap_rect.origin.x - 1.5, cap_rect.origin.y - 1.5),
+                CGSize::new(cap_rect.size.width + 3.0, cap_rect.size.height + 3.0),
+            );
+            stroke_rounded_rect(
+                ctx,
+                glow_rect,
+                (SEARCH_CAPSULE_H + 3.0) * 0.5,
+                (blue.0, blue.1, blue.2, 0.22 * alpha),
+                2.0,
+            );
+        }
+        stroke_rounded_rect(ctx, cap_rect, SEARCH_CAPSULE_H * 0.5, border, 1.0);
+
+        // Leading 14×14 GlazeIcon::Search
+        draw_icon(
+            ctx,
+            GlazeIcon::Search,
+            CGRect::new(
+                CGPoint::new(cap_rect.origin.x + 9.0, cap_rect.origin.y + 7.0),
+                CGSize::new(14.0, 14.0),
+            ),
+            if focused {
+                (blue.0, blue.1, blue.2, alpha)
+            } else {
+                let d = icon_default_rgba(palette);
+                (d.0, d.1, d.2, d.3 * alpha)
+            },
+        );
+
+        // Live match-count pill when query is non-empty
+        if has_query && search_t >= 0.55 {
+            fill_rounded_rect(
+                ctx,
+                count_rect,
+                count_rect.size.height * 0.5,
+                (blue.0, blue.1, blue.2, 0.18 * alpha),
+            );
+            let count_str = ctrl.visible_clips.len().to_string();
+            draw_text_styled(
+                &count_str,
+                NSRect::new(
+                    NSPoint::new(count_rect.origin.x + 2.0, count_rect.origin.y + 2.0),
+                    NSSize::new(count_rect.size.width - 4.0, 14.0),
+                ),
+                10.5,
+                true,
+                true,
+                NSTextAlignment::Center,
+                NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, alpha),
+            );
+        }
+
+        // Clickable trailing `×` clear button
+        if search_t >= 0.35 {
+            if is_hovered(clear_rect) {
+                fill_rounded_rect(ctx, clear_rect, 10.0, hover_wash_rgba(palette.is_light));
+            }
+            let x_tint = icon_default_rgba(palette);
+            draw_close_x_icon(
+                ctx,
+                CGRect::new(
+                    CGPoint::new(clear_rect.origin.x + 4.5, clear_rect.origin.y + 4.5),
+                    CGSize::new(11.0, 11.0),
+                ),
+                (x_tint.0, x_tint.1, x_tint.2, x_tint.3 * alpha),
+            );
+            register_hit(clear_rect, ChromeAction::ClearSearch);
+        }
+    } else {
+        rx -= btn_sz + gap;
+        let srch_r = CGRect::new(CGPoint::new(rx, ry), CGSize::new(btn_sz, btn_sz));
+        draw_borderless_icon_button(
+            ctx,
+            srch_r,
+            GlazeIcon::Search,
+            16.0,
+            ctrl.search_expanded || has_query,
+            is_hovered(srch_r),
+            palette,
+        );
+        register_hit(srch_r, ChromeAction::ToggleSearch);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2312,7 +3909,22 @@ fn paint_card(
     hover_pt: Option<NSPoint>,
     palette: &ThemePalette,
     now_ms: i64,
+    cmd_badge_t: f64,
+    queue_pos: Option<usize>,
+    press_scale: f64,
+    shimmer_t: Option<f32>,
+    reduce_motion: bool,
 ) {
+    let scaled = (press_scale - 1.0).abs() > 0.0005 && !reduce_motion;
+    if scaled {
+        let cx = rect.origin.x + rect.size.width * 0.5;
+        let cy = rect.origin.y + rect.size.height * 0.5;
+        CGContext::save_g_state(Some(ctx));
+        CGContext::translate_ctm(Some(ctx), cx, cy);
+        CGContext::scale_ctm(Some(ctx), press_scale, press_scale);
+        CGContext::translate_ctm(Some(ctx), -cx, -cy);
+    }
+
     let radius = f64::from(palette.card_radius);
     let inner_r = f64::from(palette.inner_radius);
     let bg = if is_selected {
@@ -2373,63 +3985,109 @@ fn paint_card(
     register_hit(rect, ChromeAction::SelectAndPasteCard(idx));
 
     let text_primary = rgba_to_nscolor(palette.text_primary.to_f32_array());
-    let text_secondary = rgba_to_nscolor(palette.text_secondary.to_f32_array());
     let text_muted = rgba_to_nscolor(palette.text_muted.to_f32_array());
     let blue = active_blue(palette.is_light);
     let blue_ns = NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, blue.3);
 
-    // --- Card Header: 18×18 Source App Icon + blue ⌘1..⌘9 badge + App Name + right-aligned tabular time ---
+    // --- 1:1 Clean Card Header: ONLY 20×20 real OS app icon on left (+ optional Q{pos} & dynamic ⌘N pill) + tabular timestamp on right ---
     let hx = rect.origin.x + CARD_PADDING;
-    let hy = rect.origin.y + 10.0;
+    let hy = rect.origin.y + 9.0;
     let mut cur_x = hx;
 
-    let drew_app_icon = stored
-        .clip
-        .source_bundle_id
-        .as_deref()
-        .and_then(cached_app_icon)
-        .map(|icon| {
-            draw_nsimage(
-                &icon,
-                NSRect::new(NSPoint::new(cur_x, hy), NSSize::new(18.0, 18.0)),
-            );
-            cur_x += 23.0;
-        })
-        .is_some();
+    let drew_app_icon = cached_app_icon(
+        stored.clip.source_bundle_id.as_deref(),
+        stored.clip.source_app.as_deref(),
+    )
+    .map(|icon| {
+        draw_nsimage(
+            &icon,
+            NSRect::new(NSPoint::new(cur_x, hy), NSSize::new(20.0, 20.0)),
+        );
+        cur_x += 25.0;
+    })
+    .is_some();
 
     if !drew_app_icon {
         let ka = accent_for_kind(stored.clip.kind).to_f32_array();
         draw_icon(
             ctx,
             kind_vector_icon(stored.clip.kind),
-            CGRect::new(CGPoint::new(cur_x, hy + 1.0), CGSize::new(16.0, 16.0)),
+            CGRect::new(CGPoint::new(cur_x + 1.0, hy + 1.0), CGSize::new(18.0, 18.0)),
             (f64::from(ka[0]), f64::from(ka[1]), f64::from(ka[2]), 0.92),
         );
-        cur_x += 21.0;
+        cur_x += 24.0;
     }
 
-    // Blue shortcut badge ⌘1..⌘9 on cards 0..9
-    if idx < 9 {
+    // Prism-violet Paste Queue badge (`Q1`, `Q2`, ...) next to top-left icon
+    if let Some(pos) = queue_pos {
+        let q_label = format!("Q{pos}");
+        let qw = if pos >= 10 { 30.0 } else { 24.0 };
+        let qr = CGRect::new(CGPoint::new(cur_x, hy + 1.0), CGSize::new(qw, 18.0));
+        let pv = prism_violet();
+        fill_rounded_rect(ctx, qr, 6.0, pv);
+        draw_text_styled(
+            &q_label,
+            NSRect::new(
+                NSPoint::new(qr.origin.x + 1.0, qr.origin.y + 2.0),
+                NSSize::new(qw - 2.0, 14.0),
+            ),
+            10.5,
+            true,
+            true,
+            NSTextAlignment::Center,
+            NSColor::whiteColor(),
+        );
+        cur_x += qw + 5.0;
+    }
+
+    // Dynamic `⌘1`–`⌘9` pill badge (revealed on holding ⌘ with 15ms stagger, or pinned when always_show_shortcuts == true)
+    if idx < 9 && cmd_badge_t > 0.02 {
+        let bw = 26.0;
+        let bh = 18.0;
+        let scale = if reduce_motion {
+            1.0
+        } else {
+            CMD_BADGE_MIN_SCALE + (1.0 - CMD_BADGE_MIN_SCALE) * cmd_badge_t
+        };
+        let y_off = if reduce_motion {
+            0.0
+        } else {
+            -2.5 * (1.0 - cmd_badge_t)
+        };
+        let br = CGRect::new(CGPoint::new(cur_x, hy + 1.0 + y_off), CGSize::new(bw, bh));
+        let bcx = br.origin.x + bw * 0.5;
+        let bcy = br.origin.y + bh * 0.5;
+
+        CGContext::save_g_state(Some(ctx));
+        if !reduce_motion {
+            CGContext::translate_ctm(Some(ctx), bcx, bcy);
+            CGContext::scale_ctm(Some(ctx), scale, scale);
+            CGContext::translate_ctm(Some(ctx), -bcx, -bcy);
+        }
+        fill_rounded_rect(ctx, br, 6.0, (blue.0, blue.1, blue.2, 0.94 * cmd_badge_t));
         let badge = format!("⌘{}", idx + 1);
         draw_text_styled(
             &badge,
-            NSRect::new(NSPoint::new(cur_x, hy + 1.5), NSSize::new(26.0, 16.0)),
-            11.5,
+            NSRect::new(
+                NSPoint::new(br.origin.x + 1.0, br.origin.y + 1.5),
+                NSSize::new(bw - 2.0, 15.0),
+            ),
+            10.5,
             true,
             true,
-            NSTextAlignment::Left,
-            blue_ns.clone(),
+            NSTextAlignment::Center,
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, cmd_badge_t),
         );
-        cur_x += 25.0;
+        CGContext::restore_g_state(Some(ctx));
     }
 
     // Right-aligned tabular relative timestamp ("4 min ago", "1 hr ago")
     let rel_time = format_card_relative_time(stored.clip.created_at_ms, now_ms);
-    let time_w = 64.0;
+    let time_w = 66.0;
     let time_x = rect.origin.x + rect.size.width - CARD_PADDING - time_w;
     draw_text_styled(
         &rel_time,
-        NSRect::new(NSPoint::new(time_x, hy + 2.0), NSSize::new(time_w, 15.0)),
+        NSRect::new(NSPoint::new(time_x, hy + 2.5), NSSize::new(time_w, 15.0)),
         10.5,
         false,
         true,
@@ -2438,43 +4096,20 @@ fn paint_card(
     );
 
     // Crisp vector PinFill indicator if pinned (sits cleanly left of timestamp)
-    let mut right_edge = time_x - 4.0;
     if stored.clip.pinned {
         let pin_sz = 11.0;
-        right_edge -= pin_sz + 3.0;
+        let pin_x = time_x - pin_sz - 6.0;
         draw_icon(
             ctx,
             GlazeIcon::PinFill,
-            CGRect::new(
-                CGPoint::new(right_edge + 2.0, hy + 3.5),
-                CGSize::new(pin_sz, pin_sz),
-            ),
+            CGRect::new(CGPoint::new(pin_x, hy + 4.0), CGSize::new(pin_sz, pin_sz)),
             blue,
         );
     }
 
-    // Source app name (if space remains between shortcut badge and timestamp)
-    let app_name = stored
-        .clip
-        .source_app
-        .as_deref()
-        .unwrap_or(stored.clip.kind.as_str());
-    let name_w = right_edge - cur_x - 2.0;
-    if name_w >= 26.0 {
-        draw_text_styled(
-            app_name,
-            NSRect::new(NSPoint::new(cur_x, hy + 1.5), NSSize::new(name_w, 16.0)),
-            11.5,
-            false,
-            false,
-            NSTextAlignment::Left,
-            text_secondary,
-        );
-    }
-
     // --- Card Body ---
-    let body_y = hy + 24.0;
-    let body_h = (rect.size.height - 66.0).max(38.0);
+    let body_y = hy + 25.0;
+    let body_h = (rect.size.height - 67.0).max(38.0);
     let body_w = rect.size.width - CARD_PADDING * 2.0;
 
     match stored.clip.kind {
@@ -2598,47 +4233,114 @@ fn paint_card(
             );
         }
         ClipKind::Link => {
-            let domain = stored.clip.domain.as_deref().unwrap_or("Link");
-            draw_text_styled(
-                domain,
-                NSRect::new(
-                    NSPoint::new(hx, body_y),
-                    NSSize::new((body_w - 66.0).max(40.0), 17.0),
-                ),
-                12.0,
-                true,
-                false,
-                NSTextAlignment::Left,
-                blue_ns,
-            );
-            let clean_rect = CGRect::new(
-                CGPoint::new(hx + body_w - 62.0, body_y - 1.0),
-                CGSize::new(62.0, 18.0),
-            );
-            fill_rounded_rect(ctx, clean_rect, 5.0, (blue.0, blue.1, blue.2, 0.16));
-            draw_text_styled(
-                "Clean URL",
-                NSRect::new(
-                    NSPoint::new(clean_rect.origin.x + 4.0, clean_rect.origin.y + 2.0),
-                    NSSize::new(54.0, 14.0),
-                ),
-                9.5,
-                true,
-                false,
-                NSTextAlignment::Center,
-                NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, 1.0),
-            );
-            register_hit(clean_rect, ChromeAction::CleanCardUrl(idx));
+            let og_img = stored.thumb_path.as_deref().and_then(cached_thumbnail);
+            let has_rich = og_img.is_some() || stored.link_title.is_some();
 
-            draw_multiline_text(
-                &stored.clip.preview,
-                NSRect::new(
-                    NSPoint::new(hx, body_y + 21.0),
-                    NSSize::new(body_w, (body_h - 21.0).max(20.0)),
-                ),
-                11.5,
-                text_primary,
-            );
+            if has_rich {
+                let mut ly = body_y;
+                if let Some(img) = og_img {
+                    let og_h = (body_h * 0.54).clamp(44.0, 82.0);
+                    let og_rect = CGRect::new(CGPoint::new(hx, ly), CGSize::new(body_w, og_h));
+                    CGContext::save_g_state(Some(ctx));
+                    let clip_path = rounded_rect_path(og_rect, 8.0);
+                    CGContext::add_path(Some(ctx), Some(&clip_path));
+                    CGContext::clip(Some(ctx));
+                    draw_nsimage(
+                        &img,
+                        NSRect::new(
+                            NSPoint::new(og_rect.origin.x, og_rect.origin.y),
+                            NSSize::new(og_rect.size.width, og_rect.size.height),
+                        ),
+                    );
+                    CGContext::restore_g_state(Some(ctx));
+                    let ib = palette.image_inner_border.to_f32_array();
+                    stroke_rounded_rect(
+                        ctx,
+                        og_rect,
+                        8.0,
+                        (
+                            f64::from(ib[0]),
+                            f64::from(ib[1]),
+                            f64::from(ib[2]),
+                            f64::from(ib[3]),
+                        ),
+                        1.0,
+                    );
+                    ly += og_h + 6.0;
+                }
+
+                let rem_h = (body_y + body_h - ly).max(20.0);
+                if let Some(ref title) = stored.link_title {
+                    let title_h = (rem_h - 16.0).clamp(16.0, 32.0);
+                    draw_multiline_bold_text(
+                        title,
+                        NSRect::new(NSPoint::new(hx, ly), NSSize::new(body_w, title_h)),
+                        11.8,
+                        text_primary,
+                    );
+                    ly += title_h + 2.0;
+                }
+                let url_display = stored
+                    .clip
+                    .text_content
+                    .as_deref()
+                    .unwrap_or(&stored.clip.preview);
+                draw_text_styled(
+                    url_display,
+                    NSRect::new(
+                        NSPoint::new(hx, ly),
+                        NSSize::new(body_w, (body_y + body_h - ly).clamp(14.0, 16.0)),
+                    ),
+                    10.5,
+                    false,
+                    false,
+                    NSTextAlignment::Left,
+                    text_muted.clone(),
+                );
+            } else {
+                // Clean plain Link card when metadata hasn't arrived yet
+                let domain = stored.clip.domain.as_deref().unwrap_or("Link");
+                draw_text_styled(
+                    domain,
+                    NSRect::new(
+                        NSPoint::new(hx, body_y),
+                        NSSize::new((body_w - 66.0).max(40.0), 17.0),
+                    ),
+                    12.0,
+                    true,
+                    false,
+                    NSTextAlignment::Left,
+                    blue_ns,
+                );
+                let clean_rect = CGRect::new(
+                    CGPoint::new(hx + body_w - 62.0, body_y - 1.0),
+                    CGSize::new(62.0, 18.0),
+                );
+                fill_rounded_rect(ctx, clean_rect, 5.0, (blue.0, blue.1, blue.2, 0.16));
+                draw_text_styled(
+                    "Clean URL",
+                    NSRect::new(
+                        NSPoint::new(clean_rect.origin.x + 4.0, clean_rect.origin.y + 2.0),
+                        NSSize::new(54.0, 14.0),
+                    ),
+                    9.5,
+                    true,
+                    false,
+                    NSTextAlignment::Center,
+                    NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, 1.0),
+                );
+                register_hit(clean_rect, ChromeAction::CleanCardUrl(idx));
+
+                draw_multiline_text(
+                    &stored.clip.preview,
+                    NSRect::new(
+                        NSPoint::new(hx, body_y + 21.0),
+                        NSSize::new(body_w, (body_h - 21.0).max(20.0)),
+                    ),
+                    11.5,
+                    text_primary,
+                );
+            }
         }
         ClipKind::File => {
             if let Some(first_path) = stored.clip.file_paths.first() {
@@ -2669,23 +4371,49 @@ fn paint_card(
         }
     }
 
-    // --- Card Footer: Left vector kind icon + tabular metric; bottom-right borderless Gear ---
+    // --- Card Footer: Real cached favicon (for Links) or vector kind icon + tabular metric; bottom-right Gear ---
     let footer_y = rect.origin.y + rect.size.height - 24.0;
     let show_gear = is_selected || is_hovered;
     let gear_reserve = if show_gear { 26.0 } else { 0.0 };
 
-    let muted_arr = palette.text_muted.to_f32_array();
-    draw_icon(
-        ctx,
-        kind_vector_icon(stored.clip.kind),
-        CGRect::new(CGPoint::new(hx, footer_y + 2.0), CGSize::new(13.0, 13.0)),
-        (
-            f64::from(muted_arr[0]),
-            f64::from(muted_arr[1]),
-            f64::from(muted_arr[2]),
-            0.9,
-        ),
-    );
+    let mut drew_favicon = false;
+    if stored.clip.kind == ClipKind::Link {
+        if let Some(fav_img) = stored.favicon_path.as_deref().and_then(cached_thumbnail) {
+            let fav_r = CGRect::new(CGPoint::new(hx, footer_y + 1.5), CGSize::new(14.0, 14.0));
+            CGContext::save_g_state(Some(ctx));
+            let clip_p = rounded_rect_path(fav_r, 3.0);
+            CGContext::add_path(Some(ctx), Some(&clip_p));
+            CGContext::clip(Some(ctx));
+            draw_nsimage(
+                &fav_img,
+                NSRect::new(
+                    NSPoint::new(fav_r.origin.x, fav_r.origin.y),
+                    NSSize::new(fav_r.size.width, fav_r.size.height),
+                ),
+            );
+            CGContext::restore_g_state(Some(ctx));
+            drew_favicon = true;
+        }
+    }
+    if !drew_favicon {
+        let icon_color = if stored.clip.kind == ClipKind::Link {
+            blue
+        } else {
+            let muted_arr = palette.text_muted.to_f32_array();
+            (
+                f64::from(muted_arr[0]),
+                f64::from(muted_arr[1]),
+                f64::from(muted_arr[2]),
+                0.9,
+            )
+        };
+        draw_icon(
+            ctx,
+            kind_vector_icon(stored.clip.kind),
+            CGRect::new(CGPoint::new(hx, footer_y + 2.0), CGSize::new(13.0, 13.0)),
+            icon_color,
+        );
+    }
 
     let metrics = format_card_metrics(stored);
     draw_text_styled(
@@ -2701,7 +4429,6 @@ fn paint_card(
         text_muted,
     );
 
-    // Bottom-right borderless Gear icon (15×15 inside 24×24 hit area) on selected or hovered card
     if show_gear {
         let gear_rect = CGRect::new(
             CGPoint::new(
@@ -2722,40 +4449,311 @@ fn paint_card(
         );
         register_hit(gear_rect, ChromeAction::OpenCardMenu(idx, gear_rect));
     }
+
+    // 260ms diagonal cyan-violet prism shimmer sweep clipped to the card rounded rect
+    if let Some(raw_t) = shimmer_t {
+        paint_prism_shimmer(ctx, rect, radius, raw_t, palette.is_light);
+    }
+
+    if scaled {
+        CGContext::restore_g_state(Some(ctx));
+    }
 }
 
-fn paint_toast(ctx: &CGContext, ctrl: &AppController, palette: &ThemePalette, size: NSSize) {
-    let Some(ref msg) = ctrl.toast_message else {
+/// Paints a `260ms` diagonal cyan-violet prism sheen sweeping left-to-right across the copied card.
+fn paint_prism_shimmer(ctx: &CGContext, rect: CGRect, radius: CGFloat, raw_t: f32, is_light: bool) {
+    let eased = f64::from(ease_out_expo(raw_t));
+    let Some(space) = CGColorSpace::new_device_rgb() else {
         return;
     };
-    if msg.is_empty() {
+    let peak = if is_light { 0.30 } else { 0.24 };
+    let comps: [CGFloat; 16] = [
+        0.024,
+        0.714,
+        0.831,
+        0.0, // Prism Cyan transparent
+        0.024,
+        0.714,
+        0.831,
+        peak, // Prism Cyan peak
+        0.545,
+        0.361,
+        0.965,
+        peak * 0.9, // Prism Violet peak
+        0.545,
+        0.361,
+        0.965,
+        0.0, // Prism Violet transparent
+    ];
+    let locs: [CGFloat; 4] = [0.0, 0.38, 0.64, 1.0];
+    let Some(grad) = (unsafe {
+        CGGradient::with_color_components(Some(&space), comps.as_ptr(), locs.as_ptr(), 4)
+    }) else {
+        return;
+    };
+
+    let band_w = rect.size.width * 0.42;
+    let center_x = rect.origin.x - band_w + (rect.size.width + band_w * 2.0) * eased;
+    let tilt = rect.size.height * 0.35;
+
+    CGContext::save_g_state(Some(ctx));
+    let clip = rounded_rect_path(rect, radius);
+    CGContext::add_path(Some(ctx), Some(&clip));
+    CGContext::clip(Some(ctx));
+    CGContext::draw_linear_gradient(
+        Some(ctx),
+        Some(&grad),
+        CGPoint::new(center_x - band_w * 0.5, rect.origin.y),
+        CGPoint::new(
+            center_x + band_w * 0.5 + tilt,
+            rect.origin.y + rect.size.height,
+        ),
+        CGGradientDrawingOptions::empty(),
+    );
+    CGContext::restore_g_state(Some(ctx));
+}
+
+/// Paints dynamic `28pt` edge scroll-fade gradients ONLY when `can_scroll_start()` or `can_scroll_end()` is true.
+fn paint_edge_scroll_fades(
+    ctx: &CGContext,
+    strip_rect: CGRect,
+    is_horiz: bool,
+    scroll: &ScrollPhysics,
+    palette: &ThemePalette,
+) {
+    let Some(space) = CGColorSpace::new_device_rgb() else {
+        return;
+    };
+    let bg = palette.panel_bg.to_f32_array();
+    let r = f64::from(bg[0]);
+    let g = f64::from(bg[1]);
+    let b = f64::from(bg[2]);
+    let max_a = if palette.is_light { 0.55 } else { 0.68 };
+    let fade_span = 28.0;
+
+    if scroll.can_scroll_start() {
+        let strength = ((scroll.offset - 2.0) / 24.0).clamp(0.0, 1.0) as f64;
+        let comps: [CGFloat; 8] = [r, g, b, max_a * strength, r, g, b, 0.0];
+        let locs: [CGFloat; 2] = [0.0, 1.0];
+        if let Some(grad) = unsafe {
+            CGGradient::with_color_components(Some(&space), comps.as_ptr(), locs.as_ptr(), 2)
+        } {
+            CGContext::save_g_state(Some(ctx));
+            if is_horiz {
+                let fr = CGRect::new(
+                    strip_rect.origin,
+                    CGSize::new(fade_span, strip_rect.size.height),
+                );
+                CGContext::clip_to_rect(Some(ctx), fr);
+                CGContext::draw_linear_gradient(
+                    Some(ctx),
+                    Some(&grad),
+                    CGPoint::new(fr.origin.x, fr.origin.y),
+                    CGPoint::new(fr.origin.x + fade_span, fr.origin.y),
+                    CGGradientDrawingOptions::empty(),
+                );
+            } else {
+                let fr = CGRect::new(
+                    strip_rect.origin,
+                    CGSize::new(strip_rect.size.width, fade_span),
+                );
+                CGContext::clip_to_rect(Some(ctx), fr);
+                CGContext::draw_linear_gradient(
+                    Some(ctx),
+                    Some(&grad),
+                    CGPoint::new(fr.origin.x, fr.origin.y),
+                    CGPoint::new(fr.origin.x, fr.origin.y + fade_span),
+                    CGGradientDrawingOptions::empty(),
+                );
+            }
+            CGContext::restore_g_state(Some(ctx));
+        }
+    }
+
+    if scroll.can_scroll_end() {
+        let rem = (scroll.max_scroll - scroll.offset - 2.0).max(0.0);
+        let strength = (rem / 24.0).clamp(0.0, 1.0) as f64;
+        let comps: [CGFloat; 8] = [r, g, b, 0.0, r, g, b, max_a * strength];
+        let locs: [CGFloat; 2] = [0.0, 1.0];
+        if let Some(grad) = unsafe {
+            CGGradient::with_color_components(Some(&space), comps.as_ptr(), locs.as_ptr(), 2)
+        } {
+            CGContext::save_g_state(Some(ctx));
+            if is_horiz {
+                let x0 = strip_rect.origin.x + strip_rect.size.width - fade_span;
+                let fr = CGRect::new(
+                    CGPoint::new(x0, strip_rect.origin.y),
+                    CGSize::new(fade_span, strip_rect.size.height),
+                );
+                CGContext::clip_to_rect(Some(ctx), fr);
+                CGContext::draw_linear_gradient(
+                    Some(ctx),
+                    Some(&grad),
+                    CGPoint::new(x0, fr.origin.y),
+                    CGPoint::new(x0 + fade_span, fr.origin.y),
+                    CGGradientDrawingOptions::empty(),
+                );
+            } else {
+                let y0 = strip_rect.origin.y + strip_rect.size.height - fade_span;
+                let fr = CGRect::new(
+                    CGPoint::new(strip_rect.origin.x, y0),
+                    CGSize::new(strip_rect.size.width, fade_span),
+                );
+                CGContext::clip_to_rect(Some(ctx), fr);
+                CGContext::draw_linear_gradient(
+                    Some(ctx),
+                    Some(&grad),
+                    CGPoint::new(fr.origin.x, y0),
+                    CGPoint::new(fr.origin.x, y0 + fade_span),
+                    CGGradientDrawingOptions::empty(),
+                );
+            }
+            CGContext::restore_g_state(Some(ctx));
+        }
+    }
+}
+
+/// Paints the subtle auto-hiding `3pt` capsule scrollbar thumb along the bottom/right edge.
+#[allow(clippy::too_many_arguments)]
+fn paint_capsule_scrollbar(
+    ctx: &CGContext,
+    size: NSSize,
+    content_top: CGFloat,
+    is_horiz: bool,
+    scroll: &ScrollPhysics,
+    viewport_len: f32,
+    content_len: f32,
+    alpha: f64,
+    is_light: bool,
+) {
+    if alpha <= 0.02 {
         return;
     }
-    let tw = (msg.chars().count() as f64 * 6.8 + 26.0).clamp(110.0, (size.width - 40.0).max(110.0));
-    let th = 26.0;
+    let Some((start_frac, len_frac)) = scroll.thumb_fraction(viewport_len, content_len) else {
+        return;
+    };
+    let thickness = 3.0;
+    let color = if is_light {
+        (0.0, 0.0, 0.0, 0.34 * alpha)
+    } else {
+        (1.0, 1.0, 1.0, 0.42 * alpha)
+    };
+
+    if is_horiz {
+        let track_x = 16.0;
+        let track_w = (size.width - 32.0).max(40.0);
+        let thumb_w = (track_w * f64::from(len_frac)).max(28.0).min(track_w);
+        let thumb_x = track_x
+            + (track_w - thumb_w)
+                * (f64::from(start_frac) / (1.0 - f64::from(len_frac)).max(0.001)).clamp(0.0, 1.0);
+        let thumb_r = CGRect::new(
+            CGPoint::new(thumb_x, size.height - thickness - 4.0),
+            CGSize::new(thumb_w, thickness),
+        );
+        fill_rounded_rect(ctx, thumb_r, thickness * 0.5, color);
+    } else {
+        let track_y = content_top + 4.0;
+        let track_h = (size.height - track_y - 10.0).max(40.0);
+        let thumb_h = (track_h * f64::from(len_frac)).max(28.0).min(track_h);
+        let thumb_y = track_y
+            + (track_h - thumb_h)
+                * (f64::from(start_frac) / (1.0 - f64::from(len_frac)).max(0.001)).clamp(0.0, 1.0);
+        let thumb_r = CGRect::new(
+            CGPoint::new(size.width - thickness - 4.0, thumb_y),
+            CGSize::new(thickness, thumb_h),
+        );
+        fill_rounded_rect(ctx, thumb_r, thickness * 0.5, color);
+    }
+}
+
+/// Paints the floating Liquid Glass Checkmark pill toast with animated stroke checkmark draw.
+#[allow(clippy::too_many_arguments)]
+fn paint_toast(
+    ctx: &CGContext,
+    ctrl: &AppController,
+    palette: &ThemePalette,
+    size: NSSize,
+    toast_t: f64,
+    check_progress: f64,
+    animated_text: &str,
+    reduce_motion: bool,
+) {
+    let (msg, alpha, check_p) = if toast_t > 0.02 && !animated_text.is_empty() {
+        (animated_text, toast_t, check_progress)
+    } else if let Some(ref fallback) = ctrl.toast_message {
+        if fallback.is_empty() {
+            return;
+        }
+        (fallback.as_str(), 1.0, 1.0)
+    } else {
+        return;
+    };
+
+    let tw = (msg.chars().count() as f64 * 6.8 + 46.0).clamp(124.0, (size.width - 40.0).max(124.0));
+    let th = 30.0;
+    let y_shift = if reduce_motion {
+        0.0
+    } else {
+        8.0 * (1.0 - alpha)
+    };
+    let scale = if reduce_motion {
+        1.0
+    } else {
+        0.92 + 0.08 * alpha
+    };
+
     let rect = CGRect::new(
-        CGPoint::new((size.width - tw) * 0.5, size.height - th - 8.0),
+        CGPoint::new((size.width - tw) * 0.5, size.height - th - 10.0 + y_shift),
         CGSize::new(tw, th),
     );
+    let cx = rect.origin.x + tw * 0.5;
+    let cy = rect.origin.y + th * 0.5;
+
+    CGContext::save_g_state(Some(ctx));
+    if !reduce_motion && (scale - 1.0).abs() > 0.001 {
+        CGContext::translate_ctm(Some(ctx), cx, cy);
+        CGContext::scale_ctm(Some(ctx), scale, scale);
+        CGContext::translate_ctm(Some(ctx), -cx, -cy);
+    }
+
     let bg = if palette.is_light {
-        (0.11, 0.12, 0.14, 0.90)
+        (0.10, 0.11, 0.14, 0.90 * alpha)
     } else {
-        (0.16, 0.17, 0.20, 0.94)
+        (0.14, 0.16, 0.20, 0.94 * alpha)
     };
     fill_rounded_rect(ctx, rect, th * 0.5, bg);
-    stroke_rounded_rect(ctx, rect, th * 0.5, (1.0, 1.0, 1.0, 0.14), 1.0);
+    stroke_rounded_rect(ctx, rect, th * 0.5, (1.0, 1.0, 1.0, 0.18 * alpha), 1.0);
+
+    // Leading emerald badge (#30D158) + animated stroke checkmark draw
+    let badge_r = CGRect::new(
+        CGPoint::new(rect.origin.x + 7.0, rect.origin.y + 6.0),
+        CGSize::new(18.0, 18.0),
+    );
+    fill_rounded_rect(ctx, badge_r, 9.0, (0.188, 0.820, 0.345, alpha));
+    draw_animated_checkmark(
+        ctx,
+        CGRect::new(
+            CGPoint::new(badge_r.origin.x + 3.0, badge_r.origin.y + 3.0),
+            CGSize::new(12.0, 12.0),
+        ),
+        check_p,
+        (1.0, 1.0, 1.0, alpha),
+    );
+
     draw_text_styled(
         msg,
         NSRect::new(
-            NSPoint::new(rect.origin.x + 10.0, rect.origin.y + 5.0),
-            NSSize::new(tw - 20.0, 16.0),
+            NSPoint::new(rect.origin.x + 30.0, rect.origin.y + 7.0),
+            NSSize::new(tw - 40.0, 16.0),
         ),
         11.5,
         true,
         false,
-        NSTextAlignment::Center,
-        NSColor::whiteColor(),
+        NSTextAlignment::Left,
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha),
     );
+
+    CGContext::restore_g_state(Some(ctx));
 }
 
 fn kind_vector_icon(kind: ClipKind) -> GlazeIcon {
@@ -2831,11 +4829,23 @@ fn format_card_metrics(stored: &glaze_storage::StoredClip) -> String {
                 format!("{chars} characters")
             }
         }
-        ClipKind::Link => stored
-            .clip
-            .domain
-            .clone()
-            .unwrap_or_else(|| format_byte_size(stored.clip.byte_size)),
+        ClipKind::Link => {
+            let chars = stored
+                .clip
+                .text_content
+                .as_deref()
+                .map(|t| t.chars().count())
+                .unwrap_or(0);
+            if let Some(ref domain) = stored.clip.domain {
+                if stored.link_title.is_some() || stored.thumb_path.is_some() {
+                    format!("{domain} · {chars} chars")
+                } else {
+                    domain.clone()
+                }
+            } else {
+                format!("{chars} chars")
+            }
+        }
         ClipKind::Color => stored
             .clip
             .color_hex
@@ -2852,24 +4862,82 @@ fn format_card_metrics(stored: &glaze_storage::StoredClip) -> String {
     }
 }
 
-fn cached_app_icon(bundle_id: &str) -> Option<Retained<NSImage>> {
+/// Resolves the real macOS application icon for `(bundle_id, app_name)`:
+/// 1. `NSWorkspace::URLForApplicationWithBundleIdentifier` -> `iconForFile`
+/// 2. Scan `NSWorkspace::runningApplications` matching `bundleIdentifier` OR case-insensitive `localizedName` -> `running_app.icon()`
+/// 3. Fallback to `/Applications/{app_name}.app` or `/System/Applications/{app_name}.app`
+pub fn cached_app_icon(
+    bundle_id: Option<&str>,
+    app_name: Option<&str>,
+) -> Option<Retained<NSImage>> {
+    let bid = bundle_id.map(str::trim).filter(|s| !s.is_empty());
+    let name = app_name.map(str::trim).filter(|s| !s.is_empty());
+    if bid.is_none() && name.is_none() {
+        return None;
+    }
+
+    let key = format!(
+        "{}|{}",
+        bid.unwrap_or(""),
+        name.unwrap_or("").to_ascii_lowercase()
+    );
     APP_ICON_CACHE.with(|cache| {
-        if let Some(existing) = cache.borrow().get(bundle_id) {
+        if let Some(existing) = cache.borrow().get(&key) {
             return existing.clone();
         }
         let ws = NSWorkspace::sharedWorkspace();
-        let icon = ws
-            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
+
+        // 1. Direct bundle identifier lookup
+        let mut icon = bid
+            .and_then(|b| ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(b)))
             .and_then(|url| url.path())
             .map(|path| ws.iconForFile(&path));
-        cache
-            .borrow_mut()
-            .insert(bundle_id.to_string(), icon.clone());
+
+        // 2. Running applications fallback (catches Antigravity, Ego Lite, cmux, Electron/dev apps)
+        if icon.is_none() {
+            let running = ws.runningApplications();
+            for app in running.iter() {
+                let bid_match = bid.is_some_and(|want| {
+                    app.bundleIdentifier()
+                        .is_some_and(|got| got.to_string().eq_ignore_ascii_case(want))
+                });
+                let name_match = !bid_match
+                    && name.is_some_and(|want| {
+                        app.localizedName()
+                            .is_some_and(|got| got.to_string().eq_ignore_ascii_case(want))
+                    });
+                if bid_match || name_match {
+                    if let Some(found) = app.icon() {
+                        icon = Some(found);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Common /Applications bundle path fallback when app is no longer running
+        if icon.is_none() {
+            if let Some(app_n) = name {
+                for base in [
+                    "/Applications",
+                    "/System/Applications",
+                    "/System/Applications/Utilities",
+                ] {
+                    let candidate = format!("{base}/{app_n}.app");
+                    if Path::new(&candidate).exists() {
+                        icon = Some(ws.iconForFile(&NSString::from_str(&candidate)));
+                        break;
+                    }
+                }
+            }
+        }
+
+        cache.borrow_mut().insert(key, icon.clone());
         icon
     })
 }
 
-fn cached_thumbnail(path: &str) -> Option<Retained<NSImage>> {
+pub fn cached_thumbnail(path: &str) -> Option<Retained<NSImage>> {
     THUMB_CACHE.with(|cache| {
         if let Some(existing) = cache.borrow().get(path) {
             return existing.clone();
@@ -3042,6 +5110,23 @@ fn draw_text_styled(
 
 fn draw_multiline_text(text: &str, rect: NSRect, size: f64, color: Retained<NSColor>) {
     let font = NSFont::systemFontOfSize(size);
+    let para = NSMutableParagraphStyle::new();
+    para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    let ns_str = NSString::from_str(text);
+    unsafe {
+        let keys = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
+        let vals: [&AnyObject; 3] = [&*font, &*color, &*para];
+        let attrs = NSDictionary::from_slices(&keys, &vals);
+        ns_str.drawInRect_withAttributes(rect, Some(&attrs));
+    }
+}
+
+fn draw_multiline_bold_text(text: &str, rect: NSRect, size: f64, color: Retained<NSColor>) {
+    let font = NSFont::boldSystemFontOfSize(size);
     let para = NSMutableParagraphStyle::new();
     para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     let ns_str = NSString::from_str(text);

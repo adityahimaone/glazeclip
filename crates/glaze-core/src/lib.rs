@@ -7,6 +7,7 @@ pub mod glass;
 pub mod hash;
 pub mod highlight;
 pub mod icons;
+pub mod link_preview;
 pub mod model;
 pub mod search;
 pub mod secret_guard;

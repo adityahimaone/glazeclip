@@ -1,4 +1,4 @@
-//! Persistent application settings and Settings modal navigation sections for GlazeClip v0.3.
+//! Persistent application settings and Settings modal navigation sections for GlazeClip v0.4.
 
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::Rgba;
@@ -95,6 +95,10 @@ impl SettingsSection {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// User-configurable GlazeClip preferences persisted as JSON in `history.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,6 +116,15 @@ pub struct AppSettings {
     pub vault_idle_secs: u64,
     pub vault_clear_secs: u64,
     pub launch_at_login: bool,
+    /// Always show `⌘1`–`⌘9` badges on cards instead of revealing dynamically while holding `⌘`.
+    #[serde(default)]
+    pub always_show_shortcuts: bool,
+    /// Fetch Open Graph metadata & favicons for safe public HTTPS links (ADR-030).
+    #[serde(default = "default_true")]
+    pub fetch_link_previews: bool,
+    /// Trigger subtle trackpad haptic tap feedback on copy/paste.
+    #[serde(default = "default_true")]
+    pub haptics_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -130,6 +143,9 @@ impl Default for AppSettings {
             vault_idle_secs: 180,
             vault_clear_secs: 20,
             launch_at_login: false,
+            always_show_shortcuts: false,
+            fetch_link_previews: true,
+            haptics_enabled: true,
         }
     }
 }
@@ -168,6 +184,9 @@ mod tests {
         let store = HistoryStore::open_in_memory().unwrap();
         let defaults = AppSettings::default();
         assert_eq!(defaults.frame_mode, PanelFrameMode::FlushDocked);
+        assert!(!defaults.always_show_shortcuts);
+        assert!(defaults.fetch_link_previews);
+        assert!(defaults.haptics_enabled);
         assert_eq!(AppSettings::load_from_store(&store), defaults);
 
         let custom = AppSettings {
@@ -184,6 +203,9 @@ mod tests {
             vault_idle_secs: 300,
             vault_clear_secs: 30,
             launch_at_login: true,
+            always_show_shortcuts: true,
+            fetch_link_previews: false,
+            haptics_enabled: false,
         };
         custom.save_to_store(&store).unwrap();
         let loaded = AppSettings::load_from_store(&store);
@@ -205,6 +227,9 @@ mod tests {
         assert_eq!(loaded.panel_edge, PanelEdge::Left);
         assert_eq!(loaded.frame_mode, PanelFrameMode::FlushDocked);
         assert_eq!(loaded.max_history_clips, 1000);
+        assert!(!loaded.always_show_shortcuts);
+        assert!(loaded.fetch_link_previews);
+        assert!(loaded.haptics_enabled);
 
         // Fallback to app_settings_v3 when app_settings_v2 is absent
         let store_v3 = HistoryStore::open_in_memory().unwrap();

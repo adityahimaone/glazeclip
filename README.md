@@ -37,29 +37,31 @@
 
 ## Features
 
-### Flush Edge Docking, 5 Themes, Vector Craft & PastePal Flow
+### Kinetic 120Hz Springs, Morphing Search, Clean Cards & Power Workflows
 
-Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck slides in with critically-damped spring physics without stealing focus from the app you are typing in. Hit **⌘1–⌘9** (or **Ctrl+1–9**) to copy and Direct Auto-Paste any of the 9 newest clips in one chord, **⇧⌘1–⇧⌘9** for plain text, **Enter** to paste the selected clip, **Tab / ⇧Tab** or **⌘[ / ⌘]** to switch tabs, **⌘F** for instant search focus, **⌘P / Ctrl+P** to **Keep Pinned**, **⌘, / Ctrl+,** for **Advanced settings**, and **Esc** to dismiss.
+Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck glides in on a unified on-demand **120 Hz critically-damped spring driver** (`0%` idle CPU the instant springs settle) without stealing focus from the app you are typing in. Hold **⌘** to cascade **⌘1–⌘9** quick-paste badges across clean app-icon-only card headers (or hit **⌘1–⌘9** / **Ctrl+1–9** directly to Direct Auto-Paste, **⇧⌘1–⇧⌘9** for plain text), press **⌘F** to morph the frosted search capsule, **⌘I** to open the **Clip Detail Inspector**, **⌘E** for **Quick Inline Text Edit**, **⌘⇧Q** for the **Sequential Paste Queue**, **⌘P / Ctrl+P** to **Keep Pinned**, **⌘, / Ctrl+,** for **Advanced settings**, and **Esc** to dismiss.
 
-- **Flush Screen-Edge Docking & Directional Rounding** — dock flush (`0 px` margin) to **Bottom**, **Top**, **Left**, or **Right** with directional corner rounding (`Bottom` rounds only the top corners, `Top` rounds bottom corners, `Left` rounds right corners, `Right` rounds left corners), adaptive horizontal/vertical reflow, and **Compact**, **Comfortable**, or **Spacious** density.
-- **5 Signature Themes** — **Glass** (default — Oyenza frosted glass docked flush to the screen edge via native `NSGlassEffectView` / `NSVisualEffectView` on macOS and DWM Transient Acrylic / Direct2D Smoked Glass on Windows), **Pill** (Oyenza floating pill `12 px` off the edge with all 4 corners rounded at `18 px`), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk**, paired with `System`/`Dark`/`Light` modes and 7 curated accent presets.
-- **Zero-Emoji Vector Icon System & Borderless Chrome** — pure-Rust `24×24` SVG path icons (`glaze-core::svgpath` + `glaze-core::icons`) across every toolbar button, sidebar tile, card badge, and menu row; borderless chrome toolbar controls (`Search`, `Filter`, `Pin`, `Edge`, `Frame`, `Settings`) with subtle hover washes only.
-- **Dual-Trigger Card Action Menu** — open the full monochrome-icon action menu via two-finger right-click or the bottom-right gear icon on the selected/hovered card (`Copy`, `Copy as Plain Text`, `Paste`, `Paste as Plain Text`, `Add to collection`, `View`, `View as Plain Text`, `Pin / Lock`, `Transform` [`Strip Tracking URL`, `Trim Whitespace`, `UPPERCASE`, `lowercase`], `Save to Vault`, `Delete`).
-- **Oyenza-Grade Native Settings (`⌘,` / `Ctrl+,`)** — `840×580` zero-idle native window with `22×22` colored vector sidebar tiles, `About` pinned at the bottom, Apple-style capsule switches, 3-column mini-wallpaper theme preview cards, and segmented pickers.
+- **Kinetic 120 Hz Motion & Bounded Rubber-Band Scroller** — interruptible `160 ms` enter / `120 ms` exit panel springs, `ScrollPhysics` with exact `max_scroll` clamping, `0.35×` rubber-band overscroll spring-back, smooth arrow auto-scroll, floating `4 pt` capsule scrollbar, and `28 pt` dynamic edge scroll fades. Respects **Reduce Motion** by preserving gentle `120 ms` opacity feedback while dropping spatial movement.
+- **Morphing Frosted Search Capsule (`⌘F` / `🔍`)** — borderless native search input inside a frosted capsule that morphs `28 pt → 248 pt` from the `🔍` trigger over a `180 ms` spring, complete with leading search icon, live tabular match-count pill, and inline clear `×`.
+- **Clean App-Icon-Only Card Header & Dynamic `⌘` Reveal** — distraction-free card headers showing only the OS app icon and tabular timestamp; holding **⌘** reveals `⌘1`–`⌘9` badges in a `120 ms` `SNAPPY` spring with `15 ms` stagger (plus an `"Always show ⌘1–⌘9 badges"` toggle in Settings).
+- **Tactile Copy Celebration & Trackpad Haptics** — `scale(0.975)` card press feedback, `260 ms` clipped prism shimmer sweep, morphing emerald-checkmark Liquid Glass pill toast, and native macOS Force Touch Trackpad haptic confirmation.
+- **Flush Screen-Edge Docking & 5 Signature Themes** — dock flush (`0 px` margin) to **Bottom**, **Top**, **Left**, or **Right** with directional `CornerMask` rounding, adaptive horizontal/vertical reflow, and **Glass** (default), **Pill** (`12 px` floating), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk** themes paired with `System`/`Dark`/`Light` modes and 7 curated accent presets.
+- **Zero-Emoji Vector Icon System & Dual-Trigger Card Action Menu** — pure-Rust `24×24` SVG path icons (`glaze-core::svgpath` + `glaze-core::icons`), borderless chrome toolbar controls, and a dual-trigger monochrome-icon card menu via right-click or the bottom-right card gear icon (`Copy`, `Paste`, `Inspect`, `Edit`, `Add to Paste Queue`, `Add to collection`, `View`, `Pin / Lock`, `Transform`, `Save to Vault`, `Delete`).
+- **Oyenza-Grade Native Settings (`⌘,` / `Ctrl+,`)** — `840×580` zero-idle native window with `22×22` colored vector sidebar tiles, `About` pinned at the bottom, `120 ms` spring-animated Apple-style capsule switches, 3-column mini-wallpaper theme preview cards, and full Pinboard management (rename, color, icon, reorder).
 - **Refractive App Icon & Vector Menu Bar Icon** — ships with a refractive prism app icon (`AppIcon.icns` / `app.ico`) and a crisp 18×18 pt vector template menu bar icon.
 
-### Six smart card types, searchable in 0.3 ms
+### Six smart card types, rich Link OG previews, searchable in 0.3 ms
 
 Every clip is classified automatically on capture and stored in SQLite with external-content FTS5 indexing and fuzzy reranking across content, custom titles, and source apps:
 
-- **Text** — clean preview with character count; raw RTF and HTML are preserved alongside plain text for one-keystroke plain-text pasting.
+- **Text** — clean preview with character count and **Quick Inline Text Edit** (`⌘E` / `Ctrl+E`); raw RTF and HTML are preserved alongside plain text for one-keystroke plain-text pasting.
 - **Code** — heuristic language detection (Rust, TypeScript, JavaScript, Python, Go, Swift, C/C++, SQL, JSON, Shell, HTML, CSS), monospace typography, language badge, and lightweight token highlighting shared across both OSes.
 - **Image** — external content-addressed blob storage on disk with automatic max-320 px PNG thumbnails and `W×H` dimensions.
-- **Link** — domain badge plus an explicit **Strip Tracking URL** action (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `igshid`, and more, while leaving OAuth `code`/`state`/`token` parameters untouched) and an optional auto-strip toggle.
+- **Link** — privacy-guarded **Rich OpenGraph Previews** (`og:title`, `og:description`, `og:image`, and favicon fetched over OS-native HTTPS and cached locally for public `https://` URLs only — automatically skipping `http://`, `localhost`, LAN/Tailscale IPs, and auth/token query strings), plus an explicit **Strip Tracking URL** action (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `igshid`, preserving OAuth `code`/`state`/`token` parameters).
 - **File** — native file representation with byte size.
-- **Color** — full color swatch normalized to sRGB with `#HEX` and `RGB` values.
+- **Color** — full color swatch normalized to sRGB with `#HEX`, `RGB`, and WCAG contrast pills.
 
-Organize clips with **Pin / Lock** (`⌘L` / `Ctrl+L`), many-to-many **Collections (Pinboards)** (`Tab` / `⇧Tab` or `⌘[` / `⌘]`), custom labels, type/app/date filters, and **Undo Delete** (`⌘Z` / `Ctrl+Z`).
+Organize and act on clips with **Pin / Lock** (`⌘L` / `Ctrl+L`), full **Pinboard (Collection) Management** (rename, custom color & icon, reorder, `Tab` / `⇧Tab` or `⌘[` / `⌘]`), **Clip Detail Inspector** (`⌘I` / `Ctrl+I`), **Quick Inline Text Edit** (`⌘E` / `Ctrl+E`), **Sequential Paste Queue** (`⌘⇧Q` / `Ctrl+Shift+Q`), type/app/date filters, and **Undo Delete** (`⌘Z` / `Ctrl+Z`).
 
 ### Secret Guard & Encrypted Vault
 
@@ -172,32 +174,37 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 
 | Shortcut | Action |
 |---|---|
-| `⌘⇧V` / `Ctrl+Shift+V` | Toggle the non-activating Liquid Glass panel |
-| `⌘1`–`⌘9` / `Ctrl+1`–`9` | Instant copy & Direct Auto-Paste for 1st–9th newest clips (blue `⌘1`..`⌘9` card badges) |
+| `⌘⇧V` / `Ctrl+Shift+V` | Toggle the non-activating Liquid Glass panel (interruptible 120 Hz spring) |
+| Hold `⌘` | Dynamically reveal `⌘1`–`⌘9` badges on cards 1–9 (`120 ms` spring, `15 ms` stagger) |
+| `⌘1`–`⌘9` / `Ctrl+1`–`9` | Instant copy & Direct Auto-Paste for 1st–9th newest clips |
 | `⇧⌘1`–`⇧⌘9` / `Ctrl+Shift+1`–`9` | Instant copy & paste 1st–9th newest clips as plain text |
-| `⌘F` / `Ctrl+F` (or type anywhere) | Instant FTS5 + fuzzy search focus |
-| `←` / `→` or `↑` / `↓` | Navigate cards with automatic scroll-into-view |
-| `Home` / `⌘←` / `Ctrl+Home` | Jump back to the newest clip |
-| `Tab` / `⇧Tab` or `⌘[` / `⌘]` (`Ctrl+[` / `Ctrl+]`) | Switch between History, Favorites, Vault, and Collections tabs |
-| `Enter` / Click | Copy selected clip, hide panel, and Direct Auto-Paste |
+| `⌘F` / `Ctrl+F` (or click `🔍`) | Expand & focus the morphing frosted Search Capsule (`28 pt → 248 pt`) |
+| `←` / `→` or `↑` / `↓` | Navigate cards with spring-animated auto-scroll-into-view |
+| `Home` / `⌘←` / `Ctrl+Home` | Smoothly scroll back to the newest clip |
+| `Tab` / `⇧Tab` or `⌘[` / `⌘]` (`Ctrl+[` / `Ctrl+]`) | Switch between History, Favorites, Vault, and Pinboard tabs |
+| `Enter` / Click | Copy selected clip, hide panel, and Direct Auto-Paste (with haptic feedback) |
 | `Shift+Enter` | Paste selected clip as plain text (`always_plain_text ^ Shift`) |
-| `⌘C` / `Ctrl+C` | Copy selected clip to clipboard without pasting |
+| `⌘C` / `Ctrl+C` | Copy selected clip with tactile card compression, prism shimmer, checkmark toast & haptic |
 | `⇧⌘C` / `Ctrl+Shift+C` | Copy selected clip as plain text |
+| `⌘I` / `Ctrl+I` | Open **Clip Detail Inspector** (full preview, metadata, OG link info, transforms) |
+| `⌘E` / `Ctrl+E` | **Quick Inline Text Edit** (updates clip content & FTS5 index in place) |
+| `⌘⇧Q` / `Ctrl+Shift+Q` | Toggle / enqueue into **Sequential Paste Queue** (FIFO multi-clip paste) |
 | `⌘L` / `Ctrl+L` | Pin / Lock selected clip |
 | `Space` / `⇧Space` | Quick Look (`View` / `View as Plain Text`) |
-| Right-click / Card gear icon | Open dual-trigger vector-icon card action menu (`Copy`, `Paste`, `Add to collection`, `View`, `Pin / Lock`, `Transform`, `Save to Vault`, `Delete`) |
+| Right-click / Card gear icon | Open dual-trigger vector-icon card action menu (`Copy`, `Paste`, `Inspect`, `Edit`, `Add to Paste Queue`, `Add to collection`, `View`, `Pin / Lock`, `Transform`, `Save to Vault`, `Delete`) |
 | `⌘P` / `Ctrl+P` | Toggle **Keep Pinned** mode (stay open on outside click & paste) |
-| `⌘,` / `Ctrl+,` | Open native **Advanced settings** window (`840×580`) |
+| `⌘,` / `Ctrl+,` | Open native **Advanced settings** window (`840×580`, spring-animated switches & Pinboard manager) |
 | `⌫` / `Delete` & `⌘Z` / `Ctrl+Z` | Delete selected clip / Undo last deleted clip |
-| `Esc` | Cascade close (Quick Look → clear search/filters → hide panel) |
+| `Esc` | Cascade close (Inspector / Inline Edit / Quick Look → clear search → collapse capsule → hide panel) |
 
 ### Architecture & design docs
 
 Every technical decision from the Phase 0 research and architectural review is documented in-repo:
 
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-024`)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-031`)
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — Canonical domain glossary mapped to Rust types and SQLite schema
-- [docs/plan.md](docs/plan.md) — Finalized GlazeClip Plan & Milestones v0.1–v0.3 (Bahasa Indonesia)
+- [docs/plan.md](docs/plan.md) — Finalized GlazeClip Plan & Milestones v0.1–v0.4 (Bahasa Indonesia)
+- [plans/README.md](plans/README.md) — Self-contained v0.4 kinetic animation & motion plans (`plans/001`–`006`)
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Phase 0 REA research findings and ADR traceability
 - [docs/SECURITY.md](docs/SECURITY.md) — Cryptography, Vault isolation, Secret Guard, Sync & Updater security
 - [docs/PRIVACY.md](docs/PRIVACY.md) — Zero-telemetry guarantees and local storage layout
@@ -208,8 +215,8 @@ GlazeClip is a 7-crate Cargo workspace where all core libraries stay 100% pure R
 
 | Crate | What |
 |---|---|
-| `crates/glaze-core` | Pure Rust models, 6-type smart classifier, heuristic code language detector & token lexer, Secret Guard (`Zeroizing` RAM + Luhn), `TextTransform` & Strip-Tracking-URL transforms, `svgpath` parser & 24×24 `GlazeIcon` catalog, 5-theme `ThemePalette` (`CornerMask`, `SettingsSurfaces`), fuzzy reranker, Liquid Glass & spring math. |
-| `crates/glaze-storage` | `HistoryStore` (`history.db` WAL + FTS5 triggers + many-to-many `collection_items` + LWW delta sync + `BlobManager` max-320 px PNG thumbnails) and isolated `VaultStore` (`vault.db`). |
+| `crates/glaze-core` | Pure Rust models, 6-type smart classifier, heuristic code language detector & token lexer, Secret Guard (`Zeroizing` RAM + Luhn), `TextTransform` & Strip-Tracking-URL transforms, privacy-guarded `link_preview` OpenGraph HTML parser, `svgpath` parser & 24×24 `GlazeIcon` catalog, 5-theme `ThemePalette` (`CornerMask`, `SettingsSurfaces`), fuzzy reranker, Liquid Glass, `SpringState`, & `ScrollPhysics` rubber-band math. |
+| `crates/glaze-storage` | `HistoryStore` (`history.db` WAL + FTS5 triggers + many-to-many `collection_items` + Pinboard rename/color/icon/reorder + inline content edits + cached Link OG metadata + LWW delta sync + `BlobManager` max-320 px PNG thumbnails) and isolated `VaultStore` (`vault.db`). |
 | `crates/glaze-crypto` | Pure Rust Argon2id (`m=64 MiB, t=3, p=4`), `XChaCha20-Poly1305` per-record AEAD + AAD, `VaultSession` 3-minute auto-lock + `ZeroizeOnDrop`, CSPRNG `PasswordGenerator`, and `OsSecretStore` trait. |
 | `crates/glaze-clipboard` | `SelfRecordGuard` (2s suppress window + `skip_next_change`), `ExcludedApps`, OS privacy marker filters, 20s hash-verified `VaultAutoClear`, and native macOS (`NSPasteboard`/`CGEvent`) & Windows (Win32 Clipboard/`SendInput`) backends. |
 | `crates/glaze-sync` | Hybrid `<IP>:<Port>#<PIN>` + QR (`qrcodegen`) pairing, X25519 + HKDF-SHA256 + `XChaCha20-Poly1305` Noise-style TCP framing, lazy mDNS (`_glazeclip._tcp.local.`) + Tailscale IP reconnect, LWW + tombstone delta engine. |
@@ -249,7 +256,7 @@ Running `./target/release/glazeclip --self-test` executes an end-to-end smoke an
 
 ## Status
 
-GlazeClip **v0.3 ("Oyenza Craft × PastePal Flow")** builds on v0.1–v0.2 with Oyenza-grade `840×580` `Advanced settings` (`SettingsSurfaces`, `22×22` colored vector sidebar tiles, capsule switches, 3-column mini-wallpaper theme cards), a zero-emoji `24×24` SVG vector icon system & borderless chrome toolbar controls, flush screen-edge docking with directional `CornerMask` rounding and 5 themes (**Glass**, **Pill**, **Obsidian Ceramic**, **Alabaster Studio**, **Tokyo Dusk**), PastePal 1:1 keyboard & auto-scroll flow (`⌘1`–`⌘9`, `⇧⌘1`–`⇧⌘9`, `Tab`/`⌘[`/`⌘]`, `⌘F`, `Home`/`⌘←`), a dual-trigger vector-icon card action menu (right-click or bottom-right card gear icon with `Transform ▸`), local `.app` bundling (`scripts/bundle-macos.sh`), and automated Universal `.dmg` + Windows x64 GitHub Releases in [`.github/workflows/release.yml`](.github/workflows/release.yml). Issues and pull requests are welcome.
+GlazeClip **v0.4 ("Kinetic Prism")** builds on v0.1–v0.3 with a unified on-demand 120 Hz spring driver (`0%` idle CPU, interruptible enter/exit, opacity-only Reduce Motion), bounded `ScrollPhysics` with `0.35×` rubber-band overscroll spring-back, floating capsule scrollbar, and dynamic edge scroll fades, a morphing frosted Search Capsule (`28 pt → 248 pt`, live match-count pill, clear `×`), clean app-icon-only card headers with dynamic `⌘` modifier `⌘1`–`⌘9` badge reveals (`120 ms` `SNAPPY` spring + `15 ms` stagger), tactile copy celebrations (`scale(0.975)`, `260 ms` clipped prism shimmer, Checkmark Liquid Glass pill toast, and macOS Trackpad Haptics), `120 ms` spring-animated Settings capsule switches, privacy-guarded rich Link OpenGraph previews (public HTTPS only, locally cached via OS-native HTTPS), and a Power Workflow Suite featuring full Pinboard management (rename, color, icon, reorder), Clip Detail Inspector (`⌘I`), Quick Inline Text Edit (`⌘E`), and Sequential Paste Queue (`⌘⇧Q`). Issues and pull requests are welcome.
 
 ## Credits
 

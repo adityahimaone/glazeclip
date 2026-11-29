@@ -1,13 +1,15 @@
-//! Non-activating topmost GlazeClip v0.3 panel window with 4-Edge Flush Docking vs
-//! Floating Pill geometry, Windows 11 DWM Transient Acrylic & directional corner control,
-//! Direct2D Smoked Glass fallback, native Win32 EDIT search control, PastePal 1:1 keyboard
-//! shortcuts, dual-trigger card action menu (Gear + Right-Click), and parked Condvar frame clock.
+//! Non-activating topmost GlazeClip v0.4 ("Kinetic Prism") panel window with 4-Edge Flush Docking
+//! vs Floating Pill geometry, Windows 11 DWM Transient Acrylic & directional corner control,
+//! on-demand 8ms animation timer (0% idle CPU), bounded rubber-band scrolling, Morphing Search
+//! Capsule, dynamic Ctrl+1–Ctrl+9 reveal, joyful copy/paste celebration, Detail Inspector
+//! (`Ctrl+I`), Inline Text Editor (`Ctrl+E`), Sequential Paste Queue (`Ctrl+Shift+Q`), and
+//! Pinboard Rename/Color/Reorder context menus.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glaze_clipboard::ClipboardBackend;
 use glaze_core::theme::{
@@ -15,12 +17,15 @@ use glaze_core::theme::{
 };
 use glaze_core::transform::TextTransform;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor,
+    ValidateRect, HDC, HGDIOBJ,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, SetFocus, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -29,22 +34,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, HMENU,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GetClientRect, GetForegroundWindow, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_TOPALIGN, WA_INACTIVE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 
 /// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, triggered by `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::controller::{ActiveTab, AppController};
-use crate::win::render::{ChromeAction, PanelRenderer, STRIP_PADDING_X};
+use crate::win::render::{ChromeAction, PanelRenderer, FOOTER_HEIGHT, STRIP_PADDING_X};
 use crate::win::settings_window::SettingsWindowHost;
 
 /// DWM System Backdrop value for Transient Acrylic (`DWMSBT_TRANSIENTWINDOW = 3`).
@@ -60,8 +68,22 @@ pub const WM_GLAZE_FRAME_TICK: u32 = WM_APP + 42;
 /// Custom message posted when Settings change (theme, edge, frame mode, density, pin).
 pub const WM_GLAZE_SETTINGS_CHANGED: u32 = WM_APP + 43;
 
-/// Control ID for the native Win32 `EDIT` search input.
+/// Custom message sent by subclassed child `EDIT` controls when Esc / Enter / Ctrl+Enter is pressed.
+const WM_GLAZE_EDIT_ACTION: u32 = WM_APP + 44;
+const EDIT_ACTION_SEARCH_ESCAPE: usize = 1;
+const EDIT_ACTION_SEARCH_ENTER: usize = 2;
+const EDIT_ACTION_INLINE_SAVE: usize = 3;
+const EDIT_ACTION_INLINE_CANCEL: usize = 4;
+const EDIT_ACTION_RENAME_SAVE: usize = 5;
+const EDIT_ACTION_RENAME_CANCEL: usize = 6;
+
+/// On-demand 8ms (~120 Hz) Win32 timer ID for active springs/shimmer/toast (`KillTimer` on settle).
+const ANIM_TIMER_ID: usize = 9001;
+
+/// Control IDs for native Win32 `EDIT` child inputs.
 const SEARCH_EDIT_ID: usize = 1001;
+const INLINE_EDIT_ID: usize = 1002;
+const RENAME_EDIT_ID: usize = 1003;
 
 /// PastePal-style card context menu command IDs.
 const CMD_CARD_COPY: usize = 3001;
@@ -77,14 +99,32 @@ const CMD_CARD_TRANSFORM_LOWER: usize = 3010;
 const CMD_CARD_SAVE_VAULT: usize = 3011;
 const CMD_CARD_DELETE: usize = 3012;
 const CMD_CARD_NEW_PINBOARD_AND_ADD: usize = 3013;
+const CMD_CARD_DETAIL: usize = 3014;
+const CMD_CARD_EDIT: usize = 3015;
+const CMD_CARD_TOGGLE_QUEUE: usize = 3016;
 const CMD_CARD_ADD_COLLECTION_BASE: usize = 3100;
 const CMD_CARD_ADD_COLLECTION_MAX: usize = 3164;
 
+/// Chrome bar Pinboard tab context menu command IDs.
+const CMD_PINBOARD_RENAME: usize = 3201;
+const CMD_PINBOARD_MOVE_LEFT: usize = 3202;
+const CMD_PINBOARD_MOVE_RIGHT: usize = 3203;
+const CMD_PINBOARD_DELETE: usize = 3204;
+const CMD_PINBOARD_COLOR_BASE: usize = 3210;
+
+/// 7 preset Pinboard accent colors (`name`, `hex`).
+pub const PINBOARD_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("Cyan", "#06B6D4"),
+    ("Indigo", "#6366F1"),
+    ("Violet", "#8B5CF6"),
+    ("Amber", "#F59E0B"),
+    ("Emerald", "#10B981"),
+    ("Rose", "#F43F5E"),
+    ("Coral", "#FB7185"),
+];
+
 /// Computes `(x, y, width, height)` for 4-edge docking honoring `GlazeTheme`,
 /// `PanelFrameMode`, and `ShelfDensity`.
-///
-/// - Flush-docked themes (`Glass` etc. + `FlushDocked`): `dock_margin = 0` flush to monitor edge.
-/// - Floating `GlazeTheme::Pill` or `PanelFrameMode::FloatingDeck`: `12px` inset on all sides.
 pub fn compute_dock_rect(
     screen_w: i32,
     screen_h: i32,
@@ -119,7 +159,7 @@ pub fn compute_dock_rect(
 }
 
 /// Parked `Condvar` frame clock: consumes `0%` CPU when idle and wakes only when
-/// `request_frame()` is called (e.g., on panel show, input, or animation).
+/// `request_frame()` is called (120 Hz active ceiling, `8ms` sleep).
 pub struct ParkedFrameClock {
     state: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -163,8 +203,8 @@ impl ParkedFrameClock {
                         LPARAM(0),
                     );
                 }
-                // Cap frame rate at ~60 Hz while active; immediately parks again when idle.
-                thread::sleep(Duration::from_millis(16));
+                // Cap frame rate at ~120 Hz while active; immediately parks again when idle.
+                thread::sleep(Duration::from_millis(8));
             }
         });
 
@@ -212,8 +252,16 @@ pub struct PanelContext {
     pub settings_host: SettingsWindowHost,
     pub prev_foreground: Mutex<Option<HWND>>,
     pub search_edit: Mutex<Option<HWND>>,
+    pub inline_edit: Mutex<Option<HWND>>,
+    pub rename_edit: Mutex<Option<HWND>>,
+    pub orig_edit_wndproc: Mutex<Option<isize>>,
+    pub edit_bg_brush: Mutex<Option<isize>>,
+    pub edit_bg_is_light: AtomicBool,
     pub context_menu_clip_index: Mutex<Option<usize>>,
     pub context_menu_collections: Mutex<Vec<String>>,
+    pub context_menu_pinboard_id: Mutex<Option<String>>,
+    pub anim_timer_active: AtomicBool,
+    pub last_anim_tick: Mutex<Option<Instant>>,
     pub mouse_tracking: AtomicBool,
     pub dwm_acrylic_active: AtomicBool,
     pub system_dark: AtomicBool,
@@ -228,7 +276,7 @@ pub struct PanelWindow {
 
 impl PanelWindow {
     /// Creates the hidden non-activating panel window with 4-edge docking geometry
-    /// and its native Win32 `EDIT` search child control.
+    /// and its borderless native Win32 `EDIT` child controls.
     pub fn create(
         controller: Arc<Mutex<AppController>>,
         clipboard: Arc<dyn ClipboardBackend>,
@@ -253,8 +301,16 @@ impl PanelWindow {
             settings_host: SettingsWindowHost::new(),
             prev_foreground: Mutex::new(None),
             search_edit: Mutex::new(None),
+            inline_edit: Mutex::new(None),
+            rename_edit: Mutex::new(None),
+            orig_edit_wndproc: Mutex::new(None),
+            edit_bg_brush: Mutex::new(None),
+            edit_bg_is_light: AtomicBool::new(false),
             context_menu_clip_index: Mutex::new(None),
             context_menu_collections: Mutex::new(Vec::new()),
+            context_menu_pinboard_id: Mutex::new(None),
+            anim_timer_active: AtomicBool::new(false),
+            last_anim_tick: Mutex::new(None),
             mouse_tracking: AtomicBool::new(false),
             dwm_acrylic_active: AtomicBool::new(false),
             system_dark: AtomicBool::new(true),
@@ -295,27 +351,84 @@ impl PanelWindow {
             )
             .map_err(|e| format!("CreateWindowExW(panel) failed: {e}"))?;
 
-            // Create native Win32 EDIT search box (initially hidden until search_expanded).
-            let search_top = PanelRenderer::chrome_height_for_edge(edge) as i32;
+            // 1. Borderless native Win32 EDIT for Morphing Search Capsule
             let edit_hwnd = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
                 w!(""),
-                WS_CHILD
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 STRIP_PADDING_X as i32,
-                search_top,
-                (w - 2 * STRIP_PADDING_X as i32).max(120),
-                26,
+                12,
+                160,
+                18,
                 hwnd,
                 HMENU(SEARCH_EDIT_ID as *mut c_void),
                 hinstance,
                 None,
             )
-            .map_err(|e| format!("CreateWindowExW(EDIT) failed: {e}"))?;
-
+            .map_err(|e| format!("CreateWindowExW(search EDIT) failed: {e}"))?;
+            let orig_proc = SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            );
+            if let Ok(mut slot) = context.orig_edit_wndproc.lock() {
+                *slot = Some(orig_proc);
+            }
             if let Ok(mut guard) = context.search_edit.lock() {
                 *guard = Some(edit_hwnd);
+            }
+
+            // 2. Multiline native Win32 EDIT for Ctrl+E Inline Text Editor
+            let inline_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32),
+                40,
+                60,
+                320,
+                120,
+                hwnd,
+                HMENU(INLINE_EDIT_ID as *mut c_void),
+                hinstance,
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW(inline EDIT) failed: {e}"))?;
+            SetWindowLongPtrW(
+                inline_hwnd,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            );
+            if let Ok(mut guard) = context.inline_edit.lock() {
+                *guard = Some(inline_hwnd);
+            }
+
+            // 3. Single-line native Win32 EDIT for Pinboard Rename overlay
+            let rename_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                40,
+                60,
+                240,
+                20,
+                hwnd,
+                HMENU(RENAME_EDIT_ID as *mut c_void),
+                hinstance,
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW(rename EDIT) failed: {e}"))?;
+            SetWindowLongPtrW(
+                rename_hwnd,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            );
+            if let Ok(mut guard) = context.rename_edit.lock() {
+                *guard = Some(rename_hwnd);
             }
 
             let (_, _, corner_mask) = ThemePalette::resolve_geometry(theme, edge, frame_mode);
@@ -396,22 +509,17 @@ impl PanelWindow {
         self.request_repaint();
     }
 
-    /// Hides the panel.
+    /// Hides the panel and stops any active animation timer (`0%` idle CPU).
     pub fn hide(&self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            hide_panel_hwnd(self.hwnd, &self.context);
         }
     }
 
     /// Temporarily focuses the native Win32 `EDIT` search box without overwriting `prev_foreground`.
     pub fn focus_search(&self) {
-        if let Ok(guard) = self.context.search_edit.lock() {
-            if let Some(edit_hwnd) = *guard {
-                unsafe {
-                    let _ = ShowWindow(edit_hwnd, SW_SHOW);
-                    let _ = SetFocus(edit_hwnd);
-                }
-            }
+        unsafe {
+            expand_and_focus_search(self.hwnd, &self.context);
         }
     }
 
@@ -425,39 +533,469 @@ impl Drop for PanelWindow {
     fn drop(&mut self) {
         self.clock.stop();
         unsafe {
+            stop_anim_timer(self.hwnd, &self.context);
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
+unsafe fn wake_anim_timer(hwnd: HWND, ctx: &PanelContext) {
+    if !ctx.anim_timer_active.swap(true, Ordering::Relaxed) {
+        if let Ok(mut t) = ctx.last_anim_tick.lock() {
+            *t = Some(Instant::now());
+        }
+        let _ = SetTimer(hwnd, ANIM_TIMER_ID, 8, None);
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn stop_anim_timer(hwnd: HWND, ctx: &PanelContext) {
+    if ctx.anim_timer_active.swap(false, Ordering::Relaxed) {
+        let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+    }
+    if let Ok(mut t) = ctx.last_anim_tick.lock() {
+        *t = None;
+    }
+}
+
+unsafe fn hide_panel_hwnd(hwnd: HWND, ctx: &PanelContext) {
+    stop_anim_timer(hwnd, ctx);
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.set_ctrl_held(false);
+        r.pinboard_rename_id = None;
+    }
+    hide_overlay_edits(ctx);
+    let _ = ShowWindow(hwnd, SW_HIDE);
+}
+
+unsafe fn hide_overlay_edits(ctx: &PanelContext) {
+    if let Ok(g) = ctx.inline_edit.lock() {
+        if let Some(h) = *g {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+    if let Ok(g) = ctx.rename_edit.lock() {
+        if let Some(h) = *g {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+unsafe fn sync_search_edit_hwnd(ctx: &PanelContext) {
+    let search_expanded = ctx
+        .controller
+        .lock()
+        .map(|c| c.search_expanded)
+        .unwrap_or(false);
+    let (edit_rect, progress) = ctx
+        .renderer
+        .lock()
+        .map(|r| (r.search_edit_rect(), r.search_width_progress()))
+        .unwrap_or((None, 0.0));
+
+    if let Ok(guard) = ctx.search_edit.lock() {
+        if let Some(edit) = *guard {
+            if let Some(r) = edit_rect {
+                let w = (r.right - r.left).max(16.0) as i32;
+                let h = (r.bottom - r.top).max(16.0) as i32;
+                let _ = SetWindowPos(
+                    edit,
+                    None,
+                    r.left as i32,
+                    r.top as i32,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let show = search_expanded || progress >= 0.25;
+            let _ = ShowWindow(edit, if show { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+unsafe fn sync_overlay_edits_hwnd(ctx: &PanelContext) {
+    let edit_open = ctx
+        .controller
+        .lock()
+        .map(|c| c.edit_clip_id.is_some())
+        .unwrap_or(false);
+    let (rename_open, overlay_rect) = ctx
+        .renderer
+        .lock()
+        .map(|r| (r.pinboard_rename_id.is_some(), r.overlay_edit_rect()))
+        .unwrap_or((false, None));
+
+    if let Ok(g) = ctx.inline_edit.lock() {
+        if let Some(h) = *g {
+            if edit_open && !rename_open {
+                if let Some(r) = overlay_rect {
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        r.left as i32,
+                        r.top as i32,
+                        (r.right - r.left).max(40.0) as i32,
+                        (r.bottom - r.top).max(24.0) as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let _ = ShowWindow(h, SW_SHOW);
+            } else {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
+    if let Ok(g) = ctx.rename_edit.lock() {
+        if let Some(h) = *g {
+            if rename_open {
+                if let Some(r) = overlay_rect {
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        r.left as i32,
+                        r.top as i32,
+                        (r.right - r.left).max(60.0) as i32,
+                        (r.bottom - r.top).max(18.0) as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let _ = ShowWindow(h, SW_SHOW);
+            } else {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+}
+
+unsafe fn read_window_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+unsafe fn ensure_selected_visible_and_wake(hwnd: HWND, ctx: &PanelContext) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1) as f32;
+    let h = (rc.bottom - rc.top).max(1) as f32;
+
+    let (idx, count, edge, density, has_secret, reduce_motion) = ctx
+        .controller
+        .lock()
+        .map(|c| {
+            (
+                c.selected_index,
+                c.visible_clips.len(),
+                c.settings.panel_edge,
+                c.settings.density,
+                c.ephemeral_secret.is_some(),
+                c.reduce_motion,
+            )
+        })
+        .unwrap_or((
+            0,
+            0,
+            PanelEdge::Bottom,
+            ShelfDensity::Comfortable,
+            false,
+            false,
+        ));
+
+    let mut strip_top = PanelRenderer::chrome_height_for_edge(edge) + 6.0;
+    if has_secret {
+        strip_top += 40.0;
+    }
+    let strip_bottom = (h - FOOTER_HEIGHT - 6.0).max(strip_top + 60.0);
+
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.ensure_selected_visible(
+            idx,
+            count,
+            w,
+            strip_bottom - strip_top,
+            edge,
+            density,
+            reduce_motion,
+        );
+    }
+    wake_anim_timer(hwnd, ctx);
+}
+
+unsafe fn trigger_panel_celebration(
+    hwnd: HWND,
+    ctx: &PanelContext,
+    card_idx: Option<usize>,
+    toast_override: Option<String>,
+) {
+    let (toast, reduce_motion) = ctx
+        .controller
+        .lock()
+        .map(|c| {
+            (
+                toast_override.clone().or_else(|| c.toast_message.clone()),
+                c.reduce_motion,
+            )
+        })
+        .unwrap_or((toast_override, false));
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.trigger_celebration(card_idx, toast, reduce_motion);
+    }
+    wake_anim_timer(hwnd, ctx);
+}
+
+unsafe fn open_inline_edit_for_index(hwnd: HWND, ctx: &PanelContext, idx: usize) {
+    let initial_text = if let Ok(mut ctrl) = ctx.controller.lock() {
+        if ctrl.open_edit_by_index(idx).is_some() {
+            ctrl.visible_clips
+                .get(idx)
+                .and_then(|c| c.clip.text_content.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(text) = initial_text {
+        if let Ok(mut r) = ctx.renderer.lock() {
+            r.pinboard_rename_id = None;
+        }
+        if let Ok(g) = ctx.inline_edit.lock() {
+            if let Some(edit) = *g {
+                let wide = HSTRING::from(text.as_str());
+                let _ = SetWindowTextW(edit, &wide);
+                let _ = ShowWindow(edit, SW_SHOW);
+                let _ = SetFocus(edit);
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe fn save_inline_edit(hwnd: HWND, ctx: &PanelContext) {
+    let new_text = ctx
+        .inline_edit
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|edit| read_window_text(edit));
+
+    let mut saved_idx = None;
+    if let (Some(text), Ok(mut ctrl)) = (new_text, ctx.controller.lock()) {
+        if let Some(clip_id) = ctrl.edit_clip_id.clone() {
+            if ctrl.edit_clip_text(&clip_id, &text).unwrap_or(false) {
+                saved_idx = Some(ctrl.selected_index);
+            }
+        }
+    }
+    hide_overlay_edits(ctx);
+    let _ = SetFocus(hwnd);
+    if saved_idx.is_some() {
+        trigger_panel_celebration(hwnd, ctx, saved_idx, None);
+    } else {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe fn cancel_inline_edit(hwnd: HWND, ctx: &PanelContext) {
+    if let Ok(mut ctrl) = ctx.controller.lock() {
+        ctrl.edit_clip_id = None;
+    }
+    hide_overlay_edits(ctx);
+    let _ = SetFocus(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn open_pinboard_rename(hwnd: HWND, ctx: &PanelContext, col_id: String) {
+    let current_name = ctx
+        .controller
+        .lock()
+        .ok()
+        .and_then(|c| {
+            c.collections
+                .iter()
+                .find(|col| col.collection.id == col_id)
+                .map(|col| col.collection.name.clone())
+        })
+        .unwrap_or_else(|| "Pinboard".to_string());
+
+    if let Ok(mut ctrl) = ctx.controller.lock() {
+        ctrl.edit_clip_id = None;
+        ctrl.detail_clip_id = None;
+        ctrl.quick_look_open = false;
+    }
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.pinboard_rename_id = Some(col_id);
+    }
+    if let Ok(g) = ctx.rename_edit.lock() {
+        if let Some(edit) = *g {
+            let wide = HSTRING::from(current_name.as_str());
+            let _ = SetWindowTextW(edit, &wide);
+            let _ = ShowWindow(edit, SW_SHOW);
+            let _ = SetFocus(edit);
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn save_pinboard_rename(hwnd: HWND, ctx: &PanelContext) {
+    let col_id = ctx
+        .renderer
+        .lock()
+        .ok()
+        .and_then(|mut r| r.pinboard_rename_id.take());
+    let new_name = ctx
+        .rename_edit
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|edit| read_window_text(edit))
+        .unwrap_or_default();
+
+    let mut renamed = false;
+    if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+        if ctrl.rename_collection(&id, &new_name).unwrap_or(false) {
+            renamed = true;
+        }
+    }
+    hide_overlay_edits(ctx);
+    let _ = SetFocus(hwnd);
+    if renamed {
+        trigger_panel_celebration(hwnd, ctx, None, None);
+    } else {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe fn cancel_pinboard_rename(hwnd: HWND, ctx: &PanelContext) {
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.pinboard_rename_id = None;
+    }
+    hide_overlay_edits(ctx);
+    let _ = SetFocus(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let parent = GetParent(hwnd).unwrap_or_default();
+    let ctx_ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const PanelContext;
+    let orig_raw = if !ctx_ptr.is_null() {
+        (*ctx_ptr).orig_edit_wndproc.lock().ok().and_then(|g| *g)
+    } else {
+        None
+    };
+
+    if msg == WM_KEYDOWN && !parent.0.is_null() {
+        let vk = wparam.0 as u16;
+        let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl_id =
+            GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_ID) as usize;
+
+        if ctrl_id == SEARCH_EDIT_ID {
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_SEARCH_ESCAPE),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_SEARCH_ENTER),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+        } else if ctrl_id == INLINE_EDIT_ID {
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_INLINE_CANCEL),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            if ctrl_down && vk == VK_RETURN.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_INLINE_SAVE),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+        } else if ctrl_id == RENAME_EDIT_ID {
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_RENAME_CANCEL),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_RENAME_SAVE),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+        }
+    }
+
+    if let Some(raw) = orig_raw {
+        let orig: WNDPROC = std::mem::transmute(raw);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 unsafe fn apply_dock_layout_hwnd(hwnd: HWND, ctx: &PanelContext) {
     let system_dark = ctx.system_dark.load(Ordering::Relaxed);
-    let (theme, edge, frame_mode, density, search_expanded, is_light, uses_vibrancy, corner_mask) =
-        ctx.controller
-            .lock()
-            .map(|c| {
-                let pal = c.palette(system_dark);
-                (
-                    c.settings.theme,
-                    c.settings.panel_edge,
-                    c.settings.frame_mode,
-                    c.settings.density,
-                    c.search_expanded,
-                    pal.is_light,
-                    pal.uses_vibrancy,
-                    pal.corner_mask,
-                )
-            })
-            .unwrap_or((
-                GlazeTheme::LiquidGlaze,
-                PanelEdge::Bottom,
-                PanelFrameMode::FlushDocked,
-                ShelfDensity::Comfortable,
-                false,
-                false,
-                true,
-                PanelEdge::Bottom.docked_corners(),
-            ));
+    let (theme, edge, frame_mode, density, is_light, uses_vibrancy, corner_mask) = ctx
+        .controller
+        .lock()
+        .map(|c| {
+            let pal = c.palette(system_dark);
+            (
+                c.settings.theme,
+                c.settings.panel_edge,
+                c.settings.frame_mode,
+                c.settings.density,
+                pal.is_light,
+                pal.uses_vibrancy,
+                pal.corner_mask,
+            )
+        })
+        .unwrap_or((
+            GlazeTheme::LiquidGlaze,
+            PanelEdge::Bottom,
+            PanelFrameMode::FlushDocked,
+            ShelfDensity::Comfortable,
+            false,
+            true,
+            PanelEdge::Bottom.docked_corners(),
+        ));
 
     let screen_w = GetSystemMetrics(SM_CXSCREEN);
     let screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -472,22 +1010,7 @@ unsafe fn apply_dock_layout_hwnd(hwnd: HWND, ctx: &PanelContext) {
         SWP_NOACTIVATE,
     );
 
-    if let Ok(guard) = ctx.search_edit.lock() {
-        if let Some(edit) = *guard {
-            let top = PanelRenderer::chrome_height_for_edge(edge) as i32;
-            let _ = SetWindowPos(
-                edit,
-                None,
-                STRIP_PADDING_X as i32,
-                top,
-                (w - 2 * STRIP_PADDING_X as i32).max(120),
-                26,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(edit, if search_expanded { SW_SHOW } else { SW_HIDE });
-        }
-    }
-
+    ctx.edit_bg_is_light.store(is_light, Ordering::Relaxed);
     apply_dwm_corner_preference(hwnd, corner_mask == CornerMask::all());
     let acrylic_ok = apply_dwm_glass(hwnd, !is_light, !uses_vibrancy);
     ctx.dwm_acrylic_active.store(acrylic_ok, Ordering::Relaxed);
@@ -495,8 +1018,7 @@ unsafe fn apply_dock_layout_hwnd(hwnd: HWND, ctx: &PanelContext) {
 }
 
 /// Applies Windows 11 DWM corner preference: all-rounded (`DWMWCP_ROUND`) for floating Pill
-/// or `DWMWCP_DONOTROUND` for flush-docked panels (where Direct2D draws directional rounding
-/// only on screen-facing inner corners).
+/// or `DWMWCP_DONOTROUND` for flush-docked panels.
 pub fn apply_dwm_corner_preference(hwnd: HWND, all_corners_rounded: bool) {
     unsafe {
         let pref: u32 = if all_corners_rounded {
@@ -515,7 +1037,6 @@ pub fn apply_dwm_corner_preference(hwnd: HWND, all_corners_rounded: bool) {
 
 /// Applies Windows 11 DWM System Transient Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE = 38`,
 /// `DWMSBT_TRANSIENTWINDOW = 3`) and Immersive Dark Mode (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`).
-/// Returns `true` if DWM Transient Acrylic succeeded, or `false` to trigger Direct2D Smoked Glass fallback.
 pub fn apply_dwm_glass(hwnd: HWND, dark_mode: bool, reduce_transparency: bool) -> bool {
     unsafe {
         let dark: BOOL = BOOL::from(dark_mode);
@@ -593,6 +1114,94 @@ pub fn restore_and_send_ctrl_v(target_hwnd: Option<HWND>) {
     }
 }
 
+unsafe fn show_pinboard_context_menu(
+    hwnd: HWND,
+    client_x: i32,
+    client_y: i32,
+    col_id: String,
+    ctx: &PanelContext,
+) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let (can_left, can_right) = ctx
+        .controller
+        .lock()
+        .ok()
+        .map(|c| {
+            let pos = c
+                .collections
+                .iter()
+                .position(|col| col.collection.id == col_id);
+            let len = c.collections.len();
+            match pos {
+                Some(i) => (i > 0, i + 1 < len),
+                None => (false, false),
+            }
+        })
+        .unwrap_or((false, false));
+
+    if let Ok(mut slot) = ctx.context_menu_pinboard_id.lock() {
+        *slot = Some(col_id);
+    }
+
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_PINBOARD_RENAME,
+        w!("Rename Pinboard..."),
+    );
+
+    if let Ok(color_menu) = CreatePopupMenu() {
+        for (i, (name, _)) in PINBOARD_COLOR_PRESETS.iter().enumerate() {
+            let wide = HSTRING::from(*name);
+            let _ = AppendMenuW(color_menu, MF_STRING, CMD_PINBOARD_COLOR_BASE + i, &wide);
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, color_menu.0 as usize, w!("Color"));
+    }
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(
+        menu,
+        if can_left {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        CMD_PINBOARD_MOVE_LEFT,
+        w!("Move Left"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        if can_right {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        CMD_PINBOARD_MOVE_RIGHT,
+        w!("Move Right"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PINBOARD_DELETE, w!("Delete Pinboard"));
+
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+}
+
 unsafe fn show_card_context_menu(
     hwnd: HWND,
     client_x: i32,
@@ -604,7 +1213,7 @@ unsafe fn show_card_context_menu(
         return;
     };
 
-    let (is_pinned, has_text, collections) = ctx
+    let (is_pinned, has_text, in_queue, collections) = ctx
         .controller
         .lock()
         .ok()
@@ -612,17 +1221,23 @@ unsafe fn show_card_context_menu(
             let clip_info = c
                 .visible_clips
                 .get(clip_idx)
-                .map(|s| (s.clip.pinned, s.clip.text_content.is_some()))
-                .unwrap_or((false, false));
+                .map(|s| {
+                    (
+                        s.clip.pinned,
+                        s.clip.text_content.is_some(),
+                        c.queue_position(&s.clip.id).is_some(),
+                    )
+                })
+                .unwrap_or((false, false, false));
             let cols: Vec<(String, String)> = c
                 .collections
                 .iter()
                 .take(CMD_CARD_ADD_COLLECTION_MAX - CMD_CARD_ADD_COLLECTION_BASE)
                 .map(|col| (col.collection.id.clone(), col.collection.name.clone()))
                 .collect();
-            (clip_info.0, clip_info.1, cols)
+            (clip_info.0, clip_info.1, clip_info.2, cols)
         })
-        .unwrap_or((false, false, Vec::new()));
+        .unwrap_or((false, false, false, Vec::new()));
 
     if let Ok(mut slot) = ctx.context_menu_clip_index.lock() {
         *slot = Some(clip_idx);
@@ -644,6 +1259,16 @@ unsafe fn show_card_context_menu(
         MF_STRING,
         CMD_CARD_PASTE_PLAIN,
         w!("Paste as Plain Text\tShift+Enter"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_CARD_TOGGLE_QUEUE,
+        if in_queue {
+            w!("Remove from Paste Queue\tCtrl+Shift+Q")
+        } else {
+            w!("Add to Paste Queue\tCtrl+Shift+Q")
+        },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
@@ -670,7 +1295,23 @@ unsafe fn show_card_context_menu(
         let _ = AppendMenuW(menu, MF_POPUP, col_menu.0 as usize, w!("Add to collection"));
     }
 
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CARD_VIEW, w!("View\tSpace"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CARD_VIEW, w!("Quick Look\tSpace"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_CARD_DETAIL,
+        w!("Inspect Details\tCtrl+I"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        if has_text {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        CMD_CARD_EDIT,
+        w!("Edit Text\tCtrl+E"),
+    );
     let _ = AppendMenuW(
         menu,
         MF_STRING,
@@ -746,9 +1387,7 @@ unsafe fn show_card_context_menu(
     let _ = DestroyMenu(menu);
 }
 
-/// Pastes clip at `slot` immediately via `AppController::paste_clip_by_index`,
-/// hiding the panel (when unpinned) and restoring foreground focus before the
-/// backend synthesizes `Ctrl+V`.
+/// Pastes clip at `slot` immediately via `AppController::paste_clip_by_index`.
 unsafe fn perform_paste_index(hwnd: HWND, ctx: &PanelContext, slot: usize, shift_held: bool) {
     let (can_paste, should_hide) = ctx
         .controller
@@ -766,7 +1405,7 @@ unsafe fn perform_paste_index(hwnd: HWND, ctx: &PanelContext, slot: usize, shift
     }
 
     if should_hide {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        hide_panel_hwnd(hwnd, ctx);
     }
     if let Some(prev) = ctx.prev_foreground.lock().ok().and_then(|g| *g) {
         if !prev.0.is_null() {
@@ -777,7 +1416,9 @@ unsafe fn perform_paste_index(hwnd: HWND, ctx: &PanelContext, slot: usize, shift
     if let Ok(mut ctrl) = ctx.controller.lock() {
         let _ = ctrl.paste_clip_by_index(slot, shift_held, ctx.clipboard.as_ref());
     }
-    let _ = InvalidateRect(hwnd, None, false);
+    if !should_hide {
+        trigger_panel_celebration(hwnd, ctx, Some(slot), Some("Pasted".to_string()));
+    }
 }
 
 unsafe fn perform_paste(hwnd: HWND, ctx: &PanelContext, shift_held: bool) {
@@ -785,18 +1426,75 @@ unsafe fn perform_paste(hwnd: HWND, ctx: &PanelContext, shift_held: bool) {
     perform_paste_index(hwnd, ctx, idx, shift_held);
 }
 
-unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
-    if let Ok(mut ctrl) = ctx.controller.lock() {
-        ctrl.search_expanded = true;
+unsafe fn perform_paste_next_queue(hwnd: HWND, ctx: &PanelContext, shift_held: bool) {
+    let (has_queue, should_hide) = ctx
+        .controller
+        .lock()
+        .map(|c| (!c.paste_queue.is_empty(), c.should_hide_after_paste()))
+        .unwrap_or((false, true));
+    if !has_queue {
+        return;
     }
-    apply_dock_layout_hwnd(hwnd, ctx);
+    if should_hide {
+        hide_panel_hwnd(hwnd, ctx);
+    }
+    if let Some(prev) = ctx.prev_foreground.lock().ok().and_then(|g| *g) {
+        if !prev.0.is_null() {
+            let _ = SetForegroundWindow(prev);
+        }
+    }
+    if let Ok(mut ctrl) = ctx.controller.lock() {
+        let _ = ctrl.paste_next_in_queue(shift_held, ctx.clipboard.as_ref());
+    }
+    if !should_hide {
+        trigger_panel_celebration(hwnd, ctx, None, None);
+    }
+}
+
+unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
+    let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
+        ctrl.search_expanded = true;
+        ctrl.reduce_motion
+    } else {
+        false
+    };
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.set_search_expanded(true, reduce_motion);
+    }
     if let Ok(guard) = ctx.search_edit.lock() {
         if let Some(edit) = *guard {
             let _ = ShowWindow(edit, SW_SHOW);
             let _ = SetFocus(edit);
         }
     }
-    let _ = InvalidateRect(hwnd, None, false);
+    wake_anim_timer(hwnd, ctx);
+}
+
+unsafe fn collapse_search(hwnd: HWND, ctx: &PanelContext, clear_text: bool) {
+    if clear_text {
+        if let Ok(guard) = ctx.search_edit.lock() {
+            if let Some(edit) = *guard {
+                let _ = SetWindowTextW(edit, w!(""));
+            }
+        }
+    }
+    let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
+        if clear_text && !ctrl.search_query.is_empty() {
+            let _ = ctrl.set_search_query(String::new());
+        }
+        ctrl.search_expanded = false;
+        ctrl.reduce_motion
+    } else {
+        false
+    };
+    if let Ok(mut r) = ctx.renderer.lock() {
+        if clear_text {
+            r.reset_scroll(reduce_motion);
+        }
+        r.set_search_expanded(false, reduce_motion);
+    }
+    let _ = SetFocus(hwnd);
+    wake_anim_timer(hwnd, ctx);
 }
 
 unsafe extern "system" fn panel_wnd_proc(
@@ -805,20 +1503,15 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+    if msg == WM_NCCREATE {
         let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
         if !cs.is_null() {
-            SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                (*cs).lpCreateParams as isize,
-            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let ctx_ptr = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA)
-        as *const PanelContext;
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PanelContext;
     if ctx_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -833,9 +1526,118 @@ unsafe extern "system" fn panel_wnd_proc(
             apply_dock_layout_hwnd(hwnd, ctx);
             LRESULT(0)
         }
+        WM_GLAZE_EDIT_ACTION => {
+            match wparam.0 {
+                EDIT_ACTION_SEARCH_ESCAPE => {
+                    let has_query = ctx
+                        .controller
+                        .lock()
+                        .map(|c| !c.search_query.is_empty())
+                        .unwrap_or(false);
+                    if has_query {
+                        if let Ok(guard) = ctx.search_edit.lock() {
+                            if let Some(edit) = *guard {
+                                let _ = SetWindowTextW(edit, w!(""));
+                            }
+                        }
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.set_search_query(String::new());
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        collapse_search(hwnd, ctx, false);
+                    }
+                }
+                EDIT_ACTION_SEARCH_ENTER => {
+                    let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    perform_paste(hwnd, ctx, shift_down);
+                }
+                EDIT_ACTION_INLINE_SAVE => save_inline_edit(hwnd, ctx),
+                EDIT_ACTION_INLINE_CANCEL => cancel_inline_edit(hwnd, ctx),
+                EDIT_ACTION_RENAME_SAVE => save_pinboard_rename(hwnd, ctx),
+                EDIT_ACTION_RENAME_CANCEL => cancel_pinboard_rename(hwnd, ctx),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                let now = Instant::now();
+                let dt = if let Ok(mut last) = ctx.last_anim_tick.lock() {
+                    let prev = last.replace(now).unwrap_or(now);
+                    now.saturating_duration_since(prev)
+                        .as_secs_f32()
+                        .clamp(0.001, 0.033)
+                } else {
+                    0.008
+                };
+
+                let (reduce_motion, search_expanded, always_show) = ctx
+                    .controller
+                    .lock()
+                    .map(|c| {
+                        (
+                            c.reduce_motion,
+                            c.search_expanded,
+                            c.settings.always_show_shortcuts,
+                        )
+                    })
+                    .unwrap_or((false, false, false));
+
+                let ctrl_now = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+
+                let outcome = ctx
+                    .renderer
+                    .lock()
+                    .map(|mut r| {
+                        r.set_ctrl_held(ctrl_now);
+                        r.tick_animations(dt, reduce_motion, search_expanded, always_show)
+                    })
+                    .unwrap_or_default();
+
+                if outcome.toast_finished {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.toast_message = None;
+                    }
+                }
+                if outcome.search_animating {
+                    sync_search_edit_hwnd(ctx);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+
+                if !outcome.still_active {
+                    stop_anim_timer(hwnd, ctx);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let is_light = ctx.edit_bg_is_light.load(Ordering::Relaxed);
+            let (bg_rgb, fg_rgb) = if is_light {
+                (COLORREF(0x00F2EFEA), COLORREF(0x001E1E24))
+            } else {
+                (COLORREF(0x0026201C), COLORREF(0x00F5F2EE))
+            };
+            SetTextColor(hdc, fg_rgb);
+            SetBkColor(hdc, bg_rgb);
+            if let Ok(mut slot) = ctx.edit_bg_brush.lock() {
+                if let Some(old) = slot.take() {
+                    let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+                }
+                let brush = CreateSolidBrush(bg_rgb);
+                *slot = Some(brush.0 as isize);
+                return LRESULT(brush.0 as isize);
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
-            // Auto-hide on outside click unless panel_pinned is true.
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                if let Ok(mut r) = ctx.renderer.lock() {
+                    if r.set_ctrl_held(false) {
+                        wake_anim_timer(hwnd, ctx);
+                    }
+                }
                 let should_hide = ctx
                     .controller
                     .lock()
@@ -849,32 +1651,12 @@ unsafe extern "system" fn panel_wnd_proc(
                     })
                     .unwrap_or(false);
                 if should_hide {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    hide_panel_hwnd(hwnd, ctx);
                 }
             }
             LRESULT(0)
         }
         WM_SIZE => {
-            let width = (lparam.0 & 0xFFFF) as i32;
-            let edge = ctx
-                .controller
-                .lock()
-                .map(|c| c.settings.panel_edge)
-                .unwrap_or_default();
-            if let Ok(guard) = ctx.search_edit.lock() {
-                if let Some(edit) = *guard {
-                    let top = PanelRenderer::chrome_height_for_edge(edge) as i32;
-                    let _ = SetWindowPos(
-                        edit,
-                        None,
-                        STRIP_PADDING_X as i32,
-                        top,
-                        (width - 2 * STRIP_PADDING_X as i32).max(120),
-                        26,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -914,16 +1696,16 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let edge = ctx
+            let reduce_motion = ctx
                 .controller
                 .lock()
-                .map(|c| c.settings.panel_edge)
-                .unwrap_or_default();
+                .map(|c| c.reduce_motion)
+                .unwrap_or(false);
             let scroll_delta = -(f32::from(wheel_delta) / 120.0) * 96.0;
             if let Ok(mut renderer) = ctx.renderer.lock() {
-                renderer.scroll_by(edge, scroll_delta);
+                renderer.scroll_by(scroll_delta, reduce_motion);
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            wake_anim_timer(hwnd, ctx);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -948,12 +1730,16 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(action) = chrome_hit {
                 match action {
                     ChromeAction::SelectTab(tab) => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
                             let _ = ctrl.set_tab(tab);
-                        }
+                            ctrl.reduce_motion
+                        } else {
+                            false
+                        };
                         if let Ok(mut renderer) = ctx.renderer.lock() {
-                            renderer.reset_scroll();
+                            renderer.reset_scroll(reduce_motion);
                         }
+                        wake_anim_timer(hwnd, ctx);
                     }
                     ChromeAction::NewPinboard => {
                         if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -961,21 +1747,21 @@ unsafe extern "system" fn panel_wnd_proc(
                         }
                     }
                     ChromeAction::ToggleSearch => {
-                        let expanded = if let Ok(mut ctrl) = ctx.controller.lock() {
-                            ctrl.search_expanded = !ctrl.search_expanded;
-                            ctrl.search_expanded
+                        let currently_expanded = ctx
+                            .controller
+                            .lock()
+                            .map(|c| c.search_expanded)
+                            .unwrap_or(false);
+                        if currently_expanded {
+                            collapse_search(hwnd, ctx, false);
                         } else {
-                            false
-                        };
-                        apply_dock_layout_hwnd(hwnd, ctx);
-                        if let Ok(guard) = ctx.search_edit.lock() {
-                            if let Some(edit) = *guard {
-                                let _ = ShowWindow(edit, if expanded { SW_SHOW } else { SW_HIDE });
-                                if expanded {
-                                    let _ = SetFocus(edit);
-                                }
-                            }
+                            expand_and_focus_search(hwnd, ctx);
                         }
+                        return LRESULT(0);
+                    }
+                    ChromeAction::ClearSearch => {
+                        collapse_search(hwnd, ctx, true);
+                        return LRESULT(0);
                     }
                     ChromeAction::CycleFilter => {
                         if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -991,6 +1777,7 @@ unsafe extern "system" fn panel_wnd_proc(
                                 "Panel unpinned".to_string()
                             });
                         }
+                        trigger_panel_celebration(hwnd, ctx, None, None);
                     }
                     ChromeAction::CycleDockEdge => {
                         if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -998,6 +1785,7 @@ unsafe extern "system" fn panel_wnd_proc(
                             ctrl.toast_message = Some(format!("Docked: {}", next.display_name()));
                         }
                         apply_dock_layout_hwnd(hwnd, ctx);
+                        trigger_panel_celebration(hwnd, ctx, None, None);
                     }
                     ChromeAction::ToggleFrameMode => {
                         if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -1018,6 +1806,7 @@ unsafe extern "system" fn panel_wnd_proc(
                             ));
                         }
                         apply_dock_layout_hwnd(hwnd, ctx);
+                        trigger_panel_celebration(hwnd, ctx, None, None);
                     }
                     ChromeAction::OpenSettings => {
                         let _ = ctx.settings_host.open(
@@ -1025,6 +1814,38 @@ unsafe extern "system" fn panel_wnd_proc(
                             hwnd,
                             ctx.system_dark.load(Ordering::Relaxed),
                         );
+                    }
+                    ChromeAction::PasteNextQueue => {
+                        let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        perform_paste_next_queue(hwnd, ctx, shift_down);
+                        return LRESULT(0);
+                    }
+                    ChromeAction::ClearQueue => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.clear_paste_queue();
+                        }
+                        trigger_panel_celebration(hwnd, ctx, None, None);
+                    }
+                    ChromeAction::SaveInlineEdit => {
+                        save_inline_edit(hwnd, ctx);
+                        return LRESULT(0);
+                    }
+                    ChromeAction::CancelInlineEdit => {
+                        cancel_inline_edit(hwnd, ctx);
+                        return LRESULT(0);
+                    }
+                    ChromeAction::CloseDetail => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.detail_clip_id = None;
+                        }
+                    }
+                    ChromeAction::SavePinboardRename => {
+                        save_pinboard_rename(hwnd, ctx);
+                        return LRESULT(0);
+                    }
+                    ChromeAction::CancelPinboardRename => {
+                        cancel_pinboard_rename(hwnd, ctx);
+                        return LRESULT(0);
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1055,13 +1876,25 @@ unsafe extern "system" fn panel_wnd_proc(
                         ctrl.selected_index = idx;
                     }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                ensure_selected_visible_and_wake(hwnd, ctx);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16;
+
+            // Right-clicking a Pinboard tab in chrome bar opens Pinboard Rename/Color/Reorder menu
+            let chrome_hit = ctx
+                .renderer
+                .lock()
+                .ok()
+                .and_then(|r| r.hit_test_chrome(f32::from(x), f32::from(y)));
+            if let Some(ChromeAction::SelectTab(ActiveTab::Collection(col_id))) = chrome_hit {
+                show_pinboard_context_menu(hwnd, i32::from(x), i32::from(y), col_id, ctx);
+                return LRESULT(0);
+            }
+
             let card_hit = ctx
                 .renderer
                 .lock()
@@ -1084,145 +1917,223 @@ unsafe extern "system" fn panel_wnd_proc(
             if control_id == SEARCH_EDIT_ID && notify_code == EN_CHANGE {
                 if let Ok(guard) = ctx.search_edit.lock() {
                     if let Some(edit) = *guard {
-                        let len = GetWindowTextLengthW(edit);
-                        let mut buf = vec![0u16; (len as usize) + 1];
-                        let copied = GetWindowTextW(edit, &mut buf);
-                        let query = String::from_utf16_lossy(&buf[..copied as usize]);
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let query = read_window_text(edit);
+                        let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
                             let _ = ctrl.set_search_query(query);
-                        }
+                            ctrl.reduce_motion
+                        } else {
+                            false
+                        };
                         if let Ok(mut renderer) = ctx.renderer.lock() {
-                            renderer.reset_scroll();
+                            renderer.reset_scroll(reduce_motion);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
-            } else {
-                let target_idx = ctx
-                    .context_menu_clip_index
+                return LRESULT(0);
+            }
+
+            // Pinboard chrome tab context menu commands
+            if control_id == CMD_PINBOARD_RENAME {
+                let col_id = ctx
+                    .context_menu_pinboard_id
                     .lock()
                     .ok()
-                    .and_then(|g| *g)
-                    .unwrap_or_else(|| {
-                        ctx.controller.lock().map(|c| c.selected_index).unwrap_or(0)
-                    });
+                    .and_then(|g| g.clone());
+                if let Some(id) = col_id {
+                    open_pinboard_rename(hwnd, ctx, id);
+                }
+                return LRESULT(0);
+            }
+            if control_id == CMD_PINBOARD_MOVE_LEFT || control_id == CMD_PINBOARD_MOVE_RIGHT {
+                let delta = if control_id == CMD_PINBOARD_MOVE_LEFT {
+                    -1
+                } else {
+                    1
+                };
+                let col_id = ctx
+                    .context_menu_pinboard_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+                    let _ = ctrl.reorder_collection(&id, delta);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if control_id == CMD_PINBOARD_DELETE {
+                let col_id = ctx
+                    .context_menu_pinboard_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+                    let _ = ctrl.delete_collection(&id);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if (CMD_PINBOARD_COLOR_BASE..CMD_PINBOARD_COLOR_BASE + PINBOARD_COLOR_PRESETS.len())
+                .contains(&control_id)
+            {
+                let color_idx = control_id - CMD_PINBOARD_COLOR_BASE;
+                let hex = PINBOARD_COLOR_PRESETS[color_idx].1;
+                let col_id = ctx
+                    .context_menu_pinboard_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+                    let _ = ctrl.set_collection_style(&id, Some(hex), None);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
 
-                if (CMD_CARD_ADD_COLLECTION_BASE..CMD_CARD_ADD_COLLECTION_MAX).contains(&control_id)
-                {
-                    let col_offset = control_id - CMD_CARD_ADD_COLLECTION_BASE;
-                    let col_id = ctx
-                        .context_menu_collections
-                        .lock()
-                        .ok()
-                        .and_then(|cols| cols.get(col_offset).cloned());
-                    if let Some(id) = col_id {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.add_clip_by_index_to_collection(target_idx, &id);
+            let target_idx = ctx
+                .context_menu_clip_index
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or_else(|| ctx.controller.lock().map(|c| c.selected_index).unwrap_or(0));
+
+            if (CMD_CARD_ADD_COLLECTION_BASE..CMD_CARD_ADD_COLLECTION_MAX).contains(&control_id) {
+                let col_offset = control_id - CMD_CARD_ADD_COLLECTION_BASE;
+                let col_id = ctx
+                    .context_menu_collections
+                    .lock()
+                    .ok()
+                    .and_then(|cols| cols.get(col_offset).cloned());
+                if let Some(id) = col_id {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.add_clip_by_index_to_collection(target_idx, &id);
+                    }
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                return LRESULT(0);
+            }
+
+            match control_id {
+                CMD_CARD_COPY => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.copy_clip_by_index(target_idx, false, ctx.clipboard.as_ref());
+                    }
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_COPY_PLAIN => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.copy_clip_by_index(target_idx, true, ctx.clipboard.as_ref());
+                    }
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_PASTE => {
+                    perform_paste_index(hwnd, ctx, target_idx, false);
+                }
+                CMD_CARD_PASTE_PLAIN => {
+                    perform_paste_index(hwnd, ctx, target_idx, true);
+                }
+                CMD_CARD_TOGGLE_QUEUE => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.toggle_queue_clip_by_index(target_idx);
+                    }
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_NEW_PINBOARD_AND_ADD => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        if let Ok(col_id) = ctrl.create_quick_pinboard() {
+                            let _ = ctrl.add_clip_by_index_to_collection(target_idx, &col_id);
+                        }
+                    }
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_VIEW => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        if target_idx < ctrl.visible_clips.len() {
+                            ctrl.selected_index = target_idx;
+                            ctrl.quick_look_open = true;
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
-                    return LRESULT(0);
                 }
-
-                match control_id {
-                    CMD_CARD_COPY => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ =
-                                ctrl.copy_clip_by_index(target_idx, false, ctx.clipboard.as_ref());
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                CMD_CARD_DETAIL => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.open_detail_by_index(target_idx);
                     }
-                    CMD_CARD_COPY_PLAIN => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ =
-                                ctrl.copy_clip_by_index(target_idx, true, ctx.clipboard.as_ref());
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                CMD_CARD_EDIT => {
+                    open_inline_edit_for_index(hwnd, ctx, target_idx);
+                }
+                CMD_CARD_TOGGLE_PIN => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.toggle_pin_by_index(target_idx);
                     }
-                    CMD_CARD_PASTE => {
-                        perform_paste_index(hwnd, ctx, target_idx, false);
-                        return LRESULT(0);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_TRANSFORM_STRIP_URL => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.apply_transform_by_index(
+                            target_idx,
+                            TextTransform::StripTrackingUrl,
+                            ctx.clipboard.as_ref(),
+                        );
                     }
-                    CMD_CARD_PASTE_PLAIN => {
-                        perform_paste_index(hwnd, ctx, target_idx, true);
-                        return LRESULT(0);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_TRANSFORM_TRIM => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.apply_transform_by_index(
+                            target_idx,
+                            TextTransform::TrimWhitespace,
+                            ctx.clipboard.as_ref(),
+                        );
                     }
-                    CMD_CARD_NEW_PINBOARD_AND_ADD => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            if let Ok(col_id) = ctrl.create_quick_pinboard() {
-                                let _ = ctrl.add_clip_by_index_to_collection(target_idx, &col_id);
-                            }
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_TRANSFORM_UPPER => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.apply_transform_by_index(
+                            target_idx,
+                            TextTransform::Uppercase,
+                            ctx.clipboard.as_ref(),
+                        );
                     }
-                    CMD_CARD_VIEW => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            if target_idx < ctrl.visible_clips.len() {
-                                ctrl.selected_index = target_idx;
-                                ctrl.quick_look_open = true;
-                            }
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_TRANSFORM_LOWER => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.apply_transform_by_index(
+                            target_idx,
+                            TextTransform::Lowercase,
+                            ctx.clipboard.as_ref(),
+                        );
                     }
-                    CMD_CARD_TOGGLE_PIN => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.toggle_pin_by_index(target_idx);
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_SAVE_VAULT => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.save_clip_to_vault(target_idx);
                     }
-                    CMD_CARD_TRANSFORM_STRIP_URL => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.apply_transform_by_index(
-                                target_idx,
-                                TextTransform::StripTrackingUrl,
-                                ctx.clipboard.as_ref(),
-                            );
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    trigger_panel_celebration(hwnd, ctx, Some(target_idx), None);
+                }
+                CMD_CARD_DELETE => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.delete_clip_by_index(target_idx);
                     }
-                    CMD_CARD_TRANSFORM_TRIM => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.apply_transform_by_index(
-                                target_idx,
-                                TextTransform::TrimWhitespace,
-                                ctx.clipboard.as_ref(),
-                            );
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                    trigger_panel_celebration(hwnd, ctx, None, None);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            let vk = wparam.0 as u16;
+            if vk == VK_CONTROL.0 {
+                if let Ok(mut r) = ctx.renderer.lock() {
+                    if r.set_ctrl_held(false) {
+                        wake_anim_timer(hwnd, ctx);
                     }
-                    CMD_CARD_TRANSFORM_UPPER => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.apply_transform_by_index(
-                                target_idx,
-                                TextTransform::Uppercase,
-                                ctx.clipboard.as_ref(),
-                            );
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    CMD_CARD_TRANSFORM_LOWER => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.apply_transform_by_index(
-                                target_idx,
-                                TextTransform::Lowercase,
-                                ctx.clipboard.as_ref(),
-                            );
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    CMD_CARD_SAVE_VAULT => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.save_clip_to_vault(target_idx);
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    CMD_CARD_DELETE => {
-                        if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.delete_clip_by_index(target_idx);
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    _ => {}
                 }
             }
             LRESULT(0)
@@ -1231,6 +2142,18 @@ unsafe extern "system" fn panel_wnd_proc(
             let vk = wparam.0 as u16;
             let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+            // Track Ctrl press for staggered Ctrl+1..Ctrl+9 badge reveal
+            if vk == VK_CONTROL.0 || ctrl_down {
+                if let Ok(mut r) = ctx.renderer.lock() {
+                    if r.set_ctrl_held(true) {
+                        wake_anim_timer(hwnd, ctx);
+                    }
+                }
+                if vk == VK_CONTROL.0 {
+                    return LRESULT(0);
+                }
+            }
 
             if ctrl_down && vk == VK_OEM_COMMA.0 {
                 let _ = ctx.settings_host.open(
@@ -1241,9 +2164,47 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Ctrl+F expands & focuses native Win32 EDIT search box immediately.
+            // Ctrl+F expands & focuses Morphing Search Capsule immediately.
             if ctrl_down && vk == b'F' as u16 {
                 expand_and_focus_search(hwnd, ctx);
+                return LRESULT(0);
+            }
+
+            // Ctrl+I opens/toggles Detail Inspector.
+            if ctrl_down && vk == b'I' as u16 {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    if ctrl.detail_clip_id.is_some() {
+                        ctrl.detail_clip_id = None;
+                    } else {
+                        let idx = ctrl.selected_index;
+                        let _ = ctrl.open_detail_by_index(idx);
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            // Ctrl+E opens Inline Text Editor.
+            if ctrl_down && vk == b'E' as u16 {
+                let idx = ctx.controller.lock().map(|c| c.selected_index).unwrap_or(0);
+                open_inline_edit_for_index(hwnd, ctx, idx);
+                return LRESULT(0);
+            }
+
+            // Ctrl+Shift+Q toggles selected clip in Paste Queue; Ctrl+Q pastes next in queue.
+            if ctrl_down && vk == b'Q' as u16 {
+                if shift_down {
+                    let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let i = ctrl.selected_index;
+                        let _ = ctrl.toggle_queue_clip_by_index(i);
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    trigger_panel_celebration(hwnd, ctx, idx, None);
+                } else {
+                    perform_paste_next_queue(hwnd, ctx, false);
+                }
                 return LRESULT(0);
             }
 
@@ -1260,65 +2221,98 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Ctrl+C / Ctrl+Shift+C copies selected clip without closing panel.
+            // Ctrl+C / Ctrl+Shift+C copies selected clip without closing panel + celebration!
             if ctrl_down && vk == b'C' as u16 {
-                if let Ok(mut ctrl) = ctx.controller.lock() {
-                    let idx = ctrl.selected_index;
-                    let _ = ctrl.copy_clip_by_index(idx, shift_down, ctx.clipboard.as_ref());
-                }
-                let _ = InvalidateRect(hwnd, None, false);
+                let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
+                    let i = ctrl.selected_index;
+                    let _ = ctrl.copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref());
+                    Some(i)
+                } else {
+                    None
+                };
+                trigger_panel_celebration(hwnd, ctx, idx, None);
                 return LRESULT(0);
             }
 
             // Tab / Shift+Tab / Ctrl+[ / Ctrl+] cycles tabs.
             if vk == VK_TAB.0 || (ctrl_down && (vk == VK_OEM_4.0 || vk == VK_OEM_6.0)) {
                 let go_prev = (vk == VK_TAB.0 && shift_down) || (ctrl_down && vk == VK_OEM_4.0);
-                if let Ok(mut ctrl) = ctx.controller.lock() {
+                let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
                     if go_prev {
                         let _ = ctrl.cycle_tab_prev();
                     } else {
                         let _ = ctrl.cycle_tab_next();
                     }
-                }
+                    ctrl.reduce_motion
+                } else {
+                    false
+                };
                 if let Ok(mut renderer) = ctx.renderer.lock() {
-                    renderer.reset_scroll();
+                    renderer.reset_scroll(reduce_motion);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                wake_anim_timer(hwnd, ctx);
                 return LRESULT(0);
             }
+
+            let mut needs_scroll_sync = false;
+            let mut celebrate_card: Option<Option<usize>> = None;
 
             if let Ok(mut ctrl) = ctx.controller.lock() {
                 if vk == VK_HOME.0 {
                     ctrl.select_first();
+                    let rm = ctrl.reduce_motion;
                     if let Ok(mut renderer) = ctx.renderer.lock() {
-                        renderer.reset_scroll();
+                        renderer.reset_scroll(rm);
                     }
+                    wake_anim_timer(hwnd, ctx);
                 } else if vk == VK_LEFT.0 || vk == VK_UP.0 {
                     ctrl.select_prev();
+                    needs_scroll_sync = true;
                 } else if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
                     ctrl.select_next();
+                    needs_scroll_sync = true;
                 } else if vk == VK_SPACE.0 {
                     ctrl.toggle_quick_look();
                 } else if vk == VK_ESCAPE.0 {
+                    let rename_open = ctx
+                        .renderer
+                        .lock()
+                        .map(|r| r.pinboard_rename_id.is_some())
+                        .unwrap_or(false);
+                    if rename_open {
+                        drop(ctrl);
+                        cancel_pinboard_rename(hwnd, ctx);
+                        return LRESULT(0);
+                    }
                     let was_search_expanded = ctrl.search_expanded;
+                    let was_edit_open = ctrl.edit_clip_id.is_some();
                     let _ = ctrl.handle_escape();
+                    let rm = ctrl.reduce_motion;
+                    if was_edit_open && ctrl.edit_clip_id.is_none() {
+                        hide_overlay_edits(ctx);
+                    }
                     if was_search_expanded && !ctrl.search_expanded {
-                        if let Ok(guard) = ctx.search_edit.lock() {
-                            if let Some(edit) = *guard {
-                                let _ = ShowWindow(edit, SW_HIDE);
-                            }
+                        if let Ok(mut r) = ctx.renderer.lock() {
+                            r.set_search_expanded(false, rm);
                         }
+                        wake_anim_timer(hwnd, ctx);
                     }
                     if !ctrl.panel_visible {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        drop(ctrl);
+                        hide_panel_hwnd(hwnd, ctx);
+                        return LRESULT(0);
                     }
                 } else if vk == VK_DELETE.0 || vk == VK_BACK.0 {
                     let _ = ctrl.delete_selected();
+                    celebrate_card = Some(None);
                 } else if ctrl_down && vk == b'L' as u16 {
                     if shift_down || ctrl.active_tab == ActiveTab::Vault {
                         ctrl.lock_vault();
+                        celebrate_card = Some(None);
                     } else {
+                        let idx = ctrl.selected_index;
                         let _ = ctrl.toggle_pin();
+                        celebrate_card = Some(Some(idx));
                     }
                 } else if ctrl_down && vk == b'P' as u16 {
                     let pinned = ctrl.toggle_panel_pinned();
@@ -1327,20 +2321,41 @@ unsafe extern "system" fn panel_wnd_proc(
                     } else {
                         "Panel unpinned".to_string()
                     });
+                    celebrate_card = Some(None);
                 } else if ctrl_down && vk == b'Z' as u16 {
                     let _ = ctrl.undo_delete();
+                    celebrate_card = Some(None);
                 } else if ctrl_down && vk == b'U' as u16 {
-                    let _ = ctrl.strip_selected_url();
+                    let idx = ctrl.selected_index;
+                    if ctrl.strip_selected_url().ok().flatten().is_some() {
+                        celebrate_card = Some(Some(idx));
+                    }
                 } else if ctrl_down && vk == b'S' as u16 {
-                    let _ = ctrl.save_ephemeral_secret_to_vault();
+                    if ctrl
+                        .save_ephemeral_secret_to_vault()
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        celebrate_card = Some(None);
+                    }
                 } else if ctrl_down && vk == b'0' as u16 {
                     let _ = ctrl.select_collection_index(0);
+                    let rm = ctrl.reduce_motion;
                     if let Ok(mut renderer) = ctx.renderer.lock() {
-                        renderer.reset_scroll();
+                        renderer.reset_scroll(rm);
                     }
+                    wake_anim_timer(hwnd, ctx);
                 }
             }
-            let _ = InvalidateRect(hwnd, None, false);
+
+            if needs_scroll_sync {
+                ensure_selected_visible_and_wake(hwnd, ctx);
+            } else if let Some(card_idx) = celebrate_card {
+                trigger_panel_celebration(hwnd, ctx, card_idx, None);
+            } else {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1358,10 +2373,20 @@ unsafe extern "system" fn panel_wnd_proc(
                     ctx.dwm_acrylic_active.load(Ordering::Relaxed),
                 );
             }
+            sync_search_edit_hwnd(ctx);
+            sync_overlay_edits_hwnd(ctx);
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY => {
+            stop_anim_timer(hwnd, ctx);
+            if let Ok(mut slot) = ctx.edit_bg_brush.lock() {
+                if let Some(old) = slot.take() {
+                    let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+                }
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

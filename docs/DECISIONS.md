@@ -1,6 +1,6 @@
 # GlazeClip Architectural Decision Records (ADRs)
 
-This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`), v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`), and v0.3 "Oyenza Craft × PastePal Flow" (`ADR-019`–`ADR-024`). All ADRs are accepted and binding across all crates in the workspace.
+This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`), v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`), v0.3 "Oyenza Craft × PastePal Flow" (`ADR-019`–`ADR-024`), and v0.4 "Kinetic Prism" (`ADR-025`–`ADR-031`). All ADRs are accepted and binding across all crates in the workspace.
 
 ---
 
@@ -360,3 +360,98 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - **Generous Hit Areas:** Interactive toolbar icons, sidebar rows, switches, card action triggers, and menu rows maintain comfortable, non-cramped pointer targets with consistent concentric spacing.
 - **Consequences:**
   - Every orientation, density, and theme ships with coherent visual craft and accessible ergonomics rather than brittle single-layout assumptions.
+
+---
+
+## ADR-025: Unified On-Demand 120Hz Spring Driver & Reduce Motion Opacity Preservation
+
+- **Status:** accepted (2026-11-29)
+- **Context:** v0.3 drove panel slide-in via a standalone `60 Hz` (`16 ms`) cubic-eased `NSTimer` (`SLIDE_TIMER`) that restarted from zero on rapid toggles, teleported closed on `hide_panel()`, ignored `glaze-core::spring::SpringState`, and dropped all visual fade feedback under macOS Reduce Motion. Adding kinetic scroll physics, search capsule morphing, modifier badge cascades, and copy celebrations would fragment timers and violate the zero-idle budget unless consolidated into one shared spring driver.
+- **Decision:** Unify all panel motion onto a single on-demand **120 Hz** (`~8.33 ms` tick interval on macOS / `8 ms` active sleep in Windows `ParkedFrameClock`) spring driver backed by pure-Rust `glaze-core::spring::SpringState`:
+  - **Interruptible Enter / Exit:** `panel_progress` runs at `SpringConfig::STANDARD` (`160 ms`) on enter and an asymmetric, snappier `SpringConfig::SNAPPY` (`120 ms`) on exit; mid-flight toggles flip `target` while carrying current position and velocity with zero jump.
+  - **Zero-Idle Auto-Park:** Every tick measures real elapsed `dt` clamped to `0.001..=0.033 s`. The instant every active spring reports settled (`moving == false`), the driver invalidates/parks itself completely at **0% idle CPU** (ADR-003).
+  - **Reduce Motion Opacity Preservation:** When `Reduce Motion` is enabled, drop spatial translation, scale, stagger, and shimmer motion while preserving gentle `120 ms` opacity fades so state transitions remain comprehensible without triggering vestibular discomfort.
+- **Consequences:**
+  - Silky ProMotion 120 Hz spring physics across every interaction with zero background wakeups at rest.
+  - Rapid keyboard toggling feels continuous and physical rather than jarring or restarted.
+
+---
+
+## ADR-026: Bounded Rubber-Band Scroller, Capsule Scrollbar & Dynamic Edge Scroll Fades
+
+- **Status:** accepted (2026-11-29)
+- **Context:** In v0.3, `scrollWheel:` clamped only at `0.0` with no upper `max_scroll` bound, allowing users to scroll endlessly past the last clip card into blank glass, while keyboard arrow auto-scroll teleported `SCROLL_OFFSET` instantaneously with no scroll-position or overflow cues.
+- **Decision:** Introduce pure-Rust `ScrollPhysics` in `glaze-core::spring` as the single source of truth for horizontal (`Bottom`/`Top`) and vertical (`Left`/`Right`) strip scrolling:
+  - **Exact Bounds & `0.35×` Rubber-Band Overscroll:** Recompute exact `max_scroll = (content_len - viewport_len).max(0.0)`. Deltas pushing beyond `0.0` or `max_scroll` are attenuated by `0.35×` (capped at `±72 pt`) and spring back cleanly on scroll release via `SpringConfig::STANDARD` (`160 ms`) without oscillation.
+  - **Smooth Arrow Auto-Scroll:** `ensure_visible()` updates `target` smoothly within `[0.0, max_scroll]` rather than teleporting `offset` (snapping cleanly under Reduce Motion).
+  - **Capsule Scrollbar & Dynamic Edge Fades:** Render a floating `4 pt` rounded capsule thumb (`thumb_fraction()`) whenever `content > viewport` and `28 pt` leading/trailing gradient fade scrims dynamically driven by `can_scroll_start()` (`offset > 2.0`) and `can_scroll_end()` (`offset < max_scroll - 2.0`).
+- **Consequences:**
+  - Users can never scroll past the end of the strip, always see whether more clips exist off-screen, and experience responsive native macOS-grade scroll physics on both trackpad and keyboard.
+
+---
+
+## ADR-027: Morphing Frosted Search Capsule (`⌘F` / `🔍`)
+
+- **Status:** accepted (2026-11-29)
+- **Context:** A standard bezeled AppKit `NSTextField` popping into existence at a fixed rect clashes with GlazeClip's borderless Liquid Glass chrome bar, lacks spatial continuity with the `🔍` trigger, and gives no inline match count or one-click clear control.
+- **Decision:** Replace the bezeled search input with a **Morphing Frosted Search Capsule** (`SearchCapsule`) anchored right-to-left from the `🔍` toolbar button:
+  - **Borderless Native Input:** Configure `NSTextField` with `setBezeled(false)`, `setBordered(false)`, `setDrawsBackground(false)`, and `NSFocusRingType::None` inside a custom Core Graphics frosted capsule (`height = 28 pt`, `radius = 14 pt`, specular focus ring).
+  - **Trigger-Anchored Spring Morph:** Expand smoothly from `28 pt → 248 pt` over a `180 ms` critically damped spring anchored to the `🔍` icon's right edge while focusing immediately on `⌘F` so zero leading keystrokes are lost.
+  - **Inline Match-Count Pill & Clear `×`:** Display a leading `14×14` `GlazeIcon::Search` glyph, a live tabular-numeral match-count pill when a query is active, and a circular `×` (`GlazeIcon::Close`) clear button that resets search and collapses the capsule cleanly.
+- **Consequences:**
+  - Search feels organically anchored to the Liquid Glass chrome bar while preserving instant zero-latency FTS5 typing and the existing `Esc` cascade.
+
+---
+
+## ADR-028: 1:1 Clean App-Icon-Only Card Header & Dynamic `⌘` Modifier Shortcut Reveal
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Displaying source app icon, source app text name, permanent blue `⌘1`–`⌘9` badges, and timestamps simultaneously crowded compact clip card headers and duplicated identity already conveyed by the OS app icon.
+- **Decision:** Streamline every card header and make quick-paste shortcut badges dynamically modifier-driven (`ModifierReveal`):
+  - **1:1 Clean App-Icon-Only Header:** Render only the `18×18` source app icon (or `ClipKind` vector fallback) on the left and the tabular relative timestamp (+ optional `PinFill` lock icon) on the right, removing redundant app-name text from the header.
+  - **Dynamic `⌘` Modifier Reveal:** Extend the local AppKit event monitor to `NSEventMask::KeyDown | NSEventMask::FlagsChanged`. Holding `⌘` while the panel is visible reveals `⌘1`–`⌘9` pill badges across cards `0..9` using `SpringConfig::SNAPPY` (`120 ms`), `scale(0.90 → 1.0)`, and a `15 ms` per-card stagger (never blocking instant `⌘1`–`⌘9` execution); releasing `⌘` dismisses all badges together in `120 ms`.
+  - **Opt-In Persistence:** Expose `always_show_shortcut_badges: bool` (default `false`) in `AppSettings` and `Advanced settings` for users who prefer permanently visible slot numbers. Under Reduce Motion, preserve a `120 ms` opacity fade with zero scale or stagger.
+- **Consequences:**
+  - Cards breathe with higher content-to-chrome ratio at rest while `⌘1`–`⌘9` affordances surface crisply on demand the instant the user reaches for `⌘`.
+
+---
+
+## ADR-029: Tactile Joyful Copy/Paste Celebration & Native Trackpad Haptics
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Copying (`⌘C`), transforming, or pasting a clip in pinned mode previously flashed a static text toast with no card press physics, no visual confirmation on the card itself, and no tactile haptic feedback.
+- **Decision:** Implement a non-blocking, Reduce-Motion-gated **Joyful Feedback** sequence (`JoyfulFeedback`) for explicit copy, paste, and transform confirmations:
+  - **Tactile Card Compression:** Compress the acted card to `scale(0.975)` (`100 ms` down / `140 ms` rebound) via the unified 120 Hz spring driver.
+  - **Clipped Prism Shimmer Sweep:** Sweep a subtle `260 ms` diagonal specular highlight strictly clipped to the card's `14 pt` rounded corners (`ease-out`), never delaying unpinned Direct Auto-Paste.
+  - **Morphing Checkmark Liquid Glass Toast:** Spring in a frosted pill toast (`scale(0.92 → 1.0)`, `160 ms` enter / `1.4 s` hold / `120 ms` exit) featuring a leading `#30D158` emerald checkmark badge (`GlazeIcon::Check`).
+  - **Native Trackpad Haptics:** Trigger macOS `NSHapticFeedbackManager::defaultPerformer()` (`Generic`, `Now`) on copy/paste/transform confirmation (never on hover or arrow navigation).
+  - **Reduce Motion Gating:** Disable card scale and shimmer sweep while retaining the `120 ms` opacity-only Checkmark toast and subtle haptic confirmation.
+- **Consequences:**
+  - Every copy and paste feels crisp, physical, and unmistakably confirmed without sacrificing speed or accessibility.
+
+---
+
+## ADR-030: Privacy-Guarded Rich Link OpenGraph Previews
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Link clips previously displayed only a bare domain and raw URL string, making it difficult to distinguish saved articles, docs, or repositories visually. However, fetching link previews naively leaks private intranet URLs, Tailscale services, or auth tokens over the network and violates GlazeClip's zero-bloat stack if done with heavy HTTP crates.
+- **Decision:** Add opt-in/privacy-guarded OpenGraph metadata enrichment (`glaze-core::link_preview`) powered strictly by OS-native HTTPS (`NSURLSession` / WinRT `HttpClient`, zero `reqwest`/`rustls` per ADR-003):
+  - **Strict Public-HTTPS Allowlist (`is_safe_public_preview_url`):** Allow ONLY `https://` URLs with public hosts. Automatically reject `http://`, `localhost`, `*.local`, RFC1918/loopback/link-local/CGNAT-Tailscale IPv4 (`127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`), IPv6 loopback/ULA/link-local (`::1`, `fc00::/7`, `fe80::/10`), URLs containing `@` userinfo, and URLs whose query parameters contain auth/secret keys (`token`, `code`, `password`, `secret`, `key`, `auth`, `session`, `sig`, `jwt`, `api_key`, `access_token`).
+  - **Pure-Rust HTML `<head>` Parser & Local Cache:** Parse `og:title`, `og:description`, `og:image`, and `<link rel="icon">` in `glaze-core::link_preview::parse_html_metadata`, store `link_title`, `link_description`, and `favicon_path` on `clips` in `history.db` (via idempotent `ALTER TABLE` migration), and cache fetched OG thumbnails/favicons locally in `BlobStore` for offline rendering.
+  - **User Control:** Controlled by a toggle in `Advanced settings` so privacy-strict users can disable all link preview fetches completely.
+- **Consequences:**
+  - Public links render with rich titles, descriptions, favicons, and preview banners offline after initial fetch while private, local, Tailscale, and authenticated URLs are never contacted.
+
+---
+
+## ADR-031: Power Workflow Suite — Pinboard Management, Clip Detail Inspector (`⌘I`), Quick Inline Edit (`⌘E`), & Sequential Paste Queue (`⌘⇧Q`)
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Users organizing long-lived snippets and performing multi-field data entry need richer collection customization, full clip inspection, in-place text edits without round-tripping through an external editor, and FIFO multi-clip pasting.
+- **Decision:** Deliver a four-part native Power Workflow Suite across `glaze-storage`, `AppController`, and native UI panels:
+  1. **Full Pinboard Management:** Support renaming, choosing custom accent color and `GlazeIcon`, and reordering Pinboards via `HistoryStore::update_collection()` with LWW sync compatibility and right-click/Settings editors.
+  2. **Clip Detail Inspector (`⌘I` / `Ctrl+I`):** Open a non-blocking detail inspector overlay showing full clip text/code/image/OG metadata, source app, timestamps, byte/character counts, collection memberships, and quick transforms.
+  3. **Quick Inline Text Edit (`⌘E` / `Ctrl+E`):** Edit text/code/link clips directly in place and persist via `HistoryStore::update_clip_content()`, recomputing SHA-256 hash, preview, byte size, and FTS5 index atomically.
+  4. **Sequential Paste Queue (`⌘⇧Q` / `Ctrl+Shift+Q`):** Add an ordered FIFO `PasteQueue` mode where users enqueue multiple clips (`1`, `2`, `3`… numbered queue badges on cards) and each paste pops and Direct Auto-Pastes the next clip in order until the queue drains.
+- **Consequences:**
+  - GlazeClip graduates from a fast history shelf into a complete daily power-user clipboard workbench while staying 100% native Rust under the `< 10 MB` binary ceiling.

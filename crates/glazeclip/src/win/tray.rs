@@ -3,6 +3,7 @@
 //! (`WTSRegisterSessionNotification` / `WM_WTSSESSION_CHANGE`).
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -26,18 +27,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, IDI_APPLICATION,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_RBUTTONUP,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA,
+    IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE,
+    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
 };
 
 use crate::controller::AppController;
+use crate::link_fetcher::LinkPreviewFetcher;
 use crate::win::panel::PanelWindow;
 
 /// Global hotkey ID for `Ctrl+Shift+V`.
 const HOTKEY_TOGGLE_PANEL: i32 = 1;
+
+/// On-demand 250ms Win32 timer ID for polling in-flight link preview fetches (`KillTimer` when idle).
+const LINK_POLL_TIMER_ID: usize = 9201;
 
 /// Custom tray callback message.
 const WM_TRAY_ICON: u32 = WM_APP + 10;
@@ -66,6 +71,8 @@ pub struct TrayContext {
     pub controller: Arc<Mutex<AppController>>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub panel: Rc<PanelWindow>,
+    pub link_fetcher: Rc<LinkPreviewFetcher>,
+    pub link_poll_ticks_remaining: AtomicU32,
 }
 
 /// Hidden Win32 tray/message window managing hotkey, clipboard listener, and session lock.
@@ -82,11 +89,14 @@ impl TrayWindow {
         controller: Arc<Mutex<AppController>>,
         clipboard: Arc<dyn ClipboardBackend>,
         panel: Rc<PanelWindow>,
+        link_fetcher: Rc<LinkPreviewFetcher>,
     ) -> Result<Self, String> {
         let mut context = Box::new(TrayContext {
             controller,
             clipboard,
             panel,
+            link_fetcher,
+            link_poll_ticks_remaining: AtomicU32::new(0),
         });
 
         unsafe {
@@ -165,6 +175,7 @@ impl TrayWindow {
 impl Drop for TrayWindow {
     fn drop(&mut self) {
         unsafe {
+            let _ = KillTimer(self.hwnd, LINK_POLL_TIMER_ID);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
             let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = remove_clipboard_format_listener(self.hwnd);
@@ -362,10 +373,56 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_CLIPBOARDUPDATE => {
             if let Some(payload) = ctx.clipboard.read_current() {
-                if let Ok(mut ctrl) = ctx.controller.lock() {
+                let jobs = if let Ok(mut ctrl) = ctx.controller.lock() {
                     let _ = ctrl.ingest_clipboard_payload(&payload, Instant::now());
+                    ctrl.drain_pending_link_jobs()
+                } else {
+                    Vec::new()
+                };
+                if !jobs.is_empty() {
+                    ctx.link_fetcher.enqueue_all(jobs);
+                    let prev = ctx.link_poll_ticks_remaining.swap(48, Ordering::Relaxed);
+                    if prev == 0 {
+                        let _ = SetTimer(hwnd, LINK_POLL_TIMER_ID, 250, None);
+                    }
                 }
                 ctx.panel.request_repaint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == LINK_POLL_TIMER_ID {
+                let mut applied_any = false;
+                while let Some(res) = ctx.link_fetcher.poll_result() {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        if ctrl.apply_link_preview_result(res).unwrap_or(false) {
+                            applied_any = true;
+                        }
+                    }
+                }
+                if applied_any {
+                    ctx.panel.request_repaint();
+                }
+
+                // Also flush any pending link jobs queued outside WM_CLIPBOARDUPDATE
+                let extra_jobs = ctx
+                    .controller
+                    .lock()
+                    .map(|mut c| c.drain_pending_link_jobs())
+                    .unwrap_or_default();
+                if !extra_jobs.is_empty() {
+                    ctx.link_fetcher.enqueue_all(extra_jobs);
+                    ctx.link_poll_ticks_remaining.store(48, Ordering::Relaxed);
+                } else {
+                    let rem = ctx.link_poll_ticks_remaining.load(Ordering::Relaxed);
+                    if rem <= 1 {
+                        ctx.link_poll_ticks_remaining.store(0, Ordering::Relaxed);
+                        let _ = KillTimer(hwnd, LINK_POLL_TIMER_ID);
+                    } else {
+                        ctx.link_poll_ticks_remaining
+                            .store(rem - 1, Ordering::Relaxed);
+                    }
+                }
             }
             LRESULT(0)
         }

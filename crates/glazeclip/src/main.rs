@@ -1,6 +1,7 @@
 //! GlazeClip native desktop clipboard manager binary entry point.
 
 pub mod controller;
+pub mod link_fetcher;
 pub mod self_test;
 pub mod settings;
 

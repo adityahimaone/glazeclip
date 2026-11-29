@@ -10,6 +10,7 @@ use glaze_clipboard::{
 use glaze_core::classify::classify_payload;
 use glaze_core::glass::{accent_for_kind, GlassTokens};
 use glaze_core::hash::sha256_hex;
+use glaze_core::link_preview::is_safe_public_preview_url;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, Collection, RawClipboardPayload, Rgba};
 use glaze_core::secret_guard::{guard_secret, EphemeralSecret};
 use glaze_core::theme::{
@@ -29,6 +30,7 @@ use glaze_sync::{DeviceIdentity, PairingOffer};
 use glaze_updater::UpdateScheduler;
 use zeroize::Zeroizing;
 
+use crate::link_fetcher::{LinkFetchJob, LinkFetchResult};
 use crate::settings::{AppSettings, SettingsSection};
 
 /// Active tab in the GlazeClip panel.
@@ -93,6 +95,10 @@ pub struct AppController {
     pub quick_look_open: bool,
     pub launch_at_login: bool,
     pub toast_message: Option<String>,
+    pub paste_queue: Vec<String>,
+    pub detail_clip_id: Option<String>,
+    pub edit_clip_id: Option<String>,
+    pub pending_link_jobs: Vec<LinkFetchJob>,
     next_seq: u64,
 }
 
@@ -159,6 +165,10 @@ impl AppController {
             quick_look_open: false,
             launch_at_login,
             toast_message: None,
+            paste_queue: Vec::new(),
+            detail_clip_id: None,
+            edit_clip_id: None,
+            pending_link_jobs: Vec::new(),
             next_seq: 1,
         };
         controller.refresh_visible_clips()?;
@@ -303,6 +313,20 @@ impl AppController {
             .history
             .upsert_clip(&stored)
             .map_err(|e| format!("failed to upsert clip: {e}"))?;
+        if classified.kind == ClipKind::Link && self.settings.fetch_link_previews {
+            if let Some(ref raw_url) = stored.clip.text_content {
+                let trimmed_url = raw_url.trim();
+                if is_safe_public_preview_url(trimmed_url)
+                    && !self.pending_link_jobs.iter().any(|j| j.clip_id == final_id)
+                {
+                    self.pending_link_jobs.push(LinkFetchJob {
+                        clip_id: final_id.clone(),
+                        content_hash: stored.clip.content_hash.clone(),
+                        url: trimmed_url.to_string(),
+                    });
+                }
+            }
+        }
         let _ = self.history.prune_unpinned(self.settings.max_history_clips);
         self.refresh_visible_clips()?;
         Ok(IngestOutcome::Stored(final_id))
@@ -455,6 +479,13 @@ impl AppController {
             .delete_clip(&clip_id, Self::now_ms(), &self.device_id)
             .map_err(|e| format!("delete_clip failed: {e}"))?;
         if deleted {
+            self.paste_queue.retain(|id| id != &clip_id);
+            if self.detail_clip_id.as_deref() == Some(clip_id.as_str()) {
+                self.detail_clip_id = None;
+            }
+            if self.edit_clip_id.as_deref() == Some(clip_id.as_str()) {
+                self.edit_clip_id = None;
+            }
             self.toast_message = Some("Clip deleted (⌘Z to Undo)".to_string());
             self.refresh_visible_clips()?;
         }
@@ -975,12 +1006,18 @@ impl AppController {
         self.panel_visible = !self.panel_visible;
         if !self.panel_visible {
             self.quick_look_open = false;
+            self.detail_clip_id = None;
+            self.edit_clip_id = None;
         }
     }
 
-    /// Esc cascade: close Quick Look -> clear search query -> collapse search -> hide panel.
+    /// Esc cascade: close Edit -> close Detail -> close Quick Look -> clear search query -> collapse search -> hide panel.
     pub fn handle_escape(&mut self) -> Result<(), String> {
-        if self.quick_look_open {
+        if self.edit_clip_id.is_some() {
+            self.edit_clip_id = None;
+        } else if self.detail_clip_id.is_some() {
+            self.detail_clip_id = None;
+        } else if self.quick_look_open {
             self.quick_look_open = false;
         } else if !self.search_query.is_empty() {
             self.set_search_query(String::new())?;
@@ -1102,6 +1139,21 @@ impl AppController {
         let _ = self.save_settings();
     }
 
+    pub fn set_always_show_shortcuts(&mut self, val: bool) {
+        self.settings.always_show_shortcuts = val;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_fetch_link_previews(&mut self, val: bool) {
+        self.settings.fetch_link_previews = val;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_haptics_enabled(&mut self, val: bool) {
+        self.settings.haptics_enabled = val;
+        let _ = self.save_settings();
+    }
+
     /// Cycles the active clip kind filter:
     /// `None -> Text -> Link -> Image -> Code -> Color -> File -> None`.
     pub fn cycle_kind_filter(&mut self) -> Option<ClipKind> {
@@ -1144,6 +1196,284 @@ impl AppController {
             self.refresh_visible_clips()?;
         }
         Ok(deleted)
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.4 Pinboard Management, Detail/Inline Edit, Paste Queue, Link Previews
+    // -------------------------------------------------------------------------
+
+    /// Renames an active collection (pinboard) and refreshes visible tabs.
+    pub fn rename_collection(&mut self, id: &str, new_name: &str) -> Result<bool, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Some(existing) = self
+            .collections
+            .iter()
+            .find(|c| c.collection.id == id)
+            .map(|c| c.collection.clone())
+        else {
+            return Ok(false);
+        };
+        let updated = self
+            .history
+            .update_collection(
+                id,
+                trimmed,
+                existing.color_hex.as_deref(),
+                existing.icon.as_deref(),
+                existing.sort_order,
+                Self::now_ms(),
+                &self.device_id,
+            )
+            .map_err(|e| format!("update_collection failed: {e}"))?;
+        if updated {
+            self.toast_message = Some(format!("Renamed pinboard to {trimmed}"));
+            self.refresh_visible_clips()?;
+        }
+        Ok(updated)
+    }
+
+    /// Updates a pinboard's accent color hex and/or icon (passing `None` preserves existing value).
+    pub fn set_collection_style(
+        &mut self,
+        id: &str,
+        color_hex: Option<&str>,
+        icon: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(existing) = self
+            .collections
+            .iter()
+            .find(|c| c.collection.id == id)
+            .map(|c| c.collection.clone())
+        else {
+            return Ok(false);
+        };
+        let next_color = color_hex.or(existing.color_hex.as_deref());
+        let next_icon = icon.or(existing.icon.as_deref());
+        let updated = self
+            .history
+            .update_collection(
+                id,
+                &existing.name,
+                next_color,
+                next_icon,
+                existing.sort_order,
+                Self::now_ms(),
+                &self.device_id,
+            )
+            .map_err(|e| format!("update_collection failed: {e}"))?;
+        if updated {
+            self.refresh_visible_clips()?;
+        }
+        Ok(updated)
+    }
+
+    /// Moves a pinboard by `delta` positions (e.g. `-1` left/up, `+1` right/down), cleanly swapping
+    /// `sort_order` with its neighbor and persisting normalized order.
+    pub fn reorder_collection(&mut self, id: &str, delta: i32) -> Result<bool, String> {
+        if delta == 0 || self.collections.len() < 2 {
+            return Ok(false);
+        }
+        let Some(idx) = self.collections.iter().position(|c| c.collection.id == id) else {
+            return Ok(false);
+        };
+        let max_idx = (self.collections.len() - 1) as isize;
+        let target_idx = (idx as isize + delta as isize).clamp(0, max_idx) as usize;
+        if target_idx == idx {
+            return Ok(false);
+        }
+
+        let mut reordered = self.collections.clone();
+        let moved = reordered.remove(idx);
+        reordered.insert(target_idx, moved);
+
+        let now_ms = Self::now_ms();
+        let mut changed = false;
+        for (new_sort, item) in reordered.iter().enumerate() {
+            let sort_i32 = new_sort as i32;
+            if item.collection.sort_order != sort_i32 {
+                let ok = self
+                    .history
+                    .update_collection(
+                        &item.collection.id,
+                        &item.collection.name,
+                        item.collection.color_hex.as_deref(),
+                        item.collection.icon.as_deref(),
+                        sort_i32,
+                        now_ms,
+                        &self.device_id,
+                    )
+                    .map_err(|e| format!("reorder_collection update failed: {e}"))?;
+                changed |= ok;
+            }
+        }
+        if changed {
+            self.refresh_visible_clips()?;
+        }
+        Ok(changed)
+    }
+
+    /// Opens the Detail Inspector (`⌘I`) for the clip at `idx`.
+    pub fn open_detail_by_index(&mut self, idx: usize) -> Option<String> {
+        if self.active_tab == ActiveTab::Vault {
+            return None;
+        }
+        let clip_id = self.visible_clips.get(idx)?.clip.id.clone();
+        self.selected_index = idx;
+        self.detail_clip_id = Some(clip_id.clone());
+        self.edit_clip_id = None;
+        Some(clip_id)
+    }
+
+    /// Opens the Quick Inline Text Editor (`⌘E`) for the text-editable clip at `idx`.
+    pub fn open_edit_by_index(&mut self, idx: usize) -> Option<String> {
+        if self.active_tab == ActiveTab::Vault {
+            return None;
+        }
+        let clip = self.visible_clips.get(idx)?;
+        clip.clip.text_content.as_ref()?;
+        let clip_id = clip.clip.id.clone();
+        self.selected_index = idx;
+        self.edit_clip_id = Some(clip_id.clone());
+        self.detail_clip_id = None;
+        Some(clip_id)
+    }
+
+    /// Saves inline edited text for `clip_id`, recomputing preview + SHA-256 hash and updating FTS5.
+    pub fn edit_clip_text(&mut self, clip_id: &str, new_text: &str) -> Result<bool, String> {
+        let new_preview: String = new_text.chars().take(240).collect();
+        let new_hash = sha256_hex(new_text.as_bytes());
+        let updated = self
+            .history
+            .update_clip_content(
+                clip_id,
+                new_text,
+                &new_preview,
+                &new_hash,
+                Self::now_ms(),
+                &self.device_id,
+            )
+            .map_err(|e| format!("update_clip_content failed: {e}"))?;
+        if updated {
+            if self.edit_clip_id.as_deref() == Some(clip_id) {
+                self.edit_clip_id = None;
+            }
+            self.toast_message = Some("Clip updated".to_string());
+            self.refresh_visible_clips()?;
+        }
+        Ok(updated)
+    }
+
+    /// Toggles membership of the clip at `idx` in the Sequential Paste Queue (`⌘⇧Q`).
+    ///
+    /// Adds the clip to the end of `paste_queue` and returns its 1-based queue position (`Some(pos)`),
+    /// or removes it if already queued and returns `None`.
+    pub fn toggle_queue_clip_by_index(&mut self, idx: usize) -> Option<usize> {
+        if self.active_tab == ActiveTab::Vault {
+            return None;
+        }
+        let clip_id = self.visible_clips.get(idx)?.clip.id.clone();
+        if let Some(pos) = self.paste_queue.iter().position(|id| id == &clip_id) {
+            self.paste_queue.remove(pos);
+            self.toast_message = Some("Removed from Paste Queue".to_string());
+            None
+        } else {
+            self.paste_queue.push(clip_id);
+            let one_based = self.paste_queue.len();
+            self.toast_message = Some(format!("Queued Q{one_based}"));
+            Some(one_based)
+        }
+    }
+
+    /// Returns the 1-based position of `clip_id` in `paste_queue` for `Q1`, `Q2`, `Q3` card badges.
+    pub fn queue_position(&self, clip_id: &str) -> Option<usize> {
+        self.paste_queue
+            .iter()
+            .position(|id| id == clip_id)
+            .map(|idx| idx + 1)
+    }
+
+    /// Pops the front clip ID from `paste_queue`, writes it to the clipboard with `SelfRecordGuard`,
+    /// and auto-pastes it when accessibility/direct-paste is available.
+    pub fn paste_next_in_queue(
+        &mut self,
+        shift_held: bool,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<Option<PasteOutcome>, String> {
+        while !self.paste_queue.is_empty() {
+            let next_id = self.paste_queue.remove(0);
+            let Some(clip) = self
+                .history
+                .get_clip(&next_id, false)
+                .map_err(|e| format!("get_clip failed: {e}"))?
+            else {
+                continue;
+            };
+
+            let plain_text = resolve_plain_text(self.always_plain_text, shift_held);
+            self.write_clip_to_clipboard(&clip, plain_text, backend)?;
+
+            if backend.can_direct_paste() {
+                backend
+                    .send_paste_shortcut()
+                    .map_err(|e| format!("direct paste failed: {e}"))?;
+                self.toast_message = Some(if self.paste_queue.is_empty() {
+                    "Paste Queue complete".to_string()
+                } else {
+                    format!("Pasted ({} left in queue)", self.paste_queue.len())
+                });
+                if self.should_hide_after_paste() {
+                    self.panel_visible = false;
+                }
+                return Ok(Some(PasteOutcome::DirectPasted {
+                    clip_id: clip.clip.id,
+                    plain_text,
+                }));
+            } else {
+                self.toast_message =
+                    Some("Copied! Grant Accessibility for Direct Paste".to_string());
+                if self.should_hide_after_paste() {
+                    self.panel_visible = false;
+                }
+                return Ok(Some(PasteOutcome::CopiedOnly {
+                    clip_id: clip.clip.id,
+                    plain_text,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Clears all queued clip IDs from the Sequential Paste Queue.
+    pub fn clear_paste_queue(&mut self) {
+        self.paste_queue.clear();
+        self.toast_message = Some("Paste Queue cleared".to_string());
+    }
+
+    /// Drains all queued background link-preview fetch jobs for handoff to `LinkPreviewFetcher`.
+    pub fn drain_pending_link_jobs(&mut self) -> Vec<LinkFetchJob> {
+        std::mem::take(&mut self.pending_link_jobs)
+    }
+
+    /// Persists completed link-preview metadata (`link_title`, `link_description`, OG thumbnail,
+    /// and favicon path) to `history.db` and refreshes `visible_clips`.
+    pub fn apply_link_preview_result(&mut self, res: LinkFetchResult) -> Result<bool, String> {
+        let updated = self
+            .history
+            .update_clip_link_metadata(
+                &res.clip_id,
+                res.title.as_deref(),
+                res.description.as_deref(),
+                res.og_thumb_path.as_deref(),
+                res.favicon_path.as_deref(),
+            )
+            .map_err(|e| format!("update_clip_link_metadata failed: {e}"))?;
+        if updated {
+            self.refresh_visible_clips()?;
+        }
+        Ok(updated)
     }
 
     /// Clears all unpinned clips not belonging to any collection.
@@ -1544,6 +1874,201 @@ mod tests {
         let count_before = ctrl.visible_clips.len();
         assert!(ctrl.delete_clip_by_index(0).unwrap());
         assert_eq!(ctrl.visible_clips.len(), count_before - 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v04_pinboards_detail_edit_paste_queue_link_previews_and_settings() {
+        let dir = temp_dir("v04_features");
+        {
+            let mut ctrl = AppController::open(&dir).unwrap();
+
+            // 1. Settings setters + persistence
+            assert!(!ctrl.settings.always_show_shortcuts);
+            assert!(ctrl.settings.fetch_link_previews);
+            assert!(ctrl.settings.haptics_enabled);
+            ctrl.set_always_show_shortcuts(true);
+            ctrl.set_haptics_enabled(false);
+
+            // 2. Pinboard rename, style, and reorder
+            let c1 = ctrl.create_collection("Alpha", Some("#06B6D4")).unwrap();
+            let c2 = ctrl.create_collection("Beta", Some("#8B5CF6")).unwrap();
+            let c3 = ctrl.create_collection("Gamma", Some("#10B981")).unwrap();
+            assert!(ctrl.rename_collection(&c2, "Design Tokens").unwrap());
+            assert_eq!(ctrl.collections[1].collection.name, "Design Tokens");
+            assert!(ctrl
+                .set_collection_style(&c2, Some("#F59E0B"), Some("sparkles"))
+                .unwrap());
+            assert_eq!(
+                ctrl.collections[1].collection.color_hex.as_deref(),
+                Some("#F59E0B")
+            );
+            assert_eq!(
+                ctrl.collections[1].collection.icon.as_deref(),
+                Some("sparkles")
+            );
+            // Move c3 left by 1 -> [c1, c3, c2]
+            assert!(ctrl.reorder_collection(&c3, -1).unwrap());
+            let ids: Vec<&str> = ctrl
+                .collections
+                .iter()
+                .map(|c| c.collection.id.as_str())
+                .collect();
+            assert_eq!(ids, vec![c1.as_str(), c3.as_str(), c2.as_str()]);
+            // Boundary no-op
+            assert!(!ctrl.reorder_collection(&c1, -1).unwrap());
+
+            // 3. Link preview queueing (safe HTTPS queued, localhost & auth-token rejected, toggle respected)
+            let now = Instant::now();
+            let safe_res = ctrl
+                .ingest_clipboard_payload(
+                    &RawClipboardPayload {
+                        plain_text: Some("https://glazeclip.dev/prism".to_string()),
+                        source_app: Some("Safari".to_string()),
+                        ..RawClipboardPayload::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            let safe_id = match safe_res {
+                IngestOutcome::Stored(id) => id,
+                other => panic!("expected Stored, got {other:?}"),
+            };
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ctrl.ingest_clipboard_payload(
+                &RawClipboardPayload {
+                    plain_text: Some("http://localhost:3000/secret".to_string()),
+                    source_app: Some("Safari".to_string()),
+                    ..RawClipboardPayload::default()
+                },
+                now,
+            )
+            .unwrap();
+            let jobs = ctrl.drain_pending_link_jobs();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].clip_id, safe_id);
+            assert_eq!(jobs[0].url, "https://glazeclip.dev/prism");
+            assert!(ctrl.drain_pending_link_jobs().is_empty());
+
+            // Apply link preview result
+            assert!(ctrl
+                .apply_link_preview_result(LinkFetchResult {
+                    clip_id: safe_id.clone(),
+                    title: Some("Kinetic Prism".to_string()),
+                    description: Some("Fluid clipboard craft".to_string()),
+                    og_thumb_path: Some("thumbs/prism_og.png".to_string()),
+                    favicon_path: Some("thumbs/prism_fav.png".to_string()),
+                })
+                .unwrap());
+            let enriched = ctrl.history.get_clip(&safe_id, false).unwrap().unwrap();
+            assert_eq!(enriched.link_title.as_deref(), Some("Kinetic Prism"));
+            assert_eq!(
+                enriched.link_description.as_deref(),
+                Some("Fluid clipboard craft")
+            );
+            assert_eq!(enriched.thumb_path.as_deref(), Some("thumbs/prism_og.png"));
+            assert_eq!(
+                enriched.favicon_path.as_deref(),
+                Some("thumbs/prism_fav.png")
+            );
+
+            // Disabling fetch_link_previews prevents queueing new jobs
+            ctrl.set_fetch_link_previews(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ctrl.ingest_clipboard_payload(
+                &RawClipboardPayload {
+                    plain_text: Some("https://rust-lang.org/".to_string()),
+                    source_app: Some("Safari".to_string()),
+                    ..RawClipboardPayload::default()
+                },
+                now,
+            )
+            .unwrap();
+            assert!(ctrl.drain_pending_link_jobs().is_empty());
+
+            // 4. Detail Inspector (⌘I) & Quick Inline Edit (⌘E) + FTS5 re-indexing
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let text_res = ctrl
+                .ingest_clipboard_payload(
+                    &RawClipboardPayload {
+                        plain_text: Some("initial draft xylophone".to_string()),
+                        source_app: Some("Notes".to_string()),
+                        ..RawClipboardPayload::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            let text_id = match text_res {
+                IngestOutcome::Stored(id) => id,
+                other => panic!("expected Stored, got {other:?}"),
+            };
+            assert_eq!(
+                ctrl.open_detail_by_index(0).as_deref(),
+                Some(text_id.as_str())
+            );
+            assert_eq!(ctrl.detail_clip_id.as_deref(), Some(text_id.as_str()));
+            assert_eq!(
+                ctrl.open_edit_by_index(0).as_deref(),
+                Some(text_id.as_str())
+            );
+            assert!(ctrl.detail_clip_id.is_none());
+            assert_eq!(ctrl.edit_clip_id.as_deref(), Some(text_id.as_str()));
+
+            assert!(ctrl
+                .edit_clip_text(&text_id, "polished prism sapphire")
+                .unwrap());
+            assert!(ctrl.edit_clip_id.is_none());
+            assert_eq!(ctrl.toast_message.as_deref(), Some("Clip updated"));
+            let hits_new = ctrl
+                .history
+                .search_clips("sapphire", &ClipFilter::default(), 10)
+                .unwrap();
+            assert_eq!(hits_new.len(), 1);
+            assert_eq!(hits_new[0].clip.id, text_id);
+            let hits_old = ctrl
+                .history
+                .search_clips("xylophone", &ClipFilter::default(), 10)
+                .unwrap();
+            assert!(hits_old.is_empty());
+
+            // 5. Sequential Paste Queue (⌘⇧Q)
+            let id_0 = ctrl.visible_clips[0].clip.id.clone();
+            let id_1 = ctrl.visible_clips[1].clip.id.clone();
+            assert_eq!(ctrl.toggle_queue_clip_by_index(1), Some(1));
+            assert_eq!(ctrl.toggle_queue_clip_by_index(0), Some(2));
+            assert_eq!(ctrl.queue_position(&id_1), Some(1));
+            assert_eq!(ctrl.queue_position(&id_0), Some(2));
+            // Toggling index 1 removes it and shifts index 0 up to Q1
+            assert_eq!(ctrl.toggle_queue_clip_by_index(1), None);
+            assert_eq!(ctrl.queue_position(&id_0), Some(1));
+            assert_eq!(ctrl.toggle_queue_clip_by_index(1), Some(2));
+
+            let backend = MockClipboardBackend::new();
+            let first_paste = ctrl.paste_next_in_queue(false, &backend).unwrap().unwrap();
+            assert!(matches!(
+                first_paste,
+                PasteOutcome::DirectPasted { ref clip_id, plain_text: false } if clip_id == &id_0
+            ));
+            let second_paste = ctrl.paste_next_in_queue(true, &backend).unwrap().unwrap();
+            assert!(matches!(
+                second_paste,
+                PasteOutcome::DirectPasted { ref clip_id, plain_text: true } if clip_id == &id_1
+            ));
+            assert_eq!(ctrl.paste_next_in_queue(false, &backend).unwrap(), None);
+            assert_eq!(backend.paste_count(), 2);
+
+            ctrl.toggle_queue_clip_by_index(0);
+            assert_eq!(ctrl.paste_queue.len(), 1);
+            ctrl.clear_paste_queue();
+            assert!(ctrl.paste_queue.is_empty());
+        }
+
+        // Verify v0.4 settings persisted across reopen
+        let reopened = AppController::open(&dir).unwrap();
+        assert!(reopened.settings.always_show_shortcuts);
+        assert!(!reopened.settings.fetch_link_previews);
+        assert!(!reopened.settings.haptics_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

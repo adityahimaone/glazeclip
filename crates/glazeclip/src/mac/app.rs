@@ -8,22 +8,28 @@ use std::time::Instant;
 
 use block2::RcBlock;
 use glaze_core::icons::GlazeIcon;
+use glaze_core::link_preview::is_safe_public_preview_url;
+use glaze_core::model::{ClipFilter, ClipKind};
 use glaze_core::theme::{GlazeTheme, PanelEdge};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
 use crate::controller::AppController;
+use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
+use crate::mac::detail_window::{handle_auxiliary_key_event, is_auxiliary_window_open};
+use crate::mac::http::MacHttpTransport;
 use crate::mac::icons::icon_template_nsimage;
 use crate::mac::panel::{
-    apply_theme_and_layout, handle_panel_key_event, hide_panel, install_controller,
-    install_panel_ui, is_panel_visible, refresh_strip, toggle_panel, with_controller,
+    apply_theme_and_layout, handle_panel_flags_changed, handle_panel_key_event, hide_panel,
+    install_controller, install_panel_ui, is_panel_visible, refresh_strip, toggle_panel,
+    with_controller,
 };
 use crate::mac::settings_window::{
     is_settings_window_open, open_settings_window, refresh_settings_window,
@@ -146,7 +152,7 @@ define_class!(
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
             with_controller(|ctrl| {
-                ctrl.toast_message = Some("GlazeClip v0.3.0 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.0 is up to date".to_string());
             });
             refresh_strip();
         }
@@ -390,14 +396,20 @@ fn register_global_hotkey() {
     }
 }
 
-/// Installs global click-outside dismissal (respecting `panel_pinned` and `SettingsWindow`)
-/// and local keyboard shortcut interception.
-fn install_event_monitors() -> (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) {
+/// Installs global click-outside dismissal (respecting `panel_pinned`, `SettingsWindow`,
+/// and auxiliary Detail/Edit/Rename windows), global `FlagsChanged` monitor for dynamic `⌘`
+/// badge reveal, and local `KeyDown | FlagsChanged` monitor.
+#[allow(clippy::type_complexity)]
+fn install_event_monitors() -> (
+    Option<Retained<AnyObject>>,
+    Option<Retained<AnyObject>>,
+    Option<Retained<AnyObject>>,
+) {
     let click_block = RcBlock::new(|_event: NonNull<NSEvent>| {
         if !is_panel_visible() {
             return;
         }
-        if is_settings_window_open() {
+        if is_settings_window_open() || is_auxiliary_window_open() {
             return;
         }
         let pinned = with_controller(|ctrl| ctrl.settings.panel_pinned).unwrap_or(false);
@@ -410,8 +422,24 @@ fn install_event_monitors() -> (Option<Retained<AnyObject>>, Option<Retained<Any
         &click_block,
     );
 
+    let global_flags_block = RcBlock::new(|event: NonNull<NSEvent>| {
+        let ev = unsafe { event.as_ref() };
+        handle_panel_flags_changed(ev);
+    });
+    let global_flags = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+        NSEventMask::FlagsChanged,
+        &global_flags_block,
+    );
+
     let key_block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
+        if ev.r#type() == NSEventType::FlagsChanged {
+            handle_panel_flags_changed(ev);
+            return event.as_ptr();
+        }
+        if handle_auxiliary_key_event(ev) {
+            return std::ptr::null_mut();
+        }
         if handle_panel_key_event(ev) {
             std::ptr::null_mut()
         } else {
@@ -419,15 +447,18 @@ fn install_event_monitors() -> (Option<Retained<AnyObject>>, Option<Retained<Any
         }
     });
     let local_key = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &key_block)
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::KeyDown | NSEventMask::FlagsChanged,
+            &key_block,
+        )
     };
 
-    (global_click, local_key)
+    (global_click, global_flags, local_key)
 }
 
-/// Starts a lightweight 0.5s timer that checks `NSPasteboard.changeCount`
-/// and runs idle Vault / Secret Guard timers.
-fn start_clipboard_timer() -> Retained<NSTimer> {
+/// Starts a lightweight 0.5s timer that checks `NSPasteboard.changeCount`,
+/// drains/applies background `LinkPreviewFetcher` jobs, and runs idle Vault / Secret Guard timers.
+fn start_clipboard_timer(fetcher: LinkPreviewFetcher) -> Retained<NSTimer> {
     let backend = glaze_clipboard::native_backend();
     LAST_CHANGE_TOKEN.set(backend.change_token());
 
@@ -443,6 +474,23 @@ fn start_clipboard_timer() -> Retained<NSTimer> {
                 with_controller(|ctrl| {
                     let _ = ctrl.ingest_clipboard_payload(&payload, now);
                 });
+                changed = true;
+            }
+        }
+
+        // Hand off newly queued public HTTPS links to the background LinkPreviewFetcher
+        let pending_jobs =
+            with_controller(|ctrl| ctrl.drain_pending_link_jobs()).unwrap_or_default();
+        for job in pending_jobs {
+            fetcher.enqueue(job);
+        }
+
+        // Apply any completed link preview metadata & refresh strip live
+        while let Some(res) = fetcher.poll_result() {
+            let applied =
+                with_controller(|ctrl| ctrl.apply_link_preview_result(res).unwrap_or(false))
+                    .unwrap_or(false);
+            if applied {
                 changed = true;
             }
         }
@@ -468,13 +516,48 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let dark_mode = controller.dark_mode_override.unwrap_or(true);
+    let thumbs_dir = controller.data_dir.join("thumbs");
+    let fetch_links_on_boot = controller.settings.fetch_link_previews;
+    let fetcher = LinkPreviewFetcher::new(Box::new(MacHttpTransport::new()), thumbs_dir);
+
     install_controller(controller);
+
+    // On startup, backfill up to 8 recent un-enriched public HTTPS link clips so existing links upgrade to rich cards
+    if fetch_links_on_boot {
+        let backfill: Vec<LinkFetchJob> = with_controller(|ctrl| {
+            let filter = ClipFilter {
+                kind: Some(ClipKind::Link),
+                ..ClipFilter::default()
+            };
+            ctrl.history
+                .search_clips("", &filter, 32)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.link_title.is_none() && c.thumb_path.is_none())
+                .filter_map(|c| {
+                    let url = c.clip.text_content?.trim().to_string();
+                    if is_safe_public_preview_url(&url) {
+                        Some(LinkFetchJob {
+                            clip_id: c.clip.id,
+                            content_hash: c.clip.content_hash,
+                            url,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+        fetcher.enqueue_all(backfill);
+    }
 
     let (_status_item, _menu_target) = build_status_item(mtm);
     install_panel_ui(mtm, dark_mode);
     register_global_hotkey();
-    let (_global_click, _local_key) = install_event_monitors();
-    let _poll_timer = start_clipboard_timer();
+    let (_global_click, _global_flags, _local_key) = install_event_monitors();
+    let _poll_timer = start_clipboard_timer(fetcher);
 
     app.run();
     Ok(())

@@ -138,6 +138,175 @@ pub unsafe fn draw_icon(
     }
 }
 
+/// Draws a crisp Direct2D vector `×` close glyph centered inside `rect` (24×24 viewbox coords).
+///
+/// # Safety
+/// Must be called inside an active `BeginDraw` / `EndDraw` pair on `target`.
+pub unsafe fn draw_close_x(
+    factory: &ID2D1Factory,
+    target: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let size = w.min(h);
+    if size <= 0.5 {
+        return;
+    }
+    let scale = size / VIEWBOX;
+    let ox = rect.left + (w - size) * 0.5;
+    let oy = rect.top + (h - size) * 0.5;
+    let stroke_width = (STROKE * scale).max(1.1);
+
+    let fallback_style;
+    let resolved_style = match stroke_style {
+        Some(s) => Some(s),
+        None => {
+            fallback_style = create_round_stroke_style(factory);
+            fallback_style.as_ref()
+        }
+    };
+
+    let map_pt = |x: f32, y: f32| D2D_POINT_2F {
+        x: ox + x * scale,
+        y: oy + y * scale,
+    };
+
+    for (p0, p1) in [((6.5, 6.5), (17.5, 17.5)), ((17.5, 6.5), (6.5, 17.5))] {
+        let Ok(geo) = factory.CreatePathGeometry() else {
+            continue;
+        };
+        let Ok(sink) = geo.Open() else {
+            continue;
+        };
+        sink.BeginFigure(map_pt(p0.0, p0.1), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLine(map_pt(p1.0, p1.1));
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        if sink.Close().is_ok() {
+            target.DrawGeometry(&geo, brush, stroke_width, resolved_style);
+        }
+    }
+}
+
+/// Draws a crisp Direct2D vector upward chevron (`^`) inside `rect` for reorder controls.
+///
+/// # Safety
+/// Must be called inside an active `BeginDraw` / `EndDraw` pair on `target`.
+pub unsafe fn draw_chevron_up(
+    factory: &ID2D1Factory,
+    target: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let size = w.min(h);
+    if size <= 0.5 {
+        return;
+    }
+    let scale = size / VIEWBOX;
+    let ox = rect.left + (w - size) * 0.5;
+    let oy = rect.top + (h - size) * 0.5;
+    let stroke_width = (STROKE * scale).max(1.1);
+
+    let fallback_style;
+    let resolved_style = match stroke_style {
+        Some(s) => Some(s),
+        None => {
+            fallback_style = create_round_stroke_style(factory);
+            fallback_style.as_ref()
+        }
+    };
+
+    let map_pt = |x: f32, y: f32| D2D_POINT_2F {
+        x: ox + x * scale,
+        y: oy + y * scale,
+    };
+
+    let Ok(geo) = factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    sink.BeginFigure(map_pt(6.0, 15.0), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddLine(map_pt(12.0, 9.0));
+    sink.AddLine(map_pt(18.0, 15.0));
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    if sink.Close().is_ok() {
+        target.DrawGeometry(&geo, brush, stroke_width, resolved_style);
+    }
+}
+
+/// Draws an animated `GlazeIcon::Check` path progressively from `progress = 0.0..=1.0`
+/// (matching `M5 12.5 L9.5 17 L19 7.5` in 24×24 viewbox coordinates).
+///
+/// # Safety
+/// Must be called inside an active `BeginDraw` / `EndDraw` pair on `target`.
+pub unsafe fn draw_checkmark_progress(
+    factory: &ID2D1Factory,
+    target: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    progress: f32,
+    brush: &ID2D1SolidColorBrush,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.02 {
+        return;
+    }
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let size = w.min(h);
+    if size <= 0.5 {
+        return;
+    }
+    let scale = size / VIEWBOX;
+    let ox = rect.left + (w - size) * 0.5;
+    let oy = rect.top + (h - size) * 0.5;
+    let stroke_width = (2.4 * scale).max(1.3);
+
+    let fallback_style;
+    let resolved_style = match stroke_style {
+        Some(s) => Some(s),
+        None => {
+            fallback_style = create_round_stroke_style(factory);
+            fallback_style.as_ref()
+        }
+    };
+
+    let map_pt = |x: f32, y: f32| D2D_POINT_2F {
+        x: ox + x * scale,
+        y: oy + y * scale,
+    };
+
+    // Segment 1: (5.0, 12.5) -> (9.5, 17.0), length ~6.36 (32% of total path)
+    // Segment 2: (9.5, 17.0) -> (19.0, 7.5), length ~13.44 (68% of total path)
+    const SPLIT: f32 = 0.32;
+    let Ok(geo) = factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    sink.BeginFigure(map_pt(5.0, 12.5), D2D1_FIGURE_BEGIN_HOLLOW);
+    if p <= SPLIT {
+        let t = p / SPLIT;
+        sink.AddLine(map_pt(5.0 + 4.5 * t, 12.5 + 4.5 * t));
+    } else {
+        sink.AddLine(map_pt(9.5, 17.0));
+        let t = ((p - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
+        sink.AddLine(map_pt(9.5 + 9.5 * t, 17.0 - 9.5 * t));
+    }
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    if sink.Close().is_ok() {
+        target.DrawGeometry(&geo, brush, stroke_width, resolved_style);
+    }
+}
+
 /// Builds a Direct2D [`ID2D1PathGeometry`] for a rectangle with per-corner rounding
 /// controlled by [`CornerMask`].
 ///

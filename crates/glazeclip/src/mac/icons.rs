@@ -30,6 +30,147 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// 8 curated Pinboard swatch colors (`(display_name, hex)`).
+pub const PINBOARD_COLOR_SWATCHES: [(&str, &str); 8] = [
+    ("Prism Cyan", "#06B6D4"),
+    ("Electric Blue", "#0A84FF"),
+    ("Indigo", "#6366F1"),
+    ("Prism Violet", "#8B5CF6"),
+    ("Emerald", "#10B981"),
+    ("Amber", "#F59E0B"),
+    ("Rose", "#F43F5E"),
+    ("Coral", "#FB7185"),
+];
+
+/// 8 selectable Pinboard vector icons (`(key, display_name, icon)`).
+pub const PINBOARD_ICON_CHOICES: [(&str, &str, GlazeIcon); 8] = [
+    ("folder", "Folder", GlazeIcon::Folder),
+    ("star", "Star", GlazeIcon::Star),
+    ("sparkles", "Sparkles", GlazeIcon::Sparkles),
+    ("code", "Code", GlazeIcon::Code),
+    ("link", "Link", GlazeIcon::Link),
+    ("image", "Image", GlazeIcon::Image),
+    ("palette", "Palette", GlazeIcon::Palette),
+    ("lock", "Lock", GlazeIcon::Lock),
+];
+
+/// Resolves a persisted pinboard icon key to a [`GlazeIcon`], defaulting to [`GlazeIcon::Folder`].
+pub fn pinboard_icon_from_name(name: Option<&str>) -> GlazeIcon {
+    match name {
+        Some(key) => PINBOARD_ICON_CHOICES
+            .iter()
+            .find(|(k, _, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, _, ic)| *ic)
+            .unwrap_or(GlazeIcon::Folder),
+        None => GlazeIcon::Folder,
+    }
+}
+
+/// Cycles to the next Pinboard swatch hex color after `current`.
+pub fn next_pinboard_color(current: Option<&str>) -> &'static str {
+    let idx = current
+        .and_then(|c| {
+            PINBOARD_COLOR_SWATCHES
+                .iter()
+                .position(|(_, hex)| hex.eq_ignore_ascii_case(c))
+        })
+        .map(|i| (i + 1) % PINBOARD_COLOR_SWATCHES.len())
+        .unwrap_or(0);
+    PINBOARD_COLOR_SWATCHES[idx].1
+}
+
+/// Draws a crisp vector close (`×`) glyph in 24×24 viewbox coordinates with round caps.
+pub fn draw_close_x_icon(ctx: &CGContext, rect: CGRect, rgba: (f64, f64, f64, f64)) {
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return;
+    }
+    let scale = rect.size.width.min(rect.size.height) / f64::from(VIEWBOX);
+    let draw_w = f64::from(VIEWBOX) * scale;
+    let draw_h = f64::from(VIEWBOX) * scale;
+    let ox = rect.origin.x + (rect.size.width - draw_w) * 0.5;
+    let oy = rect.origin.y + (rect.size.height - draw_h) * 0.5;
+
+    CGContext::save_g_state(Some(ctx));
+    CGContext::translate_ctm(Some(ctx), ox, oy);
+    CGContext::scale_ctm(Some(ctx), scale, scale);
+    CGContext::set_rgb_stroke_color(Some(ctx), rgba.0, rgba.1, rgba.2, rgba.3);
+    CGContext::set_line_width(Some(ctx), 2.1);
+    CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+    CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+
+    let path = CGMutablePath::new();
+    unsafe {
+        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 6.5, 6.5);
+        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), 17.5, 17.5);
+        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 17.5, 6.5);
+        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), 6.5, 17.5);
+    }
+    CGContext::begin_path(Some(ctx));
+    CGContext::add_path(Some(ctx), Some(&path));
+    CGContext::stroke_path(Some(ctx));
+    CGContext::restore_g_state(Some(ctx));
+}
+
+/// Draws an animated vector checkmark (`M5 12.5 L9.5 17 L19 7.5` in 24×24 space)
+/// progressively stroked according to `progress` in `0.0..=1.0`.
+pub fn draw_animated_checkmark(
+    ctx: &CGContext,
+    rect: CGRect,
+    progress: f64,
+    rgba: (f64, f64, f64, f64),
+) {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.01 || rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return;
+    }
+    let scale = rect.size.width.min(rect.size.height) / f64::from(VIEWBOX);
+    let draw_w = f64::from(VIEWBOX) * scale;
+    let draw_h = f64::from(VIEWBOX) * scale;
+    let ox = rect.origin.x + (rect.size.width - draw_w) * 0.5;
+    let oy = rect.origin.y + (rect.size.height - draw_h) * 0.5;
+
+    // Two segments: (5, 12.5) -> (9.5, 17.0) [len ~6.36] and (9.5, 17.0) -> (19.0, 7.5) [len ~13.44]
+    let len1 = ((9.5_f64 - 5.0).hypot(17.0 - 12.5)).max(0.001);
+    let len2 = ((19.0_f64 - 9.5).hypot(7.5 - 17.0)).max(0.001);
+    let total = len1 + len2;
+    let target = p * total;
+
+    CGContext::save_g_state(Some(ctx));
+    CGContext::translate_ctm(Some(ctx), ox, oy);
+    CGContext::scale_ctm(Some(ctx), scale, scale);
+    CGContext::set_rgb_stroke_color(Some(ctx), rgba.0, rgba.1, rgba.2, rgba.3);
+    CGContext::set_line_width(Some(ctx), 2.4);
+    CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+    CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+
+    let path = CGMutablePath::new();
+    unsafe {
+        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 5.0, 12.5);
+        if target <= len1 {
+            let t = target / len1;
+            CGMutablePath::add_line_to_point(
+                Some(&path),
+                std::ptr::null(),
+                5.0 + (9.5 - 5.0) * t,
+                12.5 + (17.0 - 12.5) * t,
+            );
+        } else {
+            CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), 9.5, 17.0);
+            let t = ((target - len1) / len2).clamp(0.0, 1.0);
+            CGMutablePath::add_line_to_point(
+                Some(&path),
+                std::ptr::null(),
+                9.5 + (19.0 - 9.5) * t,
+                17.0 + (7.5 - 17.0) * t,
+            );
+        }
+    }
+    CGContext::begin_path(Some(ctx));
+    CGContext::add_path(Some(ctx), Some(&path));
+    CGContext::stroke_path(Some(ctx));
+    CGContext::restore_g_state(Some(ctx));
+}
+
 /// Renders a [`GlazeIcon`] into `ctx` scaled cleanly inside `rect` using `rgba` (`0.0..=1.0`).
 ///
 /// Assumes a flipped (y-down) coordinate system (such as `CardStripView`, `GlazeSettingsView`,

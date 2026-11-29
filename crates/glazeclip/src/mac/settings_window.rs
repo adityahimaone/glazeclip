@@ -2,9 +2,14 @@
 //! allocated lazily on demand via `open_settings_window()` and completely released on close.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::time::Instant;
 
+use block2::RcBlock;
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::Rgba;
+use glaze_core::spring::{SpringConfig, SpringState};
 use glaze_core::theme::{
     AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, SettingsSurfaces, ShelfDensity,
     ThemePalette,
@@ -24,11 +29,13 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGMutablePath};
 use objc2_foundation::{
     NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSTimer,
 };
 
-use crate::mac::glass::system_is_dark;
-use crate::mac::icons::{draw_brand_icon, draw_icon};
-use crate::mac::panel::{apply_theme_and_layout, with_controller};
+use crate::mac::detail_window::open_rename_pinboard_window;
+use crate::mac::glass::{system_is_dark, system_reduce_motion};
+use crate::mac::icons::{draw_brand_icon, draw_icon, next_pinboard_color, pinboard_icon_from_name};
+use crate::mac::panel::{apply_theme_and_layout, refresh_strip, with_controller};
 use crate::settings::SettingsSection;
 
 const SETTINGS_W: CGFloat = 840.0;
@@ -76,9 +83,15 @@ enum SettingsAction {
     ToggleLaunchAtLogin,
     TogglePlainText,
     ToggleAutoStrip,
+    ToggleAlwaysShowShortcuts,
+    ToggleFetchLinkPreviews,
+    ToggleHaptics,
     SetMaxHistory(usize),
     ClearUnpinnedHistory,
     CreatePinboard,
+    RenamePinboard(String, String),
+    CyclePinboardColor(String),
+    MovePinboard(String, i32),
     DeletePinboard(String),
     LockVault,
     CheckUpdates,
@@ -96,6 +109,91 @@ thread_local! {
     static HOVER_HIT_IDX: Cell<Option<usize>> = const { Cell::new(None) };
     static CONTENT_SCROLL: Cell<f64> = const { Cell::new(0.0) };
     static MAX_CONTENT_SCROLL: Cell<f64> = const { Cell::new(0.0) };
+    static SWITCH_SPRINGS: RefCell<HashMap<&'static str, SpringState>> = RefCell::new(HashMap::new());
+    static SETTINGS_ANIM_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+    static SETTINGS_LAST_TICK: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn switch_spring_value(switch_id: &'static str, on: bool) -> f64 {
+    let desired = if on { 1.0_f32 } else { 0.0_f32 };
+    let (val, should_wake) = SWITCH_SPRINGS.with(|map| {
+        let mut m = map.borrow_mut();
+        let entry = m
+            .entry(switch_id)
+            .or_insert_with(|| SpringState::new(desired));
+        let mut wake = false;
+        if (entry.target - desired).abs() > 0.01 {
+            entry.set_target(desired);
+            wake = true;
+        }
+        (entry.value.clamp(0.0, 1.0) as f64, wake)
+    });
+    if should_wake {
+        wake_settings_anim_driver();
+    }
+    val
+}
+
+fn stop_settings_anim_driver() {
+    SETTINGS_ANIM_TIMER.with(|slot| {
+        if let Some(t) = slot.borrow_mut().take() {
+            t.invalidate();
+        }
+    });
+    SETTINGS_LAST_TICK.set(None);
+}
+
+fn wake_settings_anim_driver() {
+    let running = SETTINGS_ANIM_TIMER.with(|slot| slot.borrow().is_some());
+    if running {
+        return;
+    }
+    SETTINGS_LAST_TICK.set(Some(Instant::now()));
+
+    let block = RcBlock::new(move |timer: NonNull<NSTimer>| {
+        let now = Instant::now();
+        let dt = SETTINGS_LAST_TICK
+            .get()
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 120.0)
+            .clamp(0.001, 0.033);
+        SETTINGS_LAST_TICK.set(Some(now));
+
+        let rm = system_reduce_motion() || with_controller(|c| c.reduce_motion).unwrap_or(false);
+
+        let any_moving = SWITCH_SPRINGS.with(|map| {
+            let mut moving = false;
+            for sp in map.borrow_mut().values_mut() {
+                if sp.step(dt, SpringConfig::SNAPPY, rm) {
+                    moving = true;
+                }
+            }
+            moving
+        });
+
+        let open = SETTINGS_WIN.with(|slot| {
+            if let Some(h) = slot.borrow().as_ref() {
+                h.content_view.setNeedsDisplay(true);
+                true
+            } else {
+                false
+            }
+        });
+
+        if !any_moving || !open {
+            unsafe { timer.as_ref().invalidate() };
+            SETTINGS_ANIM_TIMER.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            SETTINGS_LAST_TICK.set(None);
+        }
+    });
+
+    let timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 120.0, true, &block) };
+    SETTINGS_ANIM_TIMER.with(|slot| {
+        *slot.borrow_mut() = Some(timer);
+    });
 }
 
 /// Returns `true` if the native Settings window is currently open or key.
@@ -235,6 +333,8 @@ define_class!(
     unsafe impl NSWindowDelegate for SettingsWindowDelegate {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            stop_settings_anim_driver();
+            SWITCH_SPRINGS.with(|m| m.borrow_mut().clear());
             with_controller(|ctrl| {
                 ctrl.settings_open = false;
             });
@@ -364,6 +464,8 @@ impl GlazeSettingsView {
         };
 
         let mut needs_panel_update = false;
+        let mut needs_strip_refresh = false;
+        let mut open_rename: Option<(String, String)> = None;
         with_controller(|ctrl| match action {
             SettingsAction::SelectSection(sec) => {
                 if ctrl.active_settings_section != sec {
@@ -408,6 +510,16 @@ impl GlazeSettingsView {
             SettingsAction::ToggleAutoStrip => {
                 ctrl.set_auto_strip_tracking_url(!ctrl.settings.auto_strip_tracking_url);
             }
+            SettingsAction::ToggleAlwaysShowShortcuts => {
+                ctrl.set_always_show_shortcuts(!ctrl.settings.always_show_shortcuts);
+                needs_strip_refresh = true;
+            }
+            SettingsAction::ToggleFetchLinkPreviews => {
+                ctrl.set_fetch_link_previews(!ctrl.settings.fetch_link_previews);
+            }
+            SettingsAction::ToggleHaptics => {
+                ctrl.set_haptics_enabled(!ctrl.settings.haptics_enabled);
+            }
             SettingsAction::SetMaxHistory(limit) => {
                 ctrl.set_max_history_clips(limit);
             }
@@ -420,6 +532,23 @@ impl GlazeSettingsView {
                 let _ = ctrl.create_quick_pinboard();
                 needs_panel_update = true;
             }
+            SettingsAction::RenamePinboard(id, cur_name) => {
+                open_rename = Some((id, cur_name));
+            }
+            SettingsAction::CyclePinboardColor(id) => {
+                let cur = ctrl
+                    .collections
+                    .iter()
+                    .find(|c| c.collection.id == id)
+                    .and_then(|c| c.collection.color_hex.clone());
+                let next = next_pinboard_color(cur.as_deref());
+                let _ = ctrl.set_collection_style(&id, Some(next), None);
+                needs_strip_refresh = true;
+            }
+            SettingsAction::MovePinboard(id, delta) => {
+                let _ = ctrl.reorder_collection(&id, delta);
+                needs_strip_refresh = true;
+            }
             SettingsAction::DeletePinboard(id) => {
                 let _ = ctrl.delete_collection(&id);
                 needs_panel_update = true;
@@ -429,13 +558,18 @@ impl GlazeSettingsView {
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.3.0 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.0 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
 
+        if let Some((id, name)) = open_rename {
+            open_rename_pinboard_window(id, name);
+        }
         if needs_panel_update {
             apply_theme_and_layout();
+        } else if needs_strip_refresh {
+            refresh_strip();
         }
         refresh_settings_window();
     }
@@ -706,7 +840,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.3.0",
+        "Version 0.4.0",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -731,47 +865,73 @@ fn paint_general_section(
     );
     y += 72.0 + GROUP_GAP;
 
-    // 2. Startup & clipboard grouped card
+    // 2. Startup & clipboard grouped card (7 spring toggle rows + history limit picker)
     y = draw_group_caption(ctx, x, y, w, "Behavior", sf);
-    let card_h = ROW_H_SUB * 4.0 + ROW_H_SUB;
+    let card_h = ROW_H_SUB * 7.0 + ROW_H_SUB;
     let card = CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h));
     fill_rounded_rect(ctx, card, GROUP_R, rgba_tuple(sf.group));
 
-    let rows: [(&str, &str, bool, SettingsAction); 4] = [
+    let rows: [(&'static str, &str, &str, bool, SettingsAction); 7] = [
         (
+            "launch_at_login",
             "Start at login",
             "Opens GlazeClip silently in the menu bar when you log in",
             ctrl.settings.launch_at_login,
             SettingsAction::ToggleLaunchAtLogin,
         ),
         (
+            "plain_text",
             "Paste as plain text",
             "Strips rich formatting by default (Shift+Return inverts)",
             ctrl.settings.always_plain_text,
             SettingsAction::TogglePlainText,
         ),
         (
+            "auto_strip",
             "Auto-strip tracking URLs",
             "Removes utm_*, fbclid, and gclid parameters on copy",
             ctrl.settings.auto_strip_tracking_url,
             SettingsAction::ToggleAutoStrip,
         ),
         (
+            "panel_pinned_general",
             "Keep panel pinned",
             "Keeps the shelf open when clicking outside or pasting (⌘P)",
             ctrl.settings.panel_pinned,
             SettingsAction::TogglePanelPinned,
         ),
+        (
+            "always_show_shortcuts",
+            "Always show ⌘1–⌘9 badges",
+            "Keep quick-paste shortcut numbers visible without holding ⌘",
+            ctrl.settings.always_show_shortcuts,
+            SettingsAction::ToggleAlwaysShowShortcuts,
+        ),
+        (
+            "fetch_link_previews",
+            "Fetch rich Link previews (public HTTPS)",
+            "Downloads Open Graph titles, thumbnails, and favicons safely",
+            ctrl.settings.fetch_link_previews,
+            SettingsAction::ToggleFetchLinkPreviews,
+        ),
+        (
+            "haptics_enabled",
+            "Trackpad Haptic feedback",
+            "Subtle tactile Force Touch tap on copy, paste, and actions",
+            ctrl.settings.haptics_enabled,
+            SettingsAction::ToggleHaptics,
+        ),
     ];
 
     let mut ry = y;
-    for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
+    for (i, (id, title, sub, on, action)) in rows.into_iter().enumerate() {
         if i > 0 {
             draw_row_divider(ctx, x, ry, w, sf);
         }
         draw_switch_row(
             ctx,
             CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+            id,
             title,
             Some(sub),
             on,
@@ -1352,6 +1512,7 @@ fn paint_panel_dock_section(
     draw_switch_row(
         ctx,
         CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "panel_pinned_dock",
         "Keep panel pinned (⌘P)",
         Some("Stay open when clicking outside or pasting a clip"),
         ctrl.settings.panel_pinned,
@@ -1372,7 +1533,7 @@ fn paint_pinboards_section(
     mut y: CGFloat,
     w: CGFloat,
     sf: &SettingsSurfaces,
-    _is_light: bool,
+    is_light: bool,
     hover_pt: Option<NSPoint>,
 ) -> CGFloat {
     let add_r = CGRect::new(CGPoint::new(x, y), CGSize::new(142.0, 30.0));
@@ -1419,21 +1580,47 @@ fn paint_pinboards_section(
         if i > 0 {
             draw_row_divider(ctx, x, ry, w, sf);
         }
+        let col_id = col.collection.id.clone();
+        let col_name = col.collection.name.clone();
         let dot = parse_hex_color(col.collection.color_hex.as_deref().unwrap_or("#0A84FF"));
+
+        // Clickable color swatch dot (cycles through 8 Pinboard swatch colors)
+        let dot_hit = CGRect::new(
+            CGPoint::new(x + ROW_PAD - 2.0, ry + (ROW_H - 22.0) * 0.5),
+            CGSize::new(22.0, 22.0),
+        );
+        if hover_pt.is_some_and(|p| point_in_rect(p, dot_hit)) {
+            fill_rounded_rect(ctx, dot_hit, 11.0, rgba_tuple(sf.hover));
+        }
         fill_rounded_rect(
             ctx,
             CGRect::new(
-                CGPoint::new(x + ROW_PAD, ry + (ROW_H - 10.0) * 0.5),
-                CGSize::new(10.0, 10.0),
+                CGPoint::new(dot_hit.origin.x + 5.0, dot_hit.origin.y + 5.0),
+                CGSize::new(12.0, 12.0),
             ),
-            5.0,
+            6.0,
             dot,
         );
+        register_hit(dot_hit, SettingsAction::CyclePinboardColor(col_id.clone()));
+
+        // Pinboard icon badge
+        let ic = pinboard_icon_from_name(col.collection.icon.as_deref());
+        draw_icon(
+            ctx,
+            ic,
+            CGRect::new(
+                CGPoint::new(x + ROW_PAD + 24.0, ry + (ROW_H - 14.0) * 0.5),
+                CGSize::new(14.0, 14.0),
+            ),
+            dot,
+        );
+
+        // Pinboard name
         draw_text_styled(
-            &col.collection.name,
+            &col_name,
             NSRect::new(
-                NSPoint::new(x + ROW_PAD + 20.0, ry + 12.0),
-                NSSize::new(w - 130.0, 18.0),
+                NSPoint::new(x + ROW_PAD + 44.0, ry + 12.0),
+                NSSize::new((w - 290.0).max(90.0), 18.0),
             ),
             13.0,
             false,
@@ -1441,17 +1628,67 @@ fn paint_pinboards_section(
             NSTextAlignment::Left,
             rgba_ns(sf.text_primary),
         );
+
+        // Right action cluster: Rename | Up | Down | Delete
+        let btn_y = ry + (ROW_H - 24.0) * 0.5;
         let del_r = CGRect::new(
-            CGPoint::new(x + w - ROW_PAD - 68.0, ry + (ROW_H - 26.0) * 0.5),
-            CGSize::new(68.0, 26.0),
+            CGPoint::new(x + w - ROW_PAD - 62.0, btn_y),
+            CGSize::new(62.0, 24.0),
         );
         draw_danger_button(
             ctx,
             del_r,
             "Delete",
             hover_pt.is_some_and(|p| point_in_rect(p, del_r)),
-            SettingsAction::DeletePinboard(col.collection.id.clone()),
+            SettingsAction::DeletePinboard(col_id.clone()),
         );
+
+        let down_r = CGRect::new(
+            CGPoint::new(del_r.origin.x - 6.0 - 44.0, btn_y),
+            CGSize::new(44.0, 24.0),
+        );
+        if i + 1 < count {
+            draw_subtle_button(
+                ctx,
+                down_r,
+                "Down",
+                sf,
+                is_light,
+                hover_pt.is_some_and(|p| point_in_rect(p, down_r)),
+                SettingsAction::MovePinboard(col_id.clone(), 1),
+            );
+        }
+
+        let up_r = CGRect::new(
+            CGPoint::new(down_r.origin.x - 4.0 - 34.0, btn_y),
+            CGSize::new(34.0, 24.0),
+        );
+        if i > 0 {
+            draw_subtle_button(
+                ctx,
+                up_r,
+                "Up",
+                sf,
+                is_light,
+                hover_pt.is_some_and(|p| point_in_rect(p, up_r)),
+                SettingsAction::MovePinboard(col_id.clone(), -1),
+            );
+        }
+
+        let ren_r = CGRect::new(
+            CGPoint::new(up_r.origin.x - 6.0 - 62.0, btn_y),
+            CGSize::new(62.0, 24.0),
+        );
+        draw_subtle_button(
+            ctx,
+            ren_r,
+            "Rename",
+            sf,
+            is_light,
+            hover_pt.is_some_and(|p| point_in_rect(p, ren_r)),
+            SettingsAction::RenamePinboard(col_id, col_name),
+        );
+
         ry += ROW_H;
     }
 
@@ -1690,7 +1927,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.3.0",
+        "GlazeClip v0.4.0",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -1737,7 +1974,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.3.0 · Oyenza Craft × PastePal Flow",
+        "Version 0.4.0 · Kinetic Prism",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),
@@ -1911,11 +2148,13 @@ fn draw_info_row(row: CGRect, label: &str, value: &str, sf: &SettingsSurfaces) {
     );
 }
 
-/// Draws a full clickable row with an Apple-style blue capsule switch (`36×20`, white `16×16` knob).
+/// Draws a full clickable row with a `120ms` `SNAPPY` spring-animated Apple capsule switch
+/// (`36×20`, white `16×16` knob with smooth track crossfade).
 #[allow(clippy::too_many_arguments)]
 fn draw_switch_row(
     ctx: &CGContext,
     row: CGRect,
+    switch_id: &'static str,
     title: &str,
     subtitle: Option<&str>,
     on: bool,
@@ -1935,6 +2174,7 @@ fn draw_switch_row(
 
     draw_row_labels(row, title, subtitle, SWITCH_W + 16.0, sf);
 
+    let t = switch_spring_value(switch_id, on);
     let sw = CGRect::new(
         CGPoint::new(
             row.origin.x + row.size.width - ROW_PAD - SWITCH_W,
@@ -1942,28 +2182,68 @@ fn draw_switch_row(
         ),
         CGSize::new(SWITCH_W, SWITCH_H),
     );
-    let track = if on {
-        rgba_tuple(sf.blue)
-    } else if is_light {
+    let off_track = if is_light {
         (0.0, 0.0, 0.0, 0.16)
     } else {
         (1.0, 1.0, 1.0, 0.18)
     };
+    let on_track = rgba_tuple(sf.blue);
+    let track = (
+        off_track.0 + (on_track.0 - off_track.0) * t,
+        off_track.1 + (on_track.1 - off_track.1) * t,
+        off_track.2 + (on_track.2 - off_track.2) * t,
+        off_track.3 + (on_track.3 - off_track.3) * t,
+    );
     fill_rounded_rect(ctx, sw, SWITCH_H * 0.5, track);
 
     let inset = (SWITCH_H - SWITCH_KNOB) * 0.5;
-    let knob_x = if on {
-        sw.origin.x + sw.size.width - inset - SWITCH_KNOB
-    } else {
-        sw.origin.x + inset
-    };
+    let travel = sw.size.width - inset * 2.0 - SWITCH_KNOB;
+    let knob_x = sw.origin.x + inset + travel * t;
     let knob = CGRect::new(
         CGPoint::new(knob_x, sw.origin.y + inset),
         CGSize::new(SWITCH_KNOB, SWITCH_KNOB),
     );
+    if is_light {
+        let shadow = CGRect::new(CGPoint::new(knob.origin.x, knob.origin.y + 0.8), knob.size);
+        fill_rounded_rect(ctx, shadow, SWITCH_KNOB * 0.5, (0.0, 0.0, 0.0, 0.14));
+    }
     fill_rounded_rect(ctx, knob, SWITCH_KNOB * 0.5, (1.0, 1.0, 1.0, 1.0));
 
     register_hit(row, action);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_subtle_button(
+    ctx: &CGContext,
+    rect: CGRect,
+    label: &str,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hovered: bool,
+    action: SettingsAction,
+) {
+    let bg = if is_light {
+        (0.0, 0.0, 0.0, if hovered { 0.10 } else { 0.055 })
+    } else {
+        (1.0, 1.0, 1.0, if hovered { 0.14 } else { 0.08 })
+    };
+    fill_rounded_rect(ctx, rect, rect.size.height * 0.5, bg);
+    draw_text_styled(
+        label,
+        NSRect::new(
+            NSPoint::new(
+                rect.origin.x + 4.0,
+                rect.origin.y + (rect.size.height - 14.0) * 0.5,
+            ),
+            NSSize::new(rect.size.width - 8.0, 15.0),
+        ),
+        11.5,
+        true,
+        false,
+        NSTextAlignment::Center,
+        rgba_ns(sf.text_primary),
+    );
+    register_hit(rect, action);
 }
 
 #[allow(clippy::too_many_arguments)]

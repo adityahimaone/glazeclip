@@ -6,16 +6,20 @@
 //! icon tiles + `About` pinned at bottom, General hero card + Apple-style capsule toggle
 //! switches, and Appearance 3-column mini-wallpaper Theme Preview Cards. Zero emojis.
 
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::Rgba;
+use glaze_core::spring::{SpringConfig, SpringState};
 use glaze_core::theme::{
     AccentPreset, ColorMode, CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, SettingsSurfaces,
     ShelfDensity, ThemePalette,
 };
-use windows::core::w;
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -31,22 +35,28 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, IsWindow, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer, PostMessageW,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, CREATESTRUCTW, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE,
+    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::controller::AppController;
 use crate::settings::SettingsSection;
-use crate::win::icons::{create_directional_rounded_rect, create_round_stroke_style, draw_icon};
-use crate::win::panel::{apply_dwm_glass, WM_GLAZE_SETTINGS_CHANGED};
+use crate::win::icons::{
+    create_directional_rounded_rect, create_round_stroke_style, draw_chevron_up, draw_icon,
+};
+use crate::win::panel::{apply_dwm_glass, PINBOARD_COLOR_PRESETS, WM_GLAZE_SETTINGS_CHANGED};
 use crate::win::render::{
-    create_hwnd_render_target, create_solid_brush, create_text_format, draw_text, rgba_to_d2d,
-    HitRect,
+    create_hwnd_render_target, create_solid_brush, create_text_format, draw_text, parse_hex_rgba,
+    rgba_to_d2d, HitRect,
 };
 use crate::win::tray::set_launch_at_login;
 
@@ -54,6 +64,11 @@ use crate::win::tray::set_launch_at_login;
 pub const SETTINGS_WIDTH: i32 = 840;
 pub const SETTINGS_HEIGHT: i32 = 580;
 const SIDEBAR_WIDTH: f32 = 220.0;
+
+/// On-demand 8ms (~120 Hz) Win32 timer ID for capsule switch springs (`KillTimer` on settle).
+const SETTINGS_ANIM_TIMER_ID: usize = 9101;
+/// Control ID for the inline Pinboard rename `EDIT` box.
+const PINBOARD_RENAME_EDIT_ID: usize = 1101;
 
 /// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -64,6 +79,8 @@ enum SettingsAction {
     ToggleLaunchAtLogin,
     ToggleAlwaysPlainText,
     ToggleAutoStripUrl,
+    ToggleAlwaysShowShortcuts,
+    ToggleFetchLinkPreviews,
     SetMaxHistory(usize),
     ClearUnpinnedHistory,
     SetTheme(GlazeTheme),
@@ -74,6 +91,10 @@ enum SettingsAction {
     SetDensity(ShelfDensity),
     TogglePanelPinned,
     CreateQuickPinboard,
+    CyclePinboardColor(String),
+    StartRenamePinboard(String),
+    CommitRenamePinboard,
+    MovePinboard(String, i32),
     DeletePinboard(String),
     TogglePauseRecording,
     LockVaultNow,
@@ -94,6 +115,10 @@ struct SettingsRenderer {
     font_badge: IDWriteTextFormat,
     hover_pos: Option<(f32, f32)>,
     hits: Vec<HitRect<SettingsAction>>,
+    switch_springs: HashMap<&'static str, SpringState>,
+    needs_anim: bool,
+    renaming_pinboard_id: Option<String>,
+    rename_edit_rect: Option<D2D_RECT_F>,
 }
 
 impl SettingsRenderer {
@@ -158,7 +183,46 @@ impl SettingsRenderer {
             font_badge,
             hover_pos: None,
             hits: Vec::new(),
+            switch_springs: HashMap::new(),
+            needs_anim: false,
+            renaming_pinboard_id: None,
+            rename_edit_rect: None,
         })
+    }
+
+    /// Queries or initializes the `SpringState` for `switch_id`.
+    /// On first draw, initializes directly at `on` (`0.0` or `1.0`) so opening Settings
+    /// never spuriously animates already-enabled switches.
+    fn switch_spring_value(&mut self, switch_id: &'static str, on: bool) -> f32 {
+        let desired = if on { 1.0 } else { 0.0 };
+        let spring = self
+            .switch_springs
+            .entry(switch_id)
+            .or_insert_with(|| SpringState::new(desired));
+        if (spring.target - desired).abs() > 0.01 {
+            spring.set_target(desired);
+            self.needs_anim = true;
+        }
+        spring.value.clamp(0.0, 1.0)
+    }
+
+    /// Steps every active capsule switch spring using `SpringConfig::SNAPPY` (`120 ms`).
+    /// Returns `true` if at least one switch is still animating.
+    fn tick_switch_springs(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
+        let mut any_moving = false;
+        for spring in self.switch_springs.values_mut() {
+            if spring.step(dt_secs, SpringConfig::SNAPPY, reduce_motion) {
+                any_moving = true;
+            }
+        }
+        self.needs_anim = any_moving;
+        any_moving
+    }
+
+    fn take_needs_anim(&mut self) -> bool {
+        let v = self.needs_anim;
+        self.needs_anim = false;
+        v
     }
 
     fn set_hover_pos(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -212,6 +276,7 @@ impl SettingsRenderer {
     ) -> Result<(), String> {
         self.ensure_target(hwnd, width, height)?;
         self.hits.clear();
+        self.rename_edit_rect = None;
 
         let w = width as f32;
         let h = height as f32;
@@ -630,16 +695,20 @@ impl SettingsRenderer {
     unsafe fn draw_capsule_switch(
         &mut self,
         target: &ID2D1HwndRenderTarget,
+        switch_id: &'static str,
         right_x: f32,
         center_y: f32,
         on: bool,
+        is_light: bool,
         surfaces: &SettingsSurfaces,
-        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         action: SettingsAction,
     ) {
-        let track_w = 40.0;
-        let track_h = 22.0;
+        let t = self.switch_spring_value(switch_id, on);
+        let track_w = 36.0;
+        let track_h = 20.0;
+        let knob_r = 8.0;
+        let inset = 2.0;
         let rect = D2D_RECT_F {
             left: right_x - track_w,
             top: center_y - track_h * 0.5,
@@ -651,27 +720,68 @@ impl SettingsRenderer {
             radiusX: track_h * 0.5,
             radiusY: track_h * 0.5,
         };
-        if on {
-            target.FillRoundedRectangle(&rr, blue_brush);
-        } else if let Ok(off_brush) =
-            create_solid_brush(target, &rgba_to_d2d(surfaces.text_muted, Some(0.36)))
-        {
-            target.FillRoundedRectangle(&rr, &off_brush);
+
+        let off_col = if is_light {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.16,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.18,
+            }
+        };
+        let on_col = rgba_to_d2d(surfaces.blue, Some(1.0));
+        let track_col = D2D1_COLOR_F {
+            r: off_col.r + (on_col.r - off_col.r) * t,
+            g: off_col.g + (on_col.g - off_col.g) * t,
+            b: off_col.b + (on_col.b - off_col.b) * t,
+            a: off_col.a + (on_col.a - off_col.a) * t,
+        };
+        if let Ok(track_brush) = create_solid_brush(target, &track_col) {
+            target.FillRoundedRectangle(&rr, &track_brush);
         }
 
-        let thumb_cx = if on {
-            rect.right - 11.0
-        } else {
-            rect.left + 11.0
-        };
+        let left_cx = rect.left + inset + knob_r;
+        let right_cx = rect.right - inset - knob_r;
+        let thumb_cx = left_cx + (right_cx - left_cx) * t;
+
+        // Subtle 1px drop shadow under white knob for tactile depth in Light mode
+        if let Ok(shadow) = create_solid_brush(
+            target,
+            &D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.14,
+            },
+        ) {
+            target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: thumb_cx,
+                        y: center_y + 1.0,
+                    },
+                    radiusX: knob_r,
+                    radiusY: knob_r,
+                },
+                &shadow,
+            );
+        }
+
         target.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
                     x: thumb_cx,
                     y: center_y,
                 },
-                radiusX: 8.5,
-                radiusY: 8.5,
+                radiusX: knob_r,
+                radiusY: knob_r,
             },
             white_brush,
         );
@@ -827,20 +937,20 @@ impl SettingsRenderer {
         fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     ) {
-        // 1. Oyenza Hero Card: GlazeClip v0.3.0 + Check now
+        // 1. Oyenza Hero Card: GlazeClip v0.4.0 + Check now
         let hero_rect = D2D_RECT_F {
             left,
-            top: 62.0,
+            top: 56.0,
             right,
-            bottom: 136.0,
+            bottom: 122.0,
         };
         self.draw_group_card(target, hero_rect, group_bg, edge_brush);
 
         let badge_rect = D2D_RECT_F {
             left: hero_rect.left + 16.0,
-            top: hero_rect.top + 15.0,
+            top: hero_rect.top + 11.0,
             right: hero_rect.left + 60.0,
-            bottom: hero_rect.top + 59.0,
+            bottom: hero_rect.top + 55.0,
         };
         target.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -866,29 +976,29 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.3.0",
+            "GlazeClip v0.4.0",
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
-                top: hero_rect.top + 16.0,
+                top: hero_rect.top + 12.0,
                 right: hero_rect.right - 124.0,
-                bottom: hero_rect.top + 38.0,
+                bottom: hero_rect.top + 34.0,
             },
             fg_primary,
         );
         let hero_sub = ctrl
             .toast_message
             .as_deref()
-            .unwrap_or("Oyenza Craft × PastePal Flow · Signed updates ready");
+            .unwrap_or("Kinetic Prism · Oyenza Craft × PastePal Flow · Signed updates ready");
         draw_text(
             target,
             hero_sub,
             &self.font_sub,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
-                top: hero_rect.top + 40.0,
+                top: hero_rect.top + 36.0,
                 right: hero_rect.right - 124.0,
-                bottom: hero_rect.bottom - 10.0,
+                bottom: hero_rect.bottom - 8.0,
             },
             fg_secondary,
         );
@@ -897,9 +1007,9 @@ impl SettingsRenderer {
             target,
             D2D_RECT_F {
                 left: hero_rect.right - 110.0,
-                top: hero_rect.top + 23.0,
+                top: hero_rect.top + 19.0,
                 right: hero_rect.right - 16.0,
-                bottom: hero_rect.top + 51.0,
+                bottom: hero_rect.top + 47.0,
             },
             "Check now",
             false,
@@ -912,39 +1022,57 @@ impl SettingsRenderer {
             SettingsAction::CheckForUpdates,
         );
 
-        // 2. Grouped Toggles Card (Apple-style capsule toggle switches)
-        let card2_top = 154.0;
-        let row_h = 52.0;
+        // 2. Grouped Toggles Card (5 animated Oyenza capsule toggle switches)
+        let card2_top = 136.0;
+        let row_h = 46.0;
         let card2_rect = D2D_RECT_F {
             left,
             top: card2_top,
             right,
-            bottom: card2_top + row_h * 3.0,
+            bottom: card2_top + row_h * 5.0,
         };
         self.draw_group_card(target, card2_rect, group_bg, edge_brush);
 
-        let toggles: [(&str, &str, bool, SettingsAction); 3] = [
+        let is_light = surfaces.ground.r > 128;
+        let toggles: [(&'static str, &str, &str, bool, SettingsAction); 5] = [
             (
+                "launch_at_login",
                 "Launch at Login",
                 "Start GlazeClip automatically when Windows signs in",
                 ctrl.settings.launch_at_login,
                 SettingsAction::ToggleLaunchAtLogin,
             ),
             (
+                "always_plain_text",
                 "Always Paste Plain Text",
                 "Strip rich formatting on paste (hold Shift to invert)",
                 ctrl.settings.always_plain_text,
                 SettingsAction::ToggleAlwaysPlainText,
             ),
             (
+                "auto_strip_url",
                 "Auto-Strip Tracking URLs",
                 "Remove utm_* and click-tracking query params on capture",
                 ctrl.settings.auto_strip_tracking_url,
                 SettingsAction::ToggleAutoStripUrl,
             ),
+            (
+                "always_show_shortcuts",
+                "Always Show Ctrl+1–Ctrl+9 Badges",
+                "Keep quick-paste numbers visible without holding Ctrl",
+                ctrl.settings.always_show_shortcuts,
+                SettingsAction::ToggleAlwaysShowShortcuts,
+            ),
+            (
+                "fetch_link_previews",
+                "Rich Link Previews",
+                "Fetch Open Graph titles & thumbnails for public HTTPS links",
+                ctrl.settings.fetch_link_previews,
+                SettingsAction::ToggleFetchLinkPreviews,
+            ),
         ];
 
-        for (idx, (title, subtitle, state, action)) in toggles.into_iter().enumerate() {
+        for (idx, (switch_id, title, subtitle, state, action)) in toggles.into_iter().enumerate() {
             let ry = card2_top + (idx as f32) * row_h;
             if idx > 0 {
                 target.FillRectangle(
@@ -963,9 +1091,9 @@ impl SettingsRenderer {
                 &self.font_label,
                 D2D_RECT_F {
                     left: left + 16.0,
-                    top: ry + 9.0,
+                    top: ry + 6.0,
                     right: right - 72.0,
-                    bottom: ry + 27.0,
+                    bottom: ry + 24.0,
                 },
                 fg_primary,
             );
@@ -975,31 +1103,32 @@ impl SettingsRenderer {
                 &self.font_sub,
                 D2D_RECT_F {
                     left: left + 16.0,
-                    top: ry + 28.0,
+                    top: ry + 24.0,
                     right: right - 72.0,
-                    bottom: ry + row_h - 4.0,
+                    bottom: ry + row_h - 3.0,
                 },
                 fg_muted,
             );
             self.draw_capsule_switch(
                 target,
+                switch_id,
                 right - 16.0,
                 ry + row_h * 0.5,
                 state,
+                is_light,
                 surfaces,
-                blue_brush,
                 white_brush,
                 action,
             );
         }
 
         // 3. History Retention & Cleanup Grouped Card
-        let card3_top = card2_rect.bottom + 18.0;
+        let card3_top = card2_rect.bottom + 14.0;
         let card3_rect = D2D_RECT_F {
             left,
             top: card3_top,
             right,
-            bottom: card3_top + 104.0,
+            bottom: card3_top + 96.0,
         };
         self.draw_group_card(target, card3_rect, group_bg, edge_brush);
 
@@ -1009,9 +1138,9 @@ impl SettingsRenderer {
             &self.font_label,
             D2D_RECT_F {
                 left: left + 16.0,
-                top: card3_top + 17.0,
+                top: card3_top + 14.0,
                 right: left + 220.0,
-                bottom: card3_top + 38.0,
+                bottom: card3_top + 35.0,
             },
             fg_primary,
         );
@@ -1041,9 +1170,9 @@ impl SettingsRenderer {
             target,
             D2D_RECT_F {
                 left: (right - 252.0).max(left + 180.0),
-                top: card3_top + 11.0,
+                top: card3_top + 9.0,
                 right: right - 16.0,
-                bottom: card3_top + 41.0,
+                bottom: card3_top + 39.0,
             },
             &limit_items,
             surfaces,
@@ -1053,7 +1182,7 @@ impl SettingsRenderer {
             white_brush,
         );
 
-        let r2_y = card3_top + 52.0;
+        let r2_y = card3_top + 48.0;
         target.FillRectangle(
             &D2D_RECT_F {
                 left: left + 16.0,
@@ -1069,9 +1198,9 @@ impl SettingsRenderer {
             &self.font_label,
             D2D_RECT_F {
                 left: left + 16.0,
-                top: r2_y + 16.0,
+                top: r2_y + 14.0,
                 right: right - 170.0,
-                bottom: r2_y + 38.0,
+                bottom: r2_y + 36.0,
             },
             fg_primary,
         );
@@ -1079,9 +1208,9 @@ impl SettingsRenderer {
             target,
             D2D_RECT_F {
                 left: right - 140.0,
-                top: r2_y + 12.0,
+                top: r2_y + 10.0,
                 right: right - 16.0,
-                bottom: r2_y + 40.0,
+                bottom: r2_y + 38.0,
             },
             "Clear now",
             false,
@@ -1718,11 +1847,12 @@ impl SettingsRenderer {
         );
         self.draw_capsule_switch(
             target,
+            "panel_pinned",
             right - 16.0,
             r4 + row_h * 0.5,
             ctrl.settings.panel_pinned,
+            surfaces.ground.r > 128,
             surfaces,
-            blue_brush,
             white_brush,
             SettingsAction::TogglePanelPinned,
         );
@@ -1795,6 +1925,7 @@ impl SettingsRenderer {
             return;
         }
 
+        let total_cols = ctrl.collections.len().min(8);
         for (idx, col) in ctrl.collections.iter().take(8).enumerate() {
             let ry = card_top + (idx as f32) * 46.0;
             if idx > 0 {
@@ -1808,39 +1939,187 @@ impl SettingsRenderer {
                     rule_brush,
                 );
             }
-            draw_icon(
-                &self.d2d_factory,
-                target,
-                GlazeIcon::Folder,
-                D2D_RECT_F {
-                    left: left + 16.0,
-                    top: ry + 15.0,
-                    right: left + 32.0,
-                    bottom: ry + 31.0,
-                },
-                fg_secondary,
-                self.stroke_style.as_ref(),
-            );
-            draw_text(
-                target,
-                &col.collection.name,
-                &self.font_label,
-                D2D_RECT_F {
-                    left: left + 40.0,
-                    top: ry + 14.0,
-                    right: right - 104.0,
-                    bottom: ry + 36.0,
-                },
-                fg_primary,
-            );
+
+            // Clickable colored dot — cycles through 7 Pinboard accent colors
+            let dot_rgba = col
+                .collection
+                .color_hex
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(surfaces.blue);
+            let dot_cx = left + 24.0;
+            let dot_cy = ry + 23.0;
+            let dot_hit = D2D_RECT_F {
+                left: dot_cx - 10.0,
+                top: dot_cy - 10.0,
+                right: dot_cx + 10.0,
+                bottom: dot_cy + 10.0,
+            };
+            if let Ok(dot_brush) = create_solid_brush(target, &rgba_to_d2d(dot_rgba, Some(1.0))) {
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: dot_cx,
+                            y: dot_cy,
+                        },
+                        radiusX: 6.5,
+                        radiusY: 6.5,
+                    },
+                    &dot_brush,
+                );
+            }
+            if self.is_hovered(dot_hit) {
+                target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: dot_cx,
+                            y: dot_cy,
+                        },
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    },
+                    edge_brush,
+                    1.2,
+                    None,
+                );
+            }
+            self.hits.push(HitRect {
+                rect: dot_hit,
+                target: SettingsAction::CyclePinboardColor(col.collection.id.clone()),
+            });
+
+            // Right-aligned controls: [Up] [Down] [Rename/Save] [Delete]
+            let delete_rect = D2D_RECT_F {
+                left: right - 74.0,
+                top: ry + 9.0,
+                right: right - 16.0,
+                bottom: ry + 37.0,
+            };
+            let is_renaming =
+                self.renaming_pinboard_id.as_deref() == Some(col.collection.id.as_str());
+            let rename_rect = D2D_RECT_F {
+                left: delete_rect.left - 72.0,
+                top: ry + 9.0,
+                right: delete_rect.left - 8.0,
+                bottom: ry + 37.0,
+            };
+            let down_rect = D2D_RECT_F {
+                left: rename_rect.left - 30.0,
+                top: ry + 11.0,
+                right: rename_rect.left - 6.0,
+                bottom: ry + 35.0,
+            };
+            let up_rect = D2D_RECT_F {
+                left: down_rect.left - 28.0,
+                top: ry + 11.0,
+                right: down_rect.left - 4.0,
+                bottom: ry + 35.0,
+            };
+
+            if is_renaming {
+                self.rename_edit_rect = Some(D2D_RECT_F {
+                    left: left + 42.0,
+                    top: ry + 11.0,
+                    right: (up_rect.left - 10.0).max(left + 120.0),
+                    bottom: ry + 35.0,
+                });
+            } else {
+                draw_text(
+                    target,
+                    &col.collection.name,
+                    &self.font_label,
+                    D2D_RECT_F {
+                        left: left + 42.0,
+                        top: ry + 14.0,
+                        right: (up_rect.left - 8.0).max(left + 80.0),
+                        bottom: ry + 36.0,
+                    },
+                    fg_primary,
+                );
+            }
+
+            // Reorder Up button
+            if idx > 0 {
+                if self.is_hovered(up_rect) {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: up_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        hover_bg,
+                    );
+                }
+                draw_chevron_up(
+                    &self.d2d_factory,
+                    target,
+                    D2D_RECT_F {
+                        left: up_rect.left + 5.0,
+                        top: up_rect.top + 5.0,
+                        right: up_rect.right - 5.0,
+                        bottom: up_rect.bottom - 5.0,
+                    },
+                    fg_secondary,
+                    self.stroke_style.as_ref(),
+                );
+                self.hits.push(HitRect {
+                    rect: up_rect,
+                    target: SettingsAction::MovePinboard(col.collection.id.clone(), -1),
+                });
+            }
+
+            // Reorder Down button
+            if idx + 1 < total_cols {
+                if self.is_hovered(down_rect) {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: down_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        hover_bg,
+                    );
+                }
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::ChevronDown,
+                    D2D_RECT_F {
+                        left: down_rect.left + 5.0,
+                        top: down_rect.top + 5.0,
+                        right: down_rect.right - 5.0,
+                        bottom: down_rect.bottom - 5.0,
+                    },
+                    fg_secondary,
+                    self.stroke_style.as_ref(),
+                );
+                self.hits.push(HitRect {
+                    rect: down_rect,
+                    target: SettingsAction::MovePinboard(col.collection.id.clone(), 1),
+                });
+            }
+
             self.draw_action_button(
                 target,
-                D2D_RECT_F {
-                    left: right - 92.0,
-                    top: ry + 9.0,
-                    right: right - 16.0,
-                    bottom: ry + 37.0,
+                rename_rect,
+                if is_renaming { "Save" } else { "Rename" },
+                is_renaming,
+                hover_bg,
+                edge_brush,
+                blue_brush,
+                fg_primary,
+                white_brush,
+                surfaces,
+                if is_renaming {
+                    SettingsAction::CommitRenamePinboard
+                } else {
+                    SettingsAction::StartRenamePinboard(col.collection.id.clone())
                 },
+            );
+
+            self.draw_action_button(
+                target,
+                delete_rect,
                 "Delete",
                 false,
                 hover_bg,
@@ -1908,11 +2187,12 @@ impl SettingsRenderer {
         );
         self.draw_capsule_switch(
             target,
+            "pause_recording",
             right - 16.0,
             card_top + 27.0,
             ctrl.policy.paused,
+            surfaces.ground.r > 128,
             surfaces,
-            blue_brush,
             white_brush,
             SettingsAction::TogglePauseRecording,
         );
@@ -2204,7 +2484,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.3.0",
+            "GlazeClip v0.4.0",
             &self.font_heading,
             D2D_RECT_F {
                 left: badge.right + 16.0,
@@ -2216,7 +2496,7 @@ impl SettingsRenderer {
         );
         draw_text(
             target,
-            "Oyenza Craft × PastePal Flow",
+            "Kinetic Prism · Oyenza Craft × PastePal Flow",
             &self.font_label,
             D2D_RECT_F {
                 left: badge.right + 16.0,
@@ -2265,8 +2545,51 @@ struct SettingsWindowContext {
     panel_hwnd: HWND,
     host_slot: Arc<Mutex<Option<isize>>>,
     renderer: Mutex<SettingsRenderer>,
+    rename_edit: Mutex<Option<HWND>>,
+    anim_timer_active: AtomicBool,
+    last_anim_tick: Mutex<Option<Instant>>,
     mouse_tracking: AtomicBool,
     system_dark: bool,
+}
+
+unsafe fn wake_settings_anim_timer(hwnd: HWND, ctx: &SettingsWindowContext) {
+    if !ctx.anim_timer_active.swap(true, Ordering::Relaxed) {
+        if let Ok(mut t) = ctx.last_anim_tick.lock() {
+            *t = Some(Instant::now());
+        }
+        let _ = SetTimer(hwnd, SETTINGS_ANIM_TIMER_ID, 8, None);
+    }
+}
+
+unsafe fn stop_settings_anim_timer(hwnd: HWND, ctx: &SettingsWindowContext) {
+    if ctx.anim_timer_active.swap(false, Ordering::Relaxed) {
+        let _ = KillTimer(hwnd, SETTINGS_ANIM_TIMER_ID);
+    }
+    if let Ok(mut t) = ctx.last_anim_tick.lock() {
+        *t = None;
+    }
+}
+
+unsafe fn sync_settings_rename_edit(ctx: &SettingsWindowContext) {
+    let edit_rect = ctx.renderer.lock().ok().and_then(|r| r.rename_edit_rect);
+    if let Ok(g) = ctx.rename_edit.lock() {
+        if let Some(edit) = *g {
+            if let Some(r) = edit_rect {
+                let _ = SetWindowPos(
+                    edit,
+                    None,
+                    r.left as i32,
+                    r.top as i32,
+                    (r.right - r.left).max(60.0) as i32,
+                    (r.bottom - r.top).max(20.0) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(edit, SW_SHOW);
+            } else {
+                let _ = ShowWindow(edit, SW_HIDE);
+            }
+        }
+    }
 }
 
 /// Zero-idle-RAM manager for the native Win32 + Direct2D `Advanced settings` window.
@@ -2313,6 +2636,9 @@ impl SettingsWindowHost {
             panel_hwnd,
             host_slot: Arc::clone(&self.hwnd_slot),
             renderer: Mutex::new(renderer),
+            rename_edit: Mutex::new(None),
+            anim_timer_active: AtomicBool::new(false),
+            last_anim_tick: Mutex::new(None),
             mouse_tracking: AtomicBool::new(false),
             system_dark,
         });
@@ -2357,6 +2683,26 @@ impl SettingsWindowHost {
                 }
             };
 
+            // Hidden inline EDIT box for Pinboard renaming inside Settings
+            if let Ok(edit) = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                260,
+                120,
+                180,
+                24,
+                hwnd,
+                HMENU(PINBOARD_RENAME_EDIT_ID as *mut c_void),
+                hinstance,
+                None,
+            ) {
+                if let Ok(mut g) = (*ctx_ptr).rename_edit.lock() {
+                    *g = Some(edit);
+                }
+            }
+
             if let Ok(mut slot) = self.hwnd_slot.lock() {
                 *slot = Some(hwnd.0 as isize);
             }
@@ -2400,6 +2746,34 @@ unsafe extern "system" fn settings_wnd_proc(
     let ctx = &*ctx_ptr;
 
     match msg {
+        WM_TIMER => {
+            if wparam.0 == SETTINGS_ANIM_TIMER_ID {
+                let now = Instant::now();
+                let dt = if let Ok(mut last) = ctx.last_anim_tick.lock() {
+                    let prev = last.replace(now).unwrap_or(now);
+                    now.saturating_duration_since(prev)
+                        .as_secs_f32()
+                        .clamp(0.001, 0.033)
+                } else {
+                    0.008
+                };
+                let reduce_motion = ctx
+                    .controller
+                    .lock()
+                    .map(|c| c.reduce_motion)
+                    .unwrap_or(false);
+                let moving = ctx
+                    .renderer
+                    .lock()
+                    .map(|mut r| r.tick_switch_springs(dt, reduce_motion))
+                    .unwrap_or(false);
+                let _ = InvalidateRect(hwnd, None, false);
+                if !moving {
+                    stop_settings_anim_timer(hwnd, ctx);
+                }
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -2443,22 +2817,98 @@ unsafe extern "system" fn settings_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let action = ctx.renderer.lock().ok().and_then(|r| r.hit_test(x, y));
             if let Some(action) = action {
-                let is_light = if let Ok(mut ctrl) = ctx.controller.lock() {
-                    apply_settings_action(&mut ctrl, action);
-                    Some(ctrl.palette(ctx.system_dark).is_light)
-                } else {
-                    None
-                };
-                if let Some(light) = is_light {
-                    let _ = apply_dwm_glass(hwnd, !light, true);
+                match action {
+                    SettingsAction::StartRenamePinboard(col_id) => {
+                        let existing_name = ctx
+                            .controller
+                            .lock()
+                            .ok()
+                            .and_then(|c| {
+                                c.collections
+                                    .iter()
+                                    .find(|col| col.collection.id == col_id)
+                                    .map(|col| col.collection.name.clone())
+                            })
+                            .unwrap_or_default();
+                        if let Ok(mut r) = ctx.renderer.lock() {
+                            r.renaming_pinboard_id = Some(col_id);
+                        }
+                        if let Ok(g) = ctx.rename_edit.lock() {
+                            if let Some(edit) = *g {
+                                let wide = HSTRING::from(existing_name.as_str());
+                                let _ = SetWindowTextW(edit, &wide);
+                                let _ = ShowWindow(edit, SW_SHOW);
+                                let _ = SetFocus(edit);
+                            }
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    SettingsAction::CommitRenamePinboard => {
+                        let col_id = ctx
+                            .renderer
+                            .lock()
+                            .ok()
+                            .and_then(|mut r| r.renaming_pinboard_id.take());
+                        let new_name = ctx
+                            .rename_edit
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|edit| {
+                                let len = GetWindowTextLengthW(edit);
+                                if len <= 0 {
+                                    return String::new();
+                                }
+                                let mut buf = vec![0u16; (len as usize) + 1];
+                                let copied = GetWindowTextW(edit, &mut buf);
+                                String::from_utf16_lossy(&buf[..copied as usize])
+                            })
+                            .unwrap_or_default();
+                        if let Ok(g) = ctx.rename_edit.lock() {
+                            if let Some(edit) = *g {
+                                let _ = ShowWindow(edit, SW_HIDE);
+                            }
+                        }
+                        if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+                            let _ = ctrl.rename_collection(&id, &new_name);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                        let _ = PostMessageW(
+                            ctx.panel_hwnd,
+                            WM_GLAZE_SETTINGS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    other => {
+                        if matches!(other, SettingsAction::SelectSection(_)) {
+                            if let Ok(mut r) = ctx.renderer.lock() {
+                                r.renaming_pinboard_id = None;
+                            }
+                            if let Ok(g) = ctx.rename_edit.lock() {
+                                if let Some(edit) = *g {
+                                    let _ = ShowWindow(edit, SW_HIDE);
+                                }
+                            }
+                        }
+                        let is_light = if let Ok(mut ctrl) = ctx.controller.lock() {
+                            apply_settings_action(&mut ctrl, other);
+                            Some(ctrl.palette(ctx.system_dark).is_light)
+                        } else {
+                            None
+                        };
+                        if let Some(light) = is_light {
+                            let _ = apply_dwm_glass(hwnd, !light, true);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                        let _ = PostMessageW(
+                            ctx.panel_hwnd,
+                            WM_GLAZE_SETTINGS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
-                let _ = PostMessageW(
-                    ctx.panel_hwnd,
-                    WM_GLAZE_SETTINGS_CHANGED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
             }
             LRESULT(0)
         }
@@ -2467,9 +2917,15 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let width = (rc.right - rc.left).max(1) as u32;
             let height = (rc.bottom - rc.top).max(1) as u32;
+            let mut needs_anim = false;
             if let (Ok(ctrl), Ok(mut renderer)) = (ctx.controller.lock(), ctx.renderer.lock()) {
                 let _ = renderer.render(hwnd, width, height, &ctrl, ctx.system_dark);
+                needs_anim = renderer.take_needs_anim();
             }
+            if needs_anim {
+                wake_settings_anim_timer(hwnd, ctx);
+            }
+            sync_settings_rename_edit(ctx);
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -2478,6 +2934,10 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            stop_settings_anim_timer(hwnd, ctx);
+            if let Ok(mut r) = ctx.renderer.lock() {
+                r.switch_springs.clear();
+            }
             if let Ok(mut slot) = ctx.host_slot.lock() {
                 *slot = None;
             }
@@ -2516,6 +2976,14 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
             let next = !ctrl.settings.auto_strip_tracking_url;
             ctrl.set_auto_strip_tracking_url(next);
         }
+        SettingsAction::ToggleAlwaysShowShortcuts => {
+            let next = !ctrl.settings.always_show_shortcuts;
+            ctrl.set_always_show_shortcuts(next);
+        }
+        SettingsAction::ToggleFetchLinkPreviews => {
+            let next = !ctrl.settings.fetch_link_previews;
+            ctrl.set_fetch_link_previews(next);
+        }
         SettingsAction::SetMaxHistory(limit) => {
             ctrl.set_max_history_clips(limit);
         }
@@ -2547,6 +3015,27 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
         }
         SettingsAction::CreateQuickPinboard => {
             let _ = ctrl.create_quick_pinboard();
+        }
+        SettingsAction::CyclePinboardColor(id) => {
+            let current = ctrl
+                .collections
+                .iter()
+                .find(|c| c.collection.id == id)
+                .and_then(|c| c.collection.color_hex.as_deref());
+            let next_idx = current
+                .and_then(|cur| {
+                    PINBOARD_COLOR_PRESETS
+                        .iter()
+                        .position(|(_, hex)| hex.eq_ignore_ascii_case(cur))
+                })
+                .map(|i| (i + 1) % PINBOARD_COLOR_PRESETS.len())
+                .unwrap_or(0);
+            let next_hex = PINBOARD_COLOR_PRESETS[next_idx].1;
+            let _ = ctrl.set_collection_style(&id, Some(next_hex), None);
+        }
+        SettingsAction::StartRenamePinboard(_) | SettingsAction::CommitRenamePinboard => {}
+        SettingsAction::MovePinboard(id, delta) => {
+            let _ = ctrl.reorder_collection(&id, delta);
         }
         SettingsAction::DeletePinboard(id) => {
             let _ = ctrl.delete_collection(&id);

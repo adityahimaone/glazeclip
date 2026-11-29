@@ -32,6 +32,12 @@ pub struct StoredClip {
     pub raw_blob_path: Option<String>,
     pub raw_mime: Option<String>,
     pub thumb_path: Option<String>,
+    #[serde(default)]
+    pub link_title: Option<String>,
+    #[serde(default)]
+    pub link_description: Option<String>,
+    #[serde(default)]
+    pub favicon_path: Option<String>,
     pub device_id: String,
     pub deleted_at: Option<i64>,
 }
@@ -46,6 +52,9 @@ impl StoredClip {
             raw_blob_path: None,
             raw_mime: None,
             thumb_path: None,
+            link_title: None,
+            link_description: None,
+            favicon_path: None,
             device_id: device_id.into(),
             deleted_at: None,
         }
@@ -151,7 +160,10 @@ impl HistoryStore {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 device_id TEXT NOT NULL,
-                deleted_at INTEGER NULL
+                deleted_at INTEGER NULL,
+                link_title TEXT,
+                link_description TEXT,
+                favicon_path TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -253,6 +265,11 @@ impl HistoryStore {
             ",
         )?;
 
+        // Idempotent v0.4 schema migrations for existing history.db instances.
+        migrate_add_column(&conn, "clips", "link_title", "TEXT")?;
+        migrate_add_column(&conn, "clips", "link_description", "TEXT")?;
+        migrate_add_column(&conn, "clips", "favicon_path", "TEXT")?;
+
         Ok(Self {
             conn,
             delete_stack: Vec::new(),
@@ -293,7 +310,10 @@ impl HistoryStore {
                     blob_path = COALESCE(?6, blob_path),
                     raw_blob_path = COALESCE(?7, raw_blob_path),
                     raw_mime = COALESCE(?8, raw_mime),
-                    thumb_path = COALESCE(?9, thumb_path)
+                    thumb_path = COALESCE(?9, thumb_path),
+                    link_title = COALESCE(?10, link_title),
+                    link_description = COALESCE(?11, link_description),
+                    favicon_path = COALESCE(?12, favicon_path)
                  WHERE id = ?1",
                 params![
                     id,
@@ -305,6 +325,9 @@ impl HistoryStore {
                     record.raw_blob_path,
                     record.raw_mime,
                     record.thumb_path,
+                    record.link_title,
+                    record.link_description,
+                    record.favicon_path,
                 ],
             )?;
             // Remove from undo stack if it was previously soft-deleted
@@ -316,11 +339,13 @@ impl HistoryStore {
             "INSERT INTO clips (
                 id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                 width, height, byte_size, preview, source_app, hash, pinned,
-                created_at, updated_at, device_id, deleted_at
+                created_at, updated_at, device_id, deleted_at,
+                link_title, link_description, favicon_path
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22
             )",
             params![
                 clip.id,
@@ -342,6 +367,9 @@ impl HistoryStore {
                 clip.updated_at_ms,
                 record.device_id,
                 record.deleted_at,
+                record.link_title,
+                record.link_description,
+                record.favicon_path,
             ],
         )?;
 
@@ -356,11 +384,13 @@ impl HistoryStore {
                 "INSERT INTO clips (
                     id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                     width, height, byte_size, preview, source_app, hash, pinned,
-                    created_at, updated_at, device_id, deleted_at
+                    created_at, updated_at, device_id, deleted_at,
+                    link_title, link_description, favicon_path
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19
+                    ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22
                 )",
             )?;
             for record in records {
@@ -385,6 +415,9 @@ impl HistoryStore {
                     clip.updated_at_ms,
                     record.device_id,
                     record.deleted_at,
+                    record.link_title,
+                    record.link_description,
+                    record.favicon_path,
                 ])?;
             }
         }
@@ -397,12 +430,14 @@ impl HistoryStore {
         let sql = if include_deleted {
             "SELECT id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                     width, height, byte_size, preview, source_app, hash, pinned,
-                    created_at, updated_at, device_id, deleted_at
+                    created_at, updated_at, device_id, deleted_at,
+                    link_title, link_description, favicon_path
              FROM clips WHERE id = ?1"
         } else {
             "SELECT id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                     width, height, byte_size, preview, source_app, hash, pinned,
-                    created_at, updated_at, device_id, deleted_at
+                    created_at, updated_at, device_id, deleted_at,
+                    link_title, link_description, favicon_path
              FROM clips WHERE id = ?1 AND deleted_at IS NULL"
         };
         let clip = self
@@ -441,6 +476,68 @@ impl HistoryStore {
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id, title, updated_at, device_id],
         )?;
+        Ok(affected > 0)
+    }
+
+    /// Enriches an active clip with fetched link preview metadata (`link_title`,
+    /// `link_description`, optional `thumb_path`, and `favicon_path`).
+    pub fn update_clip_link_metadata(
+        &self,
+        id: &str,
+        link_title: Option<&str>,
+        link_description: Option<&str>,
+        thumb_path: Option<&str>,
+        favicon_path: Option<&str>,
+    ) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE clips SET
+                link_title = COALESCE(?2, link_title),
+                link_description = COALESCE(?3, link_description),
+                thumb_path = COALESCE(?4, thumb_path),
+                favicon_path = COALESCE(?5, favicon_path)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, link_title, link_description, thumb_path, favicon_path],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Updates a text/code/link clip's content inline (`⌘E`), refreshing `content`,
+    /// `preview`, `hash`, `byte_size`, `updated_at`, and `device_id` (triggering FTS5 update).
+    pub fn update_clip_content(
+        &mut self,
+        id: &str,
+        new_text: &str,
+        new_preview: &str,
+        new_hash: &str,
+        now_ms: i64,
+        device_id: &str,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        // Remove any soft-deleted tombstone carrying the same hash to avoid UNIQUE(hash) conflict.
+        tx.execute(
+            "DELETE FROM clips WHERE hash = ?1 AND id != ?2 AND deleted_at IS NOT NULL",
+            params![new_hash, id],
+        )?;
+        let affected = tx.execute(
+            "UPDATE clips SET
+                content = ?2,
+                preview = ?3,
+                hash = ?4,
+                byte_size = ?5,
+                updated_at = ?6,
+                device_id = ?7
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![
+                id,
+                new_text,
+                new_preview,
+                new_hash,
+                new_text.len() as i64,
+                now_ms,
+                device_id,
+            ],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -540,6 +637,7 @@ impl HistoryStore {
                 "SELECT c.id, c.type, c.title, c.content, c.blob_path, c.raw_blob_path, c.raw_mime,
                         c.thumb_path, c.width, c.height, c.byte_size, c.preview, c.source_app,
                         c.hash, c.pinned, c.created_at, c.updated_at, c.device_id, c.deleted_at,
+                        c.link_title, c.link_description, c.favicon_path,
                         bm25(clips_fts) AS rank
                  FROM clips_fts
                  JOIN clips c ON c.rowid = clips_fts.rowid
@@ -554,7 +652,7 @@ impl HistoryStore {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |row| {
                 let clip = row_to_stored_clip(row)?;
-                let bm25_rank: f64 = row.get(19)?;
+                let bm25_rank: f64 = row.get(22)?;
                 Ok((bm25_rank, clip))
             })?;
 
@@ -574,7 +672,8 @@ impl HistoryStore {
             let mut sql = String::from(
                 "SELECT c.id, c.type, c.title, c.content, c.blob_path, c.raw_blob_path, c.raw_mime,
                         c.thumb_path, c.width, c.height, c.byte_size, c.preview, c.source_app,
-                        c.hash, c.pinned, c.created_at, c.updated_at, c.device_id, c.deleted_at
+                        c.hash, c.pinned, c.created_at, c.updated_at, c.device_id, c.deleted_at,
+                        c.link_title, c.link_description, c.favicon_path
                  FROM clips c
                  WHERE c.deleted_at IS NULL",
             );
@@ -619,7 +718,8 @@ impl HistoryStore {
         let mut sql = String::from(
             "SELECT c.id, c.type, c.title, c.content, c.blob_path, c.raw_blob_path, c.raw_mime,
                     c.thumb_path, c.width, c.height, c.byte_size, c.preview, c.source_app,
-                    c.hash, c.pinned, c.created_at, c.updated_at, c.device_id, c.deleted_at
+                    c.hash, c.pinned, c.created_at, c.updated_at, c.device_id, c.deleted_at,
+                    c.link_title, c.link_description, c.favicon_path
              FROM clips c
              WHERE c.deleted_at IS NULL",
         );
@@ -700,6 +800,33 @@ impl HistoryStore {
         Ok(affected > 0)
     }
 
+    /// Updates an active collection's name, color hex, icon, and sort order
+    /// (for pinboard rename, color/icon picker, and reorder).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_collection(
+        &self,
+        id: &str,
+        name: &str,
+        color_hex: Option<&str>,
+        icon: Option<&str>,
+        sort_order: i32,
+        now_ms: i64,
+        device_id: &str,
+    ) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE collections SET
+                name = ?2,
+                color = ?3,
+                icon = ?4,
+                sort = ?5,
+                updated_at = ?6,
+                device_id = ?7
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, name, color_hex, icon, sort_order, now_ms, device_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Adds a clip to a collection (or revives an existing tombstoned membership).
     pub fn add_clip_to_collection(
         &self,
@@ -767,7 +894,8 @@ impl HistoryStore {
         let mut clips_stmt = self.conn.prepare(
             "SELECT id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                     width, height, byte_size, preview, source_app, hash, pinned,
-                    created_at, updated_at, device_id, deleted_at
+                    created_at, updated_at, device_id, deleted_at,
+                    link_title, link_description, favicon_path
              FROM clips
              WHERE updated_at > ?1
              ORDER BY updated_at ASC",
@@ -841,7 +969,10 @@ impl HistoryStore {
                                 created_at = ?15,
                                 updated_at = ?16,
                                 device_id = ?17,
-                                deleted_at = ?18
+                                deleted_at = ?18,
+                                link_title = ?19,
+                                link_description = ?20,
+                                favicon_path = ?21
                              WHERE id = ?1",
                             params![
                                 local_id,
@@ -862,6 +993,9 @@ impl HistoryStore {
                                 clip.updated_at_ms,
                                 remote.device_id,
                                 remote.deleted_at,
+                                remote.link_title,
+                                remote.link_description,
+                                remote.favicon_path,
                             ],
                         )?;
                         stats.clips_applied += 1;
@@ -872,11 +1006,13 @@ impl HistoryStore {
                         "INSERT INTO clips (
                             id, type, title, content, blob_path, raw_blob_path, raw_mime, thumb_path,
                             width, height, byte_size, preview, source_app, hash, pinned,
-                            created_at, updated_at, device_id, deleted_at
+                            created_at, updated_at, device_id, deleted_at,
+                            link_title, link_description, favicon_path
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                             ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                            ?16, ?17, ?18, ?19
+                            ?16, ?17, ?18, ?19,
+                            ?20, ?21, ?22
                         )",
                         params![
                             clip.id,
@@ -898,6 +1034,9 @@ impl HistoryStore {
                             clip.updated_at_ms,
                             remote.device_id,
                             remote.deleted_at,
+                            remote.link_title,
+                            remote.link_description,
+                            remote.favicon_path,
                         ],
                     )?;
                     stats.clips_applied += 1;
@@ -1077,6 +1216,20 @@ impl HistoryStore {
     }
 }
 
+/// Idempotently adds a column to an existing table, ignoring SQLite's duplicate-column error.
+fn migrate_add_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
+    match conn.execute(&sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.to_ascii_lowercase().contains("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Deterministic Last-Write-Wins comparator: `(remote_ts, remote_dev) > (local_ts, local_dev)`.
 fn lww_wins(remote_ts: i64, remote_dev: &str, local_ts: i64, local_dev: &str) -> bool {
     (remote_ts, remote_dev) > (local_ts, local_dev)
@@ -1104,6 +1257,8 @@ fn best_fuzzy_score(query: &str, stored: &StoredClip) -> Option<u32> {
     let mut best: Option<u32> = None;
     for candidate in [
         stored.title.as_deref(),
+        stored.link_title.as_deref(),
+        stored.link_description.as_deref(),
         stored.clip.text_content.as_deref(),
         Some(stored.clip.preview.as_str()),
         stored.clip.source_app.as_deref(),
@@ -1203,6 +1358,9 @@ fn row_to_stored_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredClip> {
         raw_blob_path: row.get(5)?,
         raw_mime: row.get(6)?,
         thumb_path: row.get(7)?,
+        link_title: row.get(19)?,
+        link_description: row.get(20)?,
+        favicon_path: row.get(21)?,
         device_id: row.get(17)?,
         deleted_at: row.get(18)?,
     })
@@ -1238,4 +1396,278 @@ fn row_to_stored_collection_item(
         device_id: row.get(5)?,
         deleted_at: row.get(6)?,
     })
+}
+
+#[cfg(test)]
+mod v04_tests {
+    use super::*;
+    use glaze_core::hash::sha256_hex;
+
+    fn sample_clip(id: &str, kind: ClipKind, text: &str, ts: i64) -> StoredClip {
+        StoredClip::from_clip(
+            Clip {
+                id: id.to_string(),
+                content_hash: sha256_hex(text.as_bytes()),
+                kind,
+                text_content: Some(text.to_string()),
+                preview: text.to_string(),
+                source_app: Some("Safari".to_string()),
+                source_bundle_id: None,
+                language: None,
+                domain: None,
+                color_hex: None,
+                color_rgba: None,
+                image_width: None,
+                image_height: None,
+                file_paths: Vec::new(),
+                byte_size: text.len() as u64,
+                pinned: false,
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            },
+            "dev-a",
+        )
+    }
+
+    #[test]
+    fn migrates_v03_database_and_persists_link_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "glazeclip-v04-mig-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("history.db");
+
+        // Create legacy v0.3 schema (including FTS5 & triggers) without link_title / link_description / favicon_path
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    title TEXT,
+                    content TEXT,
+                    blob_path TEXT,
+                    raw_blob_path TEXT,
+                    raw_mime TEXT,
+                    thumb_path TEXT,
+                    width INTEGER,
+                    height INTEGER,
+                    byte_size INTEGER,
+                    preview TEXT,
+                    source_app TEXT,
+                    hash TEXT UNIQUE NOT NULL,
+                    pinned INTEGER DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    device_id TEXT NOT NULL,
+                    deleted_at INTEGER NULL
+                );
+                CREATE VIRTUAL TABLE clips_fts USING fts5(
+                    content,
+                    title,
+                    source_app,
+                    content='clips',
+                    content_rowid='rowid',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TRIGGER clips_ai AFTER INSERT ON clips
+                WHEN new.deleted_at IS NULL
+                BEGIN
+                    INSERT INTO clips_fts(rowid, content, title, source_app)
+                    VALUES (new.rowid, new.content, new.title, new.source_app);
+                END;
+                INSERT INTO clips (
+                    id, type, content, byte_size, preview, source_app, hash,
+                    pinned, created_at, updated_at, device_id
+                ) VALUES (
+                    'legacy-1', 'link', 'https://rust-lang.org', 21, 'https://rust-lang.org',
+                    'Safari', 'legacyhash', 0, 1000, 1000, 'dev-old'
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening with v0.4 HistoryStore must migrate seamlessly & idempotently
+        let store = HistoryStore::open(&db_path).unwrap();
+        let fetched = store.get_clip("legacy-1", false).unwrap().unwrap();
+        assert_eq!(fetched.link_title, None);
+        assert_eq!(fetched.link_description, None);
+        assert_eq!(fetched.favicon_path, None);
+
+        assert!(store
+            .update_clip_link_metadata(
+                "legacy-1",
+                Some("Rust Programming Language"),
+                Some("Empowering everyone to build reliable software."),
+                Some("thumbs/rust-og.webp"),
+                Some("favicons/rust.png"),
+            )
+            .unwrap());
+
+        let updated = store.get_clip("legacy-1", false).unwrap().unwrap();
+        assert_eq!(
+            updated.link_title.as_deref(),
+            Some("Rust Programming Language")
+        );
+        assert_eq!(
+            updated.link_description.as_deref(),
+            Some("Empowering everyone to build reliable software.")
+        );
+        assert_eq!(updated.thumb_path.as_deref(), Some("thumbs/rust-og.webp"));
+        assert_eq!(updated.favicon_path.as_deref(), Some("favicons/rust.png"));
+
+        // Re-opening again is completely idempotent
+        drop(store);
+        let reopened = HistoryStore::open(&db_path).unwrap();
+        let again = reopened.get_clip("legacy-1", false).unwrap().unwrap();
+        assert_eq!(again.link_title, updated.link_title);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_metadata_roundtrips_through_upsert_batch_search_and_sync() {
+        let mut store = HistoryStore::open_in_memory().unwrap();
+
+        let mut c1 = sample_clip("l1", ClipKind::Link, "https://example.com/prism", 1000);
+        c1.link_title = Some("Kinetic Prism".to_string());
+        c1.link_description = Some("Fluid clipboard craft".to_string());
+        c1.favicon_path = Some("fav/prism.png".to_string());
+        store.upsert_clip(&c1).unwrap();
+
+        let mut c2 = sample_clip("l2", ClipKind::Link, "https://docs.rs/glaze", 2000);
+        c2.link_title = Some("Glaze Docs".to_string());
+        c2.link_description = Some("API reference".to_string());
+        c2.favicon_path = Some("fav/docs.png".to_string());
+        store.insert_clips_batch(&[c2]).unwrap();
+
+        let found = store
+            .search_clips("prism", &ClipFilter::default(), 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].link_title.as_deref(), Some("Kinetic Prism"));
+        assert_eq!(
+            found[0].link_description.as_deref(),
+            Some("Fluid clipboard craft")
+        );
+        assert_eq!(found[0].favicon_path.as_deref(), Some("fav/prism.png"));
+
+        // Fuzzy fallback search matches link_title even when URL doesn't contain it
+        let fuzzy = store
+            .search_clips("API reference", &ClipFilter::default(), 10)
+            .unwrap();
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].clip.id, "l2");
+
+        // Sync export & apply preserves link metadata
+        let changes = store.export_changes_since(0).unwrap();
+        let mut peer = HistoryStore::open_in_memory().unwrap();
+        peer.apply_remote_changes(&changes).unwrap();
+        let synced = peer.get_clip("l1", false).unwrap().unwrap();
+        assert_eq!(synced.link_title.as_deref(), Some("Kinetic Prism"));
+        assert_eq!(synced.favicon_path.as_deref(), Some("fav/prism.png"));
+    }
+
+    #[test]
+    fn update_clip_content_updates_fields_and_fts5_index() {
+        let mut store = HistoryStore::open_in_memory().unwrap();
+        let c = sample_clip("edit-1", ClipKind::Text, "original alpha token", 1000);
+        store.upsert_clip(&c).unwrap();
+
+        let new_text = "rewritten omega snippet";
+        let new_hash = sha256_hex(new_text.as_bytes());
+        let ok = store
+            .update_clip_content(
+                "edit-1",
+                new_text,
+                "rewritten omega",
+                &new_hash,
+                5000,
+                "dev-b",
+            )
+            .unwrap();
+        assert!(ok);
+
+        let fetched = store.get_clip("edit-1", false).unwrap().unwrap();
+        assert_eq!(fetched.clip.text_content.as_deref(), Some(new_text));
+        assert_eq!(fetched.clip.preview, "rewritten omega");
+        assert_eq!(fetched.clip.content_hash, new_hash);
+        assert_eq!(fetched.clip.byte_size, new_text.len() as u64);
+        assert_eq!(fetched.clip.updated_at_ms, 5000);
+        assert_eq!(fetched.device_id, "dev-b");
+
+        // FTS5 index reflects the edited text and drops the old text
+        let by_new = store
+            .search_clips("omega", &ClipFilter::default(), 10)
+            .unwrap();
+        assert_eq!(by_new.len(), 1);
+        assert_eq!(by_new[0].clip.id, "edit-1");
+
+        let by_old = store
+            .search_clips("alpha", &ClipFilter::default(), 10)
+            .unwrap();
+        assert!(by_old.is_empty());
+
+        // Non-existent ID returns false
+        assert!(!store
+            .update_clip_content("missing", "x", "x", "h", 6000, "dev-b")
+            .unwrap());
+    }
+
+    #[test]
+    fn update_collection_renames_recolors_and_reorders() {
+        let store = HistoryStore::open_in_memory().unwrap();
+
+        let make_col = |id: &str, name: &str, sort: i32| {
+            StoredCollection::from_collection(
+                Collection {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    color_hex: Some("#3B82F6".to_string()),
+                    icon: Some("pin".to_string()),
+                    sort_order: sort,
+                    created_at_ms: 1000,
+                    updated_at_ms: 1000,
+                },
+                "dev-a",
+            )
+        };
+
+        store
+            .upsert_collection(&make_col("col-1", "Work", 0))
+            .unwrap();
+        store
+            .upsert_collection(&make_col("col-2", "Design", 1))
+            .unwrap();
+
+        assert!(store
+            .update_collection(
+                "col-2",
+                "Brand Kit",
+                Some("#F97316"),
+                Some("palette"),
+                -1,
+                3000,
+                "dev-b",
+            )
+            .unwrap());
+
+        let cols = store.list_collections().unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].collection.id, "col-2");
+        assert_eq!(cols[0].collection.name, "Brand Kit");
+        assert_eq!(cols[0].collection.color_hex.as_deref(), Some("#F97316"));
+        assert_eq!(cols[0].collection.icon.as_deref(), Some("palette"));
+        assert_eq!(cols[0].collection.sort_order, -1);
+        assert_eq!(cols[0].collection.updated_at_ms, 3000);
+        assert_eq!(cols[0].device_id, "dev-b");
+
+        assert!(!store
+            .update_collection("missing", "Nope", None, None, 0, 4000, "dev-b")
+            .unwrap());
+    }
 }

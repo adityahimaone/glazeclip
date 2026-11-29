@@ -1,6 +1,7 @@
 //! Native macOS AppKit + Core Graphics + Core Text + Liquid Glass UI layer.
 
 pub mod app;
+pub mod detail_window;
 pub mod glass;
 pub mod http;
 pub mod icons;

@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use glaze_clipboard::MockClipboardBackend;
+use glaze_clipboard::{ClipboardPolicy, MockClipboardBackend};
 use glaze_core::hash::sha256_hex;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, RawClipboardPayload};
 use glaze_core::search::score_fuzzy;
+use glaze_core::spring::ScrollPhysics;
 use glaze_core::theme::{
     AccentPreset, ColorMode, CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity,
 };
@@ -33,7 +34,7 @@ use zeroize::Zeroizing;
 use crate::controller::{AppController, IngestOutcome, PasteOutcome};
 use crate::settings::AppSettings;
 
-/// Runs all 8 automated end-to-end checks in a temporary data directory.
+/// Runs all 9 automated end-to-end checks in a temporary data directory.
 pub fn run_self_test() -> Result<(), String> {
     let tmp_dir = std::env::temp_dir().join(format!("glazeclip_self_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -512,10 +513,145 @@ pub fn run_self_test() -> Result<(), String> {
         }
     }
 
+    // 9. v0.4 Kinetic Prism: ScrollPhysics max-scroll clamp, Pinboard rename/reorder,
+    //    edit_clip_text FTS5 update, and paste_queue sequential pop
+    {
+        // 9a. ScrollPhysics max-scroll clamp, rubber-band cap, and zero-CPU settle
+        let mut sp = ScrollPhysics::new();
+        sp.set_bounds(1500.0, 500.0);
+        if sp.max_scroll != 1000.0 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "ScrollPhysics max_scroll mismatch: {}",
+                sp.max_scroll
+            ));
+        }
+        sp.scroll_to(5000.0);
+        if sp.target != 1000.0 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!("ScrollPhysics upper clamp failed: {}", sp.target));
+        }
+        sp.scroll_to(-500.0);
+        if sp.target != 0.0 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!("ScrollPhysics lower clamp failed: {}", sp.target));
+        }
+        sp.scroll_to(1000.0);
+        sp.step(0.016, true);
+        for _ in 0..30 {
+            sp.apply_wheel(80.0);
+        }
+        if sp.target <= 1000.0 || sp.target > 1000.0 + ScrollPhysics::MAX_OVERSCROLL {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "ScrollPhysics overscroll cap failed: {}",
+                sp.target
+            ));
+        }
+        sp.release_overscroll();
+        if sp.target != 1000.0 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("ScrollPhysics release_overscroll did not clamp to max_scroll".to_string());
+        }
+        let mut settled = false;
+        for _ in 0..120 {
+            if !sp.step(0.016, false) {
+                settled = true;
+                break;
+            }
+        }
+        if !settled || sp.offset != 1000.0 || sp.velocity != 0.0 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("ScrollPhysics failed to settle to 0% idle CPU".to_string());
+        }
+
+        // 9b. Pinboard rename & reorder
+        let col_a = ctrl.create_collection("Board A", Some("#06B6D4"))?;
+        let col_b = ctrl.create_collection("Board B", Some("#8B5CF6"))?;
+        if !ctrl.rename_collection(&col_a, "Prism Board")? {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("rename_collection failed".to_string());
+        }
+        if !ctrl.reorder_collection(&col_b, -1)? {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("reorder_collection failed".to_string());
+        }
+        if ctrl.collections.len() < 2
+            || ctrl.collections[0].collection.id != col_b
+            || ctrl.collections[1].collection.id != col_a
+            || ctrl.collections[1].collection.name != "Prism Board"
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("pinboard rename/reorder state mismatch".to_string());
+        }
+
+        // 9c. edit_clip_text FTS5 update (clear step 8's SelfRecordGuard before synthetic ingest)
+        ctrl.policy = ClipboardPolicy::new();
+        let now = Instant::now();
+        let edit_id = match ctrl.ingest_clipboard_payload(
+            &RawClipboardPayload {
+                plain_text: Some("before_inline_edit_cobalt".to_string()),
+                source_app: Some("Notes".to_string()),
+                ..RawClipboardPayload::default()
+            },
+            now,
+        )? {
+            IngestOutcome::Stored(id) => id,
+            other => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("expected Stored for edit test, got {other:?}"));
+            }
+        };
+        if !ctrl.edit_clip_text(&edit_id, "after_inline_edit_prism")? {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("edit_clip_text returned false".to_string());
+        }
+        let hits_new = ctrl
+            .history
+            .search_clips("after_inline_edit_prism", &ClipFilter::default(), 10)
+            .map_err(|e| format!("search_clips after edit failed: {e}"))?;
+        let hits_old = ctrl
+            .history
+            .search_clips("before_inline_edit_cobalt", &ClipFilter::default(), 10)
+            .map_err(|e| format!("search_clips old token failed: {e}"))?;
+        if hits_new.len() != 1 || hits_new[0].clip.id != edit_id || !hits_old.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("edit_clip_text FTS5 re-index verification failed".to_string());
+        }
+
+        // 9d. paste_queue sequential pop
+        let q_id_first = ctrl.visible_clips[0].clip.id.clone();
+        let q_id_second = ctrl.visible_clips[1].clip.id.clone();
+        if ctrl.toggle_queue_clip_by_index(0) != Some(1)
+            || ctrl.toggle_queue_clip_by_index(1) != Some(2)
+            || ctrl.queue_position(&q_id_first) != Some(1)
+            || ctrl.queue_position(&q_id_second) != Some(2)
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("paste_queue enqueue/position verification failed".to_string());
+        }
+        let q_backend = MockClipboardBackend::new();
+        let pop1 = ctrl.paste_next_in_queue(false, &q_backend)?;
+        let pop2 = ctrl.paste_next_in_queue(false, &q_backend)?;
+        let pop3 = ctrl.paste_next_in_queue(false, &q_backend)?;
+        let pop1_ok = matches!(
+            pop1,
+            Some(PasteOutcome::DirectPasted { ref clip_id, .. }) if clip_id == &q_id_first
+        );
+        let pop2_ok = matches!(
+            pop2,
+            Some(PasteOutcome::DirectPasted { ref clip_id, .. }) if clip_id == &q_id_second
+        );
+        if !pop1_ok || !pop2_ok || pop3.is_some() || q_backend.paste_count() != 2 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("paste_queue sequential pop verification failed".to_string());
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     println!(
-        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok settings_v3=ok pill_corners=ok pastepal_flow=ok thumb_png=ok rss_mb={rss_mb:.2}",
+        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok settings_v4=ok pill_corners=ok pastepal_flow=ok thumb_png=ok v04_kinetic=ok rss_mb={rss_mb:.2}",
         panel_size.0 as u32,
         panel_size.1 as u32
     );
