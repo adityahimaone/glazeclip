@@ -22,12 +22,11 @@ use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSColor, NSCompositingOperation,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
-    NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSScreen, NSStringDrawing, NSText, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSScreen,
+    NSStringDrawing, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGMutablePath};
@@ -176,14 +175,19 @@ pub fn compute_panel_frame(
             }
             PanelEdge::Left => {
                 let w = f64::from(density.vertical_panel_width());
-                let h = vis.size.height.max(360.0);
-                NSRect::new(NSPoint::new(full.origin.x, vis.origin.y), NSSize::new(w, h))
+                let top = vis.origin.y + vis.size.height;
+                let h = (top - full.origin.y).max(360.0);
+                NSRect::new(
+                    NSPoint::new(full.origin.x, full.origin.y),
+                    NSSize::new(w, h),
+                )
             }
             PanelEdge::Right => {
                 let w = f64::from(density.vertical_panel_width());
-                let h = vis.size.height.max(360.0);
+                let top = vis.origin.y + vis.size.height;
+                let h = (top - full.origin.y).max(360.0);
                 NSRect::new(
-                    NSPoint::new(full.origin.x + full.size.width - w, vis.origin.y),
+                    NSPoint::new(full.origin.x + full.size.width - w, full.origin.y),
                     NSSize::new(w, h),
                 )
             }
@@ -1320,7 +1324,9 @@ impl GlazePanel {
             ]
         };
 
-        panel.setLevel(NSFloatingWindowLevel);
+        // Above macOS Dock (kCGDockWindowLevel = 20) and menu bar (24), below popup menus (101).
+        const GLAZE_PANEL_LEVEL: isize = 27;
+        panel.setLevel(GLAZE_PANEL_LEVEL);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);

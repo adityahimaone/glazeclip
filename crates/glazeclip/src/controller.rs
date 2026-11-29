@@ -1026,10 +1026,12 @@ impl AppController {
             GlazeTheme::Pill => {
                 self.settings.frame_mode = PanelFrameMode::FloatingDeck;
             }
-            GlazeTheme::LiquidGlaze => {
+            GlazeTheme::LiquidGlaze
+            | GlazeTheme::ObsidianCeramic
+            | GlazeTheme::AlabasterStudio
+            | GlazeTheme::TokyoDusk => {
                 self.settings.frame_mode = PanelFrameMode::FlushDocked;
             }
-            _ => {}
         }
         let _ = self.save_settings();
     }
