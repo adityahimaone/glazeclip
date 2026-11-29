@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use glaze_clipboard::ClipboardBackend;
+use glaze_core::theme::PanelEdge;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, LoadIconW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, IDI_APPLICATION,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_RBUTTONUP,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_RBUTTONUP,
     WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
 };
 
@@ -49,6 +50,12 @@ const CMD_SYNC_NOW: usize = 2004;
 const CMD_CHECK_UPDATES: usize = 2005;
 const CMD_LAUNCH_AT_LOGIN: usize = 2006;
 const CMD_QUIT: usize = 2007;
+const CMD_SETTINGS: usize = 2008;
+const CMD_KEEP_PINNED: usize = 2009;
+const CMD_DOCK_BOTTOM: usize = 2010;
+const CMD_DOCK_TOP: usize = 2011;
+const CMD_DOCK_LEFT: usize = 2012;
+const CMD_DOCK_RIGHT: usize = 2013;
 
 /// Registry path for Windows Launch-at-Login.
 const RUN_REG_SUBKEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -208,11 +215,18 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         return;
     };
 
-    let (paused, launch_at_login) = ctx
+    let (paused, launch_at_login, panel_pinned, panel_edge) = ctx
         .controller
         .lock()
-        .map(|c| (c.policy.paused, c.launch_at_login))
-        .unwrap_or((false, false));
+        .map(|c| {
+            (
+                c.policy.paused,
+                c.launch_at_login,
+                c.settings.panel_pinned,
+                c.settings.panel_edge,
+            )
+        })
+        .unwrap_or((false, false, false, PanelEdge::Bottom));
 
     let _ = AppendMenuW(
         menu,
@@ -220,6 +234,66 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         CMD_SHOW_PANEL,
         w!("Show GlazeClip\tCtrl+Shift+V"),
     );
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings…\tCtrl+,"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING
+            | if panel_pinned {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        CMD_KEEP_PINNED,
+        w!("Keep Panel Pinned\tCtrl+P"),
+    );
+
+    if let Ok(dock_menu) = CreatePopupMenu() {
+        let _ = AppendMenuW(
+            dock_menu,
+            MF_STRING
+                | if panel_edge == PanelEdge::Bottom {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_DOCK_BOTTOM,
+            w!("Bottom"),
+        );
+        let _ = AppendMenuW(
+            dock_menu,
+            MF_STRING
+                | if panel_edge == PanelEdge::Top {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_DOCK_TOP,
+            w!("Top"),
+        );
+        let _ = AppendMenuW(
+            dock_menu,
+            MF_STRING
+                | if panel_edge == PanelEdge::Left {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_DOCK_LEFT,
+            w!("Left"),
+        );
+        let _ = AppendMenuW(
+            dock_menu,
+            MF_STRING
+                | if panel_edge == PanelEdge::Right {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_DOCK_RIGHT,
+            w!("Right"),
+        );
+        let _ = AppendMenuW(menu, MF_POPUP, dock_menu.0 as usize, w!("Dock Position"));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(
         menu,
@@ -314,6 +388,32 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
                 CMD_SHOW_PANEL => ctx.panel.toggle(),
+                CMD_SETTINGS => ctx.panel.open_settings(),
+                CMD_KEEP_PINNED => {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let pinned = ctrl.toggle_panel_pinned();
+                        ctrl.toast_message = Some(if pinned {
+                            "Panel pinned (stays open on paste)".to_string()
+                        } else {
+                            "Panel unpinned".to_string()
+                        });
+                    }
+                    ctx.panel.request_repaint();
+                }
+                CMD_DOCK_BOTTOM | CMD_DOCK_TOP | CMD_DOCK_LEFT | CMD_DOCK_RIGHT => {
+                    let edge = match cmd {
+                        CMD_DOCK_TOP => PanelEdge::Top,
+                        CMD_DOCK_LEFT => PanelEdge::Left,
+                        CMD_DOCK_RIGHT => PanelEdge::Right,
+                        _ => PanelEdge::Bottom,
+                    };
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        ctrl.set_panel_edge(edge);
+                        ctrl.toast_message = Some(format!("Docked: {}", edge.display_name()));
+                    }
+                    ctx.panel.apply_dock_layout();
+                    ctx.panel.request_repaint();
+                }
                 CMD_PAUSE_RECORDING => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
                         ctrl.policy.paused = !ctrl.policy.paused;

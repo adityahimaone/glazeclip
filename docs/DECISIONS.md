@@ -1,6 +1,6 @@
 # GlazeClip Architectural Decision Records (ADRs)
 
-This document records the settled architectural decisions for GlazeClip MVP v0.1 (v2.2 plan). All 11 ADRs are accepted and binding across all crates in the workspace.
+This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`) and v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`). All ADRs are accepted and binding across all crates in the workspace.
 
 ---
 
@@ -159,3 +159,94 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - **Strip Tracking URL:** Strips known tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`, `igshid`, etc.) while **explicitly preserving** OAuth and auth parameters (`code`, `state`, `token`, `access_token`, `id_token`, `nonce`, `redirect_uri`). Exposed as an explicit per-Link-card action, plus an opt-in auto-strip setting (**default OFF**).
 - **Consequences:**
   - Users get instant plain-text override with `Shift` and one-click clean links without ever breaking login/OAuth flows.
+
+---
+
+## ADR-012: 4-Edge Dockable Deck
+
+- **Status:** accepted (2026-11-29)
+- **Context:** A fixed bottom strip works well on widescreen monitors, but users on vertical displays, ultrawides, or notch-free top bars often prefer docking their clipboard shelf to the Top, Left, or Right edge, and choosing between a floating deck or a flush screen-edge dock.
+- **Decision:** Introduce a 4-edge dockable deck layout in `glaze-core::theme` / `glaze-core::layout` and native panel controllers:
+  - **`PanelEdge`:** `Bottom` (default), `Top`, `Left`, `Right`.
+  - **`PanelFrameMode`:** `FloatingDeck` (12 px inset margin from screen edges, rounded 18 px outer frame) or `FlushDocked` (0 px edge margin, flat docked edge).
+  - **`ShelfDensity`:** `Compact`, `Comfortable` (default), `Spacious` — scaling card dimensions, spacing, and typography cleanly.
+  - **Adaptive Orientation:** `Bottom`/`Top` render a horizontal scrollable card strip with a single-row top chrome bar; `Left`/`Right` adapt to a 2-row compact header + vertical scrollable card stack.
+  - **Spring Slide-In:** The panel animates from the active `PanelEdge` using critically-damped spring math, pausing `CADisplayLink` / `FrameClock` as soon as settled.
+- **Consequences:**
+  - Users can dock GlazeClip to any screen edge without losing ergonomic density or zero-idle performance.
+  - Layout math stays pure Rust and deterministic across macOS and Windows.
+
+---
+
+## ADR-013: Keep-Panel-Pinned Mode
+
+- **Status:** accepted (2026-11-29)
+- **Context:** By default, a non-activating clipboard panel dismisses on outside click and immediately after pasting. When comparing, organizing, or pasting multiple clips in sequence, repeatedly reopening the panel adds friction.
+- **Decision:** Add a `panel_pinned` toggle (`PinnedMode`) accessible via a pushpin button in the top chrome bar and keyboard shortcut **`⌘P`** (macOS) / **`Ctrl+P`** (Windows):
+  - When pinned, the panel stays open across outside clicks and after pasting a clip (while still preserving non-activating focus so Direct Auto-Paste targets the active app).
+  - Pressing `Esc` or toggling `⌘P`/`Ctrl+P` again unpins/dismisses the panel.
+- **Consequences:**
+  - Multi-clip workflows and Pinboard curation become effortless without sacrificing the fast single-paste default.
+
+---
+
+## ADR-014: Signature Glaze Theme Engine
+
+- **Status:** accepted (2026-11-29)
+- **Context:** A single dark-glass preset does not suit every workspace, ambient lighting condition, or accessibility preference.
+- **Decision:** Implement a pure-Rust `ThemePalette` engine in `glaze-core::theme` shared by both AppKit/CoreGraphics and Win32/Direct2D:
+  - **4 `GlazeTheme` presets:** `LiquidGlaze` (translucent native glass), `ObsidianCeramic` (deep matte obsidian with crisp hairline specular borders), `AlabasterStudio` (high-legibility warm studio light), and `TokyoDusk` (twilight indigo-slate with luminous accents).
+  - **`ColorMode`:** `System`, `Dark`, `Light` — resolving automatically against OS appearance when set to `System`.
+  - **7 `AccentPreset`s:** Curated high-contrast accent hues for selection rings, active tabs, and interactive pills.
+  - **Concentric Radii Geometry:** Strict `18 px` outer deck / `14 px` card / `8 px` inner pill & badge radius hierarchy for optical harmony.
+- **Consequences:**
+  - Visual polish and contrast remain consistent across macOS and Windows with zero runtime CSS/WebView overhead.
+
+---
+
+## ADR-015: Unified Top Chrome Bar, Interactive Pinboards & Tactile Card Anatomy
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Early MVP cards displayed plain text badges and minimal Pinboard management, making it harder to scan visual clips, inspect colors/code, or organize collections directly from the deck.
+- **Decision:** Upgrade the deck chrome and card anatomy:
+  - **Unified Top Chrome Bar:** Houses instant search, interactive Pinboard tabs with color dots, a **`+`** quick Pinboard creator, Keep-Pinned pushpin toggle, and Settings gear (`⚙️`). Right-clicking a Pinboard tab or card opens a native context menu (rename, recolor, delete, assign to Pinboard).
+  - **Tactile Card Anatomy:** Render real OS source-app icons, real external PNG thumbnails for Image clips, per-token syntax-colored Code previews using `glaze-core::lexer`, Color cards with automatic WCAG contrast pills, Link cards with a clean-URL / strip-tracking badge, and tabular-numeral (`tnum`) timestamps and byte/character metrics.
+- **Consequences:**
+  - Clips are visually distinguishable at a glance while keeping rendering 100% native (Core Graphics / Direct2D) and under frame budget.
+
+---
+
+## ADR-016: Zero-Idle Native Settings Window
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Exposing themes, docking, Pinboards, Privacy/Vault, and Sync/Updates configuration requires a dedicated Settings UI without violating the zero-idle RAM/CPU budget.
+- **Decision:** Build a native Settings window opened via **`⌘,`** (macOS) / **`Ctrl+,`** (Windows) or the **`⚙️`** chrome button:
+  - **6 `SettingsSection` sidebar panes:** `General`, `Appearance & Themes`, `Panel & Docking`, `Pinboards`, `Privacy & Vault`, and `Sync & Updates`.
+  - **Zero-Idle Lifecycle:** Window views and controls are allocated lazily on open and completely freed on close, leaving zero idle memory or timer overhead when dismissed.
+  - **Persistence:** All preferences are stored in SQLite `settings_kv` inside `history.db` and applied live to the running panel.
+- **Consequences:**
+  - Full power-user configurability with zero background resource penalty.
+
+---
+
+## ADR-017: Gemini-Generated Refractive App Icon & Vector Template Menu Bar Icon
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Placeholder `"GC"` text in the macOS menu bar and a missing `.icns`/`.ico` bundle icon make the app look unfinished in Finder, Spotlight, Dock, and Windows Explorer.
+- **Decision:**
+  - Ship a Gemini-generated refractive prism/glass app icon packaged into `crates/glazeclip/assets/AppIcon.icns` (macOS), `crates/glazeclip/assets/app.ico` (Windows), and `docs/brand/app-icon.png` (documentation/README).
+  - Replace the `"GC"` menu bar string with a crisp **18×18 pt vector template icon** (`setTemplate(true)` on macOS `NSStatusItem`) so it adapts automatically to light/dark menu bars and vibrancy.
+- **Consequences:**
+  - Native macOS and Windows OS integration across Finder, Spotlight, Taskbar, and Menu Bar.
+
+---
+
+## ADR-018: Local macOS `.app` Bundle Packaging & `v0.2.0` GitHub Release Pipeline
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Running a bare `target/release/glazeclip` binary does not load `Info.plist` (`LSUIElement`, `CFBundleIconFile`, `NSAccessibilityUsageDescription`) or display the app icon in macOS System Settings and Finder.
+- **Decision:**
+  - Provide an executable `scripts/bundle-macos.sh` script that assembles `dist/GlazeClip.app/Contents/{MacOS,Resources}` from `target/release/glazeclip`, `crates/glazeclip/Info.plist`, and `crates/glazeclip/assets/AppIcon.icns` (when present), then applies ad-hoc signing (`codesign --force --deep -s - dist/GlazeClip.app`) for clean local launches and Accessibility grants.
+  - Update `.github/workflows/release.yml` so the `v0.2.0` Universal `.dmg` release pipeline copies `crates/glazeclip/assets/AppIcon.icns` into `dist/GlazeClip.app/Contents/Resources/AppIcon.icns` before `codesign` and `hdiutil`.
+- **Consequences:**
+  - One-command local `.app` bundling for development/testing and complete icon-bearing Universal `.dmg` artifacts on tagged GitHub Releases.

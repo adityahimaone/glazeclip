@@ -11,6 +11,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use glaze_core::hash::sha256_hex;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, RawClipboardPayload};
 use glaze_core::search::score_fuzzy;
+use glaze_core::theme::{
+    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity,
+};
 use glaze_crypto::{
     decrypt_vault_item, derive_master_key, encrypt_vault_item, generate_salt, Argon2Params,
     CryptoError, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
@@ -26,6 +29,7 @@ use glaze_updater::{
 use zeroize::Zeroizing;
 
 use crate::controller::{AppController, IngestOutcome};
+use crate::settings::AppSettings;
 
 /// Runs all 8 automated end-to-end checks in a temporary data directory.
 pub fn run_self_test() -> Result<(), String> {
@@ -329,10 +333,85 @@ pub fn run_self_test() -> Result<(), String> {
         }
     }
 
+    // 8. v0.2 AppSettings persistence roundtrip, all 4 GlazeThemes, all 4 PanelEdges, and PNG thumbnail generation
+    {
+        ctrl.set_theme(GlazeTheme::TokyoDusk);
+        ctrl.set_color_mode(ColorMode::Dark);
+        ctrl.set_accent(AccentPreset::Violet);
+        ctrl.set_panel_edge(PanelEdge::Right);
+        ctrl.set_frame_mode(PanelFrameMode::FlushDocked);
+        ctrl.set_density(ShelfDensity::Compact);
+        assert!(ctrl.toggle_panel_pinned());
+
+        let reloaded = AppSettings::load_from_store(&ctrl.history);
+        if reloaded != ctrl.settings {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("AppSettings persistence roundtrip mismatch".to_string());
+        }
+
+        // Verify all 4 themes resolve valid palettes
+        if GlazeTheme::all().len() != 4 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("expected 4 GlazeTheme presets".to_string());
+        }
+        for &theme in GlazeTheme::all() {
+            ctrl.set_theme(theme);
+            let pal = ctrl.palette(true);
+            if pal.text_primary == pal.panel_bg {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("invalid palette for theme {theme:?}"));
+            }
+        }
+
+        // Verify all 4 panel edges cycle cleanly
+        if PanelEdge::all().len() != 4 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("expected 4 PanelEdge values".to_string());
+        }
+        ctrl.set_panel_edge(PanelEdge::Bottom);
+        let mut visited = Vec::with_capacity(4);
+        for _ in 0..4 {
+            visited.push(ctrl.cycle_panel_edge());
+        }
+        if visited
+            != [
+                PanelEdge::Left,
+                PanelEdge::Top,
+                PanelEdge::Right,
+                PanelEdge::Bottom,
+            ]
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!("unexpected PanelEdge cycle order: {visited:?}"));
+        }
+
+        // Verify write_thumbnail_png generation via BlobManager
+        let seed_hash = sha256_hex(b"self-test-thumb-seed");
+        let rgba = vec![180u8; 64 * 64 * 4];
+        let (seed_png_path, _, _) = ctrl
+            .blobs
+            .write_thumbnail_rgba(&seed_hash, &rgba, 64, 64)
+            .map_err(|e| format!("write_thumbnail_rgba failed: {e}"))?;
+        let png_bytes =
+            std::fs::read(&seed_png_path).map_err(|e| format!("read seed png failed: {e}"))?;
+        let png_hash = sha256_hex(&png_bytes);
+        let (thumb_path, tw, th) = ctrl
+            .blobs
+            .write_thumbnail_png(&png_hash, &png_bytes)
+            .map_err(|e| format!("write_thumbnail_png failed: {e}"))?;
+        if !thumb_path.exists() || tw != 64 || th != 64 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "write_thumbnail_png produced unexpected output: path={} dims={tw}x{th}",
+                thumb_path.display()
+            ));
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     println!(
-        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok rss_mb={rss_mb:.2}",
+        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok settings_v2=ok thumb_png=ok rss_mb={rss_mb:.2}",
         panel_size.0 as u32,
         panel_size.1 as u32
     );

@@ -1,5 +1,6 @@
 //! Shared pure-Rust application controller for GlazeClip (macOS & Windows).
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,9 @@ use glaze_core::glass::{accent_for_kind, GlassTokens};
 use glaze_core::hash::sha256_hex;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, Collection, RawClipboardPayload, Rgba};
 use glaze_core::secret_guard::{guard_secret, EphemeralSecret};
+use glaze_core::theme::{
+    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
+};
 use glaze_core::transform::{resolve_plain_text, strip_tracking_url};
 use glaze_crypto::{
     create_canary, derive_master_key, generate_salt, verify_canary, Argon2Params, Canary,
@@ -18,11 +22,12 @@ use glaze_crypto::{
 };
 use glaze_storage::{
     BlobManager, HistoryStore, StoredClip, StoredCollection, VaultItemRecord, VaultStore,
-    DEFAULT_MAX_UNPINNED,
 };
 use glaze_sync::{DeviceIdentity, PairingOffer};
 use glaze_updater::UpdateScheduler;
 use zeroize::Zeroizing;
+
+use crate::settings::{AppSettings, SettingsSection};
 
 /// Active tab in the GlazeClip panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +71,12 @@ pub struct AppController {
     pub updater: UpdateScheduler,
 
     // UI state
+    pub settings: AppSettings,
     pub active_tab: ActiveTab,
     pub search_query: String,
+    pub search_expanded: bool,
+    pub settings_open: bool,
+    pub active_settings_section: SettingsSection,
     pub filter: ClipFilter,
     pub visible_clips: Vec<StoredClip>,
     pub collections: Vec<StoredCollection>,
@@ -101,6 +110,16 @@ impl AppController {
         let updater = UpdateScheduler::open(data_dir.join("update.json"))
             .map_err(|e| format!("failed to open update scheduler: {e}"))?;
 
+        let settings = AppSettings::load_from_store(&history);
+        let dark_mode_override = match settings.color_mode {
+            ColorMode::System => None,
+            ColorMode::Dark => Some(true),
+            ColorMode::Light => Some(false),
+        };
+        let always_plain_text = settings.always_plain_text;
+        let auto_strip_tracking_url = settings.auto_strip_tracking_url;
+        let launch_at_login = settings.launch_at_login;
+
         let device_id = format!("glaze-{}", std::process::id());
         let device_identity = DeviceIdentity::generate(&device_id)
             .map_err(|e| format!("failed to generate device identity: {e}"))?;
@@ -118,21 +137,25 @@ impl AppController {
             device_identity,
             active_pairing_offer: None,
             updater,
+            settings,
             active_tab: ActiveTab::History,
             search_query: String::new(),
+            search_expanded: false,
+            settings_open: false,
+            active_settings_section: SettingsSection::General,
             filter: ClipFilter::default(),
             visible_clips: Vec::new(),
             collections: Vec::new(),
             vault_items: Vec::new(),
             selected_index: 0,
-            always_plain_text: false,
-            auto_strip_tracking_url: false, // Default OFF per ADR-011
+            always_plain_text,
+            auto_strip_tracking_url, // Default OFF per ADR-011
             reduce_transparency: false,
             reduce_motion: false,
-            dark_mode_override: None,
+            dark_mode_override,
             panel_visible: false,
             quick_look_open: false,
-            launch_at_login: false,
+            launch_at_login,
             toast_message: None,
             next_seq: 1,
         };
@@ -220,15 +243,31 @@ impl AppController {
         }
 
         let clip_id = self.next_id("clip");
+        let mut blob_path = None;
         let mut raw_blob_path = None;
         let mut raw_mime = None;
+        let mut thumb_path = None;
+        let mut image_width = classified.image_dimensions.map(|(w, _)| w);
+        let mut image_height = classified.image_dimensions.map(|(_, h)| h);
         if let Some(ref img) = payload.image_bytes {
             let path = self
                 .blobs
                 .write_blob(&content_hash, img)
                 .map_err(|e| format!("failed to write image blob: {e}"))?;
-            raw_blob_path = Some(path.to_string_lossy().into_owned());
+            let path_str = path.to_string_lossy().into_owned();
+            blob_path = Some(path_str.clone());
+            raw_blob_path = Some(path_str);
             raw_mime = Some("image/png".to_string());
+
+            if let Ok((tp, tw, th)) = self.blobs.write_thumbnail_png(&content_hash, img) {
+                thumb_path = Some(tp.to_string_lossy().into_owned());
+                if image_width.is_none() {
+                    image_width = Some(tw);
+                }
+                if image_height.is_none() {
+                    image_height = Some(th);
+                }
+            }
         }
 
         let clip = Clip {
@@ -243,8 +282,8 @@ impl AppController {
             domain: classified.domain,
             color_hex: classified.color.as_ref().map(|c| c.hex.clone()),
             color_rgba: classified.color.as_ref().map(|c| c.rgba),
-            image_width: classified.image_dimensions.map(|(w, _)| w),
-            image_height: classified.image_dimensions.map(|(_, h)| h),
+            image_width,
+            image_height,
             file_paths: payload.file_paths.clone(),
             byte_size: hash_bytes.len() as u64,
             pinned: false,
@@ -253,14 +292,16 @@ impl AppController {
         };
 
         let mut stored = StoredClip::from_clip(clip, &self.device_id);
+        stored.blob_path = blob_path;
         stored.raw_blob_path = raw_blob_path;
         stored.raw_mime = raw_mime;
+        stored.thumb_path = thumb_path;
 
         let final_id = self
             .history
             .upsert_clip(&stored)
             .map_err(|e| format!("failed to upsert clip: {e}"))?;
-        let _ = self.history.prune_unpinned(DEFAULT_MAX_UNPINNED);
+        let _ = self.history.prune_unpinned(self.settings.max_history_clips);
         self.refresh_visible_clips()?;
         Ok(IngestOutcome::Stored(final_id))
     }
@@ -515,14 +556,18 @@ impl AppController {
             backend
                 .send_paste_shortcut()
                 .map_err(|e| format!("direct paste failed: {e}"))?;
-            self.panel_visible = false;
+            if self.should_hide_after_paste() {
+                self.panel_visible = false;
+            }
             Ok(PasteOutcome::DirectPasted {
                 clip_id: selected.clip.id,
                 plain_text,
             })
         } else {
             self.toast_message = Some("Copied! Grant Accessibility for Direct Paste".to_string());
-            self.panel_visible = false;
+            if self.should_hide_after_paste() {
+                self.panel_visible = false;
+            }
             Ok(PasteOutcome::CopiedOnly {
                 clip_id: selected.clip.id,
                 plain_text,
@@ -669,12 +714,14 @@ impl AppController {
         }
     }
 
-    /// Esc cascade: close Quick Look -> clear search query -> hide panel.
+    /// Esc cascade: close Quick Look -> clear search query -> collapse search -> hide panel.
     pub fn handle_escape(&mut self) -> Result<(), String> {
         if self.quick_look_open {
             self.quick_look_open = false;
         } else if !self.search_query.is_empty() {
             self.set_search_query(String::new())?;
+        } else if self.search_expanded {
+            self.search_expanded = false;
         } else {
             self.panel_visible = false;
         }
@@ -685,6 +732,170 @@ impl AppController {
         if self.selected_clip().is_some() {
             self.quick_look_open = !self.quick_look_open;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.2 Settings, Theme, Dock, Pinboards, and Sync Helpers
+    // -------------------------------------------------------------------------
+
+    /// Persists the current [`AppSettings`] to `history.db`.
+    pub fn save_settings(&self) -> Result<(), String> {
+        self.settings.save_to_store(&self.history)
+    }
+
+    /// Resolves the active [`ThemePalette`] from user settings and OS state.
+    pub fn palette(&self, system_dark: bool) -> ThemePalette {
+        ThemePalette::resolve(
+            self.settings.theme,
+            self.settings.color_mode,
+            self.settings.accent,
+            system_dark,
+            self.reduce_transparency,
+            self.settings.frame_mode,
+        )
+    }
+
+    pub fn set_theme(&mut self, theme: GlazeTheme) {
+        self.settings.theme = theme;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_color_mode(&mut self, mode: ColorMode) {
+        self.settings.color_mode = mode;
+        self.dark_mode_override = match mode {
+            ColorMode::System => None,
+            ColorMode::Dark => Some(true),
+            ColorMode::Light => Some(false),
+        };
+        let _ = self.save_settings();
+    }
+
+    pub fn set_accent(&mut self, accent: AccentPreset) {
+        self.settings.accent = accent;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_panel_edge(&mut self, edge: PanelEdge) {
+        self.settings.panel_edge = edge;
+        let _ = self.save_settings();
+    }
+
+    pub fn cycle_panel_edge(&mut self) -> PanelEdge {
+        let next = self.settings.panel_edge.next();
+        self.settings.panel_edge = next;
+        let _ = self.save_settings();
+        next
+    }
+
+    pub fn set_frame_mode(&mut self, mode: PanelFrameMode) {
+        self.settings.frame_mode = mode;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_density(&mut self, density: ShelfDensity) {
+        self.settings.density = density;
+        let _ = self.save_settings();
+    }
+
+    pub fn toggle_panel_pinned(&mut self) -> bool {
+        self.settings.panel_pinned = !self.settings.panel_pinned;
+        let _ = self.save_settings();
+        self.settings.panel_pinned
+    }
+
+    pub fn set_always_plain_text(&mut self, val: bool) {
+        self.settings.always_plain_text = val;
+        self.always_plain_text = val;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_auto_strip_tracking_url(&mut self, val: bool) {
+        self.settings.auto_strip_tracking_url = val;
+        self.auto_strip_tracking_url = val;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_max_history_clips(&mut self, limit: usize) {
+        self.settings.max_history_clips = limit;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_launch_at_login(&mut self, val: bool) {
+        self.settings.launch_at_login = val;
+        self.launch_at_login = val;
+        let _ = self.save_settings();
+    }
+
+    /// Cycles the active clip kind filter:
+    /// `None -> Text -> Link -> Image -> Code -> Color -> File -> None`.
+    pub fn cycle_kind_filter(&mut self) -> Option<ClipKind> {
+        self.filter.kind = match self.filter.kind {
+            None => Some(ClipKind::Text),
+            Some(ClipKind::Text) => Some(ClipKind::Link),
+            Some(ClipKind::Link) => Some(ClipKind::Image),
+            Some(ClipKind::Image) => Some(ClipKind::Code),
+            Some(ClipKind::Code) => Some(ClipKind::Color),
+            Some(ClipKind::Color) => Some(ClipKind::File),
+            Some(ClipKind::File) => None,
+        };
+        self.selected_index = 0;
+        let _ = self.refresh_visible_clips();
+        self.filter.kind
+    }
+
+    /// Creates a new colored Pinboard (e.g. `"Pinboard 1"`) with a rotating accent color.
+    pub fn create_quick_pinboard(&mut self) -> Result<String, String> {
+        const PINBOARD_COLORS: &[&str] = &[
+            "#06B6D4", "#6366F1", "#8B5CF6", "#F59E0B", "#10B981", "#F43F5E", "#FB7185",
+        ];
+        let idx = self.collections.len();
+        let name = format!("Pinboard {}", idx + 1);
+        let color = PINBOARD_COLORS[idx % PINBOARD_COLORS.len()];
+        self.create_collection(&name, Some(color))
+    }
+
+    /// Soft-deletes a collection (pinboard) and switches back to History if it was active.
+    pub fn delete_collection(&mut self, id: &str) -> Result<bool, String> {
+        let deleted = self
+            .history
+            .delete_collection(id, Self::now_ms(), &self.device_id)
+            .map_err(|e| format!("delete_collection failed: {e}"))?;
+        if deleted {
+            if self.active_tab == ActiveTab::Collection(id.to_string()) {
+                self.active_tab = ActiveTab::History;
+                self.selected_index = 0;
+            }
+            self.refresh_visible_clips()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Clears all unpinned clips not belonging to any collection.
+    pub fn clear_unpinned_history(&mut self) -> Result<usize, String> {
+        let removed = self
+            .history
+            .prune_unpinned(0)
+            .map_err(|e| format!("clear_unpinned_history failed: {e}"))?;
+        self.refresh_visible_clips()?;
+        Ok(removed)
+    }
+
+    /// Returns `true` when the panel should automatically hide after pasting.
+    pub fn should_hide_after_paste(&self) -> bool {
+        !self.settings.panel_pinned
+    }
+
+    /// Lazily generates and returns the active LAN pairing offer for `port`.
+    pub fn ensure_pairing_offer(&mut self, port: u16) -> &PairingOffer {
+        if self.active_pairing_offer.is_none() {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let offer = PairingOffer::create(&self.device_identity, vec![addr])
+                .expect("PairingOffer::create with valid DeviceIdentity should succeed");
+            self.active_pairing_offer = Some(offer);
+        }
+        self.active_pairing_offer
+            .as_ref()
+            .expect("active_pairing_offer initialized")
     }
 }
 
@@ -776,15 +987,116 @@ mod tests {
         // Escape cascade
         ctrl.panel_visible = true;
         ctrl.quick_look_open = true;
+        ctrl.search_expanded = true;
         ctrl.set_search_query("example".to_string()).unwrap();
         ctrl.handle_escape().unwrap();
         assert!(!ctrl.quick_look_open);
         assert_eq!(ctrl.search_query, "example");
         ctrl.handle_escape().unwrap();
         assert!(ctrl.search_query.is_empty());
+        assert!(ctrl.search_expanded);
+        assert!(ctrl.panel_visible);
+        ctrl.handle_escape().unwrap();
+        assert!(!ctrl.search_expanded);
         assert!(ctrl.panel_visible);
         ctrl.handle_escape().unwrap();
         assert!(!ctrl.panel_visible);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v02_settings_pin_thumb_pinboards_and_pairing() {
+        let dir = temp_dir("v02_features");
+        {
+            let mut ctrl = AppController::open(&dir).unwrap();
+            ctrl.set_theme(GlazeTheme::ObsidianCeramic);
+            ctrl.set_color_mode(ColorMode::Dark);
+            ctrl.set_accent(AccentPreset::Emerald);
+            ctrl.set_panel_edge(PanelEdge::Left);
+            assert_eq!(ctrl.cycle_panel_edge(), PanelEdge::Top);
+            ctrl.set_frame_mode(PanelFrameMode::FlushDocked);
+            ctrl.set_density(ShelfDensity::Spacious);
+            assert!(ctrl.toggle_panel_pinned());
+            assert!(!ctrl.should_hide_after_paste());
+            ctrl.set_always_plain_text(true);
+            ctrl.set_auto_strip_tracking_url(true);
+            ctrl.set_max_history_clips(250);
+            ctrl.set_launch_at_login(true);
+
+            // Pinned panel stays visible after paste
+            let payload = RawClipboardPayload {
+                plain_text: Some("pinned paste test".to_string()),
+                ..RawClipboardPayload::default()
+            };
+            ctrl.ingest_clipboard_payload(&payload, Instant::now())
+                .unwrap();
+            ctrl.panel_visible = true;
+            let backend = MockClipboardBackend::new();
+            ctrl.paste_selected(false, &backend).unwrap();
+            assert!(ctrl.panel_visible);
+
+            // Quick pinboard & delete
+            let pb_id = ctrl.create_quick_pinboard().unwrap();
+            assert_eq!(ctrl.collections.len(), 1);
+            assert_eq!(ctrl.collections[0].collection.name, "Pinboard 1");
+            ctrl.set_tab(ActiveTab::Collection(pb_id.clone())).unwrap();
+            assert!(ctrl.delete_collection(&pb_id).unwrap());
+            assert_eq!(ctrl.active_tab, ActiveTab::History);
+            assert!(ctrl.collections.is_empty());
+
+            // Cycle kind filter
+            assert_eq!(ctrl.cycle_kind_filter(), Some(ClipKind::Text));
+            assert_eq!(ctrl.cycle_kind_filter(), Some(ClipKind::Link));
+
+            // Clear unpinned history
+            ctrl.filter.kind = None;
+            assert_eq!(ctrl.clear_unpinned_history().unwrap(), 1);
+            assert!(ctrl.visible_clips.is_empty());
+
+            // Image thumbnail generation on ingest
+            ctrl.policy = ClipboardPolicy::new();
+            let seed_hash = sha256_hex(b"ctrl-img-seed");
+            let rgba = vec![200u8; 32 * 32 * 4];
+            let (seed_path, _, _) = ctrl
+                .blobs
+                .write_thumbnail_rgba(&seed_hash, &rgba, 32, 32)
+                .unwrap();
+            let png_bytes = std::fs::read(&seed_path).unwrap();
+            let img_payload = RawClipboardPayload {
+                image_bytes: Some(png_bytes),
+                source_app: Some("Preview".to_string()),
+                ..RawClipboardPayload::default()
+            };
+            let outcome = ctrl
+                .ingest_clipboard_payload(&img_payload, Instant::now())
+                .unwrap();
+            assert!(
+                matches!(outcome, IngestOutcome::Stored(_)),
+                "expected Stored, got {outcome:?}"
+            );
+            let stored = &ctrl.visible_clips[0];
+            assert!(stored.blob_path.is_some());
+            assert!(stored.raw_blob_path.is_some());
+            assert!(stored.thumb_path.is_some());
+            assert_eq!(stored.clip.image_width, Some(32));
+            assert_eq!(stored.clip.image_height, Some(32));
+
+            // Pairing offer
+            let offer = ctrl.ensure_pairing_offer(54321);
+            assert_eq!(offer.pin.len(), 6);
+        }
+
+        // Reopen and verify persistence & synced fields
+        let reopened = AppController::open(&dir).unwrap();
+        assert_eq!(reopened.settings.theme, GlazeTheme::ObsidianCeramic);
+        assert_eq!(reopened.settings.panel_edge, PanelEdge::Top);
+        assert_eq!(reopened.settings.max_history_clips, 250);
+        assert!(reopened.settings.panel_pinned);
+        assert!(reopened.always_plain_text);
+        assert!(reopened.auto_strip_tracking_url);
+        assert!(reopened.launch_at_login);
+        assert_eq!(reopened.dark_mode_override, Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

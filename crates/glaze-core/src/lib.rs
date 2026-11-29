@@ -10,4 +10,5 @@ pub mod model;
 pub mod search;
 pub mod secret_guard;
 pub mod spring;
+pub mod theme;
 pub mod transform;

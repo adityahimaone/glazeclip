@@ -1,5 +1,6 @@
-//! Non-activating topmost GlazeClip panel window with Windows 11 DWM Transient Acrylic,
-//! Direct2D Smoked Glass fallback, native Win32 EDIT search control, and parked Condvar frame clock.
+//! Non-activating topmost GlazeClip panel window with 4-Edge Docking, Windows 11 DWM
+//! Transient Acrylic, Direct2D Smoked Glass fallback, native Win32 EDIT search control,
+//! card right-click context menu, and parked Condvar frame clock.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,33 +9,34 @@ use std::thread;
 use std::time::Duration;
 
 use glaze_clipboard::ClipboardBackend;
+use glaze_core::model::ClipKind;
+use glaze_core::theme::{PanelEdge, PanelFrameMode, ShelfDensity};
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_COMMA, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, EN_CHANGE,
-    ES_AUTOHSCROLL, HMENU, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_PAINT,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, EN_CHANGE, ES_AUTOHSCROLL, HMENU, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_TOPALIGN, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP,
     WM_SIZE, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
 };
 
 use crate::controller::AppController;
-use crate::win::render::PanelRenderer;
-
-/// Default panel dimensions (Bottom Card Strip).
-pub const PANEL_DEFAULT_WIDTH: i32 = 720;
-pub const PANEL_DEFAULT_HEIGHT: i32 = 480;
+use crate::win::render::{ChromeAction, PanelRenderer, STRIP_PADDING_X};
+use crate::win::settings_window::SettingsWindowHost;
 
 /// DWM System Backdrop value for Transient Acrylic (`DWMSBT_TRANSIENTWINDOW = 3`).
 const DWMSBT_TRANSIENTWINDOW: u32 = 3;
@@ -42,8 +44,50 @@ const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 /// Custom message posted by the parked frame clock to request a repaint.
 pub const WM_GLAZE_FRAME_TICK: u32 = WM_APP + 42;
 
+/// Custom message posted when Settings change (theme, edge, frame mode, density, pin).
+pub const WM_GLAZE_SETTINGS_CHANGED: u32 = WM_APP + 43;
+
 /// Control ID for the native Win32 `EDIT` search input.
 const SEARCH_EDIT_ID: usize = 1001;
+
+/// Card right-click context menu command IDs.
+const CMD_CARD_PASTE: usize = 3001;
+const CMD_CARD_PASTE_PLAIN: usize = 3002;
+const CMD_CARD_TOGGLE_PIN: usize = 3003;
+const CMD_CARD_STRIP_URL: usize = 3004;
+const CMD_CARD_DELETE: usize = 3005;
+
+/// Computes `(x, y, width, height)` for 4-edge docking honoring `PanelFrameMode` and `ShelfDensity`.
+pub fn compute_dock_rect(
+    screen_w: i32,
+    screen_h: i32,
+    edge: PanelEdge,
+    frame_mode: PanelFrameMode,
+    density: ShelfDensity,
+) -> (i32, i32, i32, i32) {
+    let margin = frame_mode.margin() as i32;
+    if edge.is_horizontal() {
+        let w = (screen_w - 2 * margin).max(320);
+        let h = (density.horizontal_panel_height() as i32).min((screen_h - 2 * margin).max(200));
+        let x = margin;
+        let y = match edge {
+            PanelEdge::Top => margin,
+            PanelEdge::Bottom => (screen_h - h - margin).max(0),
+            _ => margin,
+        };
+        (x, y, w, h)
+    } else {
+        let w = (density.vertical_panel_width() as i32).min((screen_w - 2 * margin).max(280));
+        let h = (screen_h - 2 * margin).max(320);
+        let x = match edge {
+            PanelEdge::Left => margin,
+            PanelEdge::Right => (screen_w - w - margin).max(0),
+            _ => margin,
+        };
+        let y = margin;
+        (x, y, w, h)
+    }
+}
 
 /// Parked `Condvar` frame clock: consumes `0%` CPU when idle and wakes only when
 /// `request_frame()` is called (e.g., on panel show, input, or animation).
@@ -136,6 +180,7 @@ pub struct PanelContext {
     pub controller: Arc<Mutex<AppController>>,
     pub clipboard: Arc<dyn ClipboardBackend>,
     pub renderer: Mutex<PanelRenderer>,
+    pub settings_host: SettingsWindowHost,
     pub prev_foreground: Mutex<Option<HWND>>,
     pub search_edit: Mutex<Option<HWND>>,
     pub dwm_acrylic_active: AtomicBool,
@@ -150,17 +195,29 @@ pub struct PanelWindow {
 }
 
 impl PanelWindow {
-    /// Creates the hidden non-activating panel window (`720x480` Bottom Card Strip)
+    /// Creates the hidden non-activating panel window with 4-edge docking geometry
     /// and its native Win32 `EDIT` search child control.
     pub fn create(
         controller: Arc<Mutex<AppController>>,
         clipboard: Arc<dyn ClipboardBackend>,
     ) -> Result<Self, String> {
         let renderer = PanelRenderer::new()?;
+        let (edge, frame_mode, density) = controller
+            .lock()
+            .map(|c| {
+                (
+                    c.settings.panel_edge,
+                    c.settings.frame_mode,
+                    c.settings.density,
+                )
+            })
+            .unwrap_or_default();
+
         let mut context = Box::new(PanelContext {
             controller,
             clipboard,
             renderer: Mutex::new(renderer),
+            settings_host: SettingsWindowHost::new(),
             prev_foreground: Mutex::new(None),
             search_edit: Mutex::new(None),
             dwm_acrylic_active: AtomicBool::new(false),
@@ -182,8 +239,7 @@ impl PanelWindow {
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let x = ((screen_w - PANEL_DEFAULT_WIDTH) / 2).max(0);
-            let y = (screen_h - PANEL_DEFAULT_HEIGHT - 56).max(0);
+            let (x, y, w, h) = compute_dock_rect(screen_w, screen_h, edge, frame_mode, density);
 
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -192,8 +248,8 @@ impl PanelWindow {
                 WS_POPUP,
                 x,
                 y,
-                PANEL_DEFAULT_WIDTH,
-                PANEL_DEFAULT_HEIGHT,
+                w,
+                h,
                 None,
                 None,
                 hinstance,
@@ -201,18 +257,18 @@ impl PanelWindow {
             )
             .map_err(|e| format!("CreateWindowExW(panel) failed: {e}"))?;
 
-            // Create native Win32 EDIT search box (ADR-010: never custom text input in D2D).
+            // Create native Win32 EDIT search box (initially hidden until search_expanded).
+            let search_top = PanelRenderer::chrome_height_for_edge(edge) as i32;
             let edit_hwnd = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
                 w!(""),
                 WS_CHILD
-                    | WS_VISIBLE
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                16,
-                12,
-                PANEL_DEFAULT_WIDTH - 32,
-                28,
+                STRIP_PADDING_X as i32,
+                search_top,
+                (w - 2 * STRIP_PADDING_X as i32).max(120),
+                26,
                 hwnd,
                 HMENU(SEARCH_EDIT_ID as *mut c_void),
                 hinstance,
@@ -224,7 +280,6 @@ impl PanelWindow {
                 *guard = Some(edit_hwnd);
             }
 
-            // Apply Windows 11 DWM System Transient Acrylic (with Smoked Glass fallback on Win10).
             let acrylic_ok = apply_dwm_glass(hwnd, true, false);
             context
                 .dwm_acrylic_active
@@ -242,6 +297,23 @@ impl PanelWindow {
     /// Returns the panel `HWND`.
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Recomputes and applies the 4-edge docked window frame and DWM backdrop.
+    pub fn apply_dock_layout(&self) {
+        unsafe {
+            apply_dock_layout_hwnd(self.hwnd, &self.context);
+        }
+    }
+
+    /// Opens the native Win32 + Direct2D Settings window (`760x520`).
+    pub fn open_settings(&self) {
+        let system_dark = self.context.system_dark.load(Ordering::Relaxed);
+        let _ = self.context.settings_host.open(
+            Arc::clone(&self.context.controller),
+            self.hwnd,
+            system_dark,
+        );
     }
 
     /// Toggles panel visibility, capturing the previous foreground `HWND` before showing.
@@ -262,6 +334,7 @@ impl PanelWindow {
 
     /// Shows the panel without stealing focus from the target application.
     pub fn show(&self) {
+        self.apply_dock_layout();
         unsafe {
             let fg = GetForegroundWindow();
             if !fg.0.is_null() && fg != self.hwnd {
@@ -283,7 +356,7 @@ impl PanelWindow {
         self.request_repaint();
     }
 
-    /// Hides the panel and returns focus to the previously active window if needed.
+    /// Hides the panel.
     pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -295,6 +368,7 @@ impl PanelWindow {
         if let Ok(guard) = self.context.search_edit.lock() {
             if let Some(edit_hwnd) = *guard {
                 unsafe {
+                    let _ = ShowWindow(edit_hwnd, SW_SHOW);
                     let _ = SetFocus(edit_hwnd);
                 }
             }
@@ -314,6 +388,65 @@ impl Drop for PanelWindow {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+unsafe fn apply_dock_layout_hwnd(hwnd: HWND, ctx: &PanelContext) {
+    let system_dark = ctx.system_dark.load(Ordering::Relaxed);
+    let (edge, frame_mode, density, search_expanded, is_light, uses_vibrancy) = ctx
+        .controller
+        .lock()
+        .map(|c| {
+            let pal = c.palette(system_dark);
+            (
+                c.settings.panel_edge,
+                c.settings.frame_mode,
+                c.settings.density,
+                c.search_expanded,
+                pal.is_light,
+                pal.uses_vibrancy,
+            )
+        })
+        .unwrap_or((
+            PanelEdge::Bottom,
+            PanelFrameMode::FloatingDeck,
+            ShelfDensity::Comfortable,
+            false,
+            false,
+            true,
+        ));
+
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let (x, y, w, h) = compute_dock_rect(screen_w, screen_h, edge, frame_mode, density);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND(-1isize as *mut c_void),
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE,
+    );
+
+    if let Ok(guard) = ctx.search_edit.lock() {
+        if let Some(edit) = *guard {
+            let top = PanelRenderer::chrome_height_for_edge(edge) as i32;
+            let _ = SetWindowPos(
+                edit,
+                None,
+                STRIP_PADDING_X as i32,
+                top,
+                (w - 2 * STRIP_PADDING_X as i32).max(120),
+                26,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(edit, if search_expanded { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    let acrylic_ok = apply_dwm_glass(hwnd, !is_light, !uses_vibrancy);
+    ctx.dwm_acrylic_active.store(acrylic_ok, Ordering::Relaxed);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 /// Applies Windows 11 DWM System Transient Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE = 38`,
@@ -396,6 +529,79 @@ pub fn restore_and_send_ctrl_v(target_hwnd: Option<HWND>) {
     }
 }
 
+unsafe fn show_card_context_menu(hwnd: HWND, client_x: i32, client_y: i32, ctx: &PanelContext) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let (is_pinned, is_link) = ctx
+        .controller
+        .lock()
+        .ok()
+        .and_then(|c| {
+            c.selected_clip()
+                .map(|s| (s.clip.pinned, s.clip.kind == ClipKind::Link))
+        })
+        .unwrap_or((false, false));
+
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CARD_PASTE, w!("Paste\tEnter"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_CARD_PASTE_PLAIN,
+        w!("Paste Plain Text\tShift+Enter"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_CARD_TOGGLE_PIN,
+        if is_pinned { w!("Unpin") } else { w!("Pin") },
+    );
+    let _ = AppendMenuW(
+        menu,
+        if is_link {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        CMD_CARD_STRIP_URL,
+        w!("Strip URL\tCtrl+U"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CARD_DELETE, w!("Delete\tDel"));
+
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+}
+
+unsafe fn perform_paste(hwnd: HWND, ctx: &PanelContext, shift_held: bool) {
+    let should_hide = if let Ok(mut ctrl) = ctx.controller.lock() {
+        let _ = ctrl.paste_selected(shift_held, ctx.clipboard.as_ref());
+        ctrl.should_hide_after_paste()
+    } else {
+        true
+    };
+    if should_hide {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    let prev = ctx.prev_foreground.lock().ok().and_then(|g| *g);
+    restore_and_send_ctrl_v(prev);
+}
+
 unsafe extern "system" fn panel_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -426,22 +632,154 @@ unsafe extern "system" fn panel_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_GLAZE_SETTINGS_CHANGED => {
+            apply_dock_layout_hwnd(hwnd, ctx);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            // Auto-hide on outside click unless panel_pinned is true.
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let should_hide = ctx
+                    .controller
+                    .lock()
+                    .map(|mut c| {
+                        if !c.settings.panel_pinned && c.panel_visible {
+                            c.panel_visible = false;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if should_hide {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let width = (lparam.0 & 0xFFFF) as i32;
+            let edge = ctx
+                .controller
+                .lock()
+                .map(|c| c.settings.panel_edge)
+                .unwrap_or_default();
             if let Ok(guard) = ctx.search_edit.lock() {
                 if let Some(edit) = *guard {
+                    let top = PanelRenderer::chrome_height_for_edge(edge) as i32;
                     let _ = SetWindowPos(
                         edit,
                         None,
-                        16,
-                        12,
-                        (width - 32).max(120),
-                        28,
+                        STRIP_PADDING_X as i32,
+                        top,
+                        (width - 2 * STRIP_PADDING_X as i32).max(120),
+                        26,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+
+            let chrome_hit = ctx
+                .renderer
+                .lock()
+                .ok()
+                .and_then(|r| r.hit_test_chrome(x, y));
+            if let Some(action) = chrome_hit {
+                match action {
+                    ChromeAction::SelectTab(tab) => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.set_tab(tab);
+                        }
+                    }
+                    ChromeAction::NewPinboard => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.create_quick_pinboard();
+                        }
+                    }
+                    ChromeAction::ToggleSearch => {
+                        let expanded = if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.search_expanded = !ctrl.search_expanded;
+                            ctrl.search_expanded
+                        } else {
+                            false
+                        };
+                        if let Ok(guard) = ctx.search_edit.lock() {
+                            if let Some(edit) = *guard {
+                                let _ = ShowWindow(edit, if expanded { SW_SHOW } else { SW_HIDE });
+                                if expanded {
+                                    let _ = SetFocus(edit);
+                                }
+                            }
+                        }
+                    }
+                    ChromeAction::CycleFilter => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.cycle_kind_filter();
+                        }
+                    }
+                    ChromeAction::TogglePinned => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let pinned = ctrl.toggle_panel_pinned();
+                            ctrl.toast_message = Some(if pinned {
+                                "Panel pinned (stays open on paste)".to_string()
+                            } else {
+                                "Panel unpinned".to_string()
+                            });
+                        }
+                    }
+                    ChromeAction::CycleDockEdge => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let next = ctrl.cycle_panel_edge();
+                            ctrl.toast_message = Some(format!("Docked: {}", next.display_name()));
+                        }
+                        apply_dock_layout_hwnd(hwnd, ctx);
+                    }
+                    ChromeAction::OpenSettings => {
+                        let _ = ctx.settings_host.open(
+                            Arc::clone(&ctx.controller),
+                            hwnd,
+                            ctx.system_dark.load(Ordering::Relaxed),
+                        );
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            let card_hit = ctx.renderer.lock().ok().and_then(|r| r.hit_test_card(x, y));
+            if let Some(idx) = card_hit {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    if idx < ctrl.visible_clips.len() {
+                        ctrl.selected_index = idx;
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16;
+            let card_hit = ctx
+                .renderer
+                .lock()
+                .ok()
+                .and_then(|r| r.hit_test_card(f32::from(x), f32::from(y)));
+            if let Some(idx) = card_hit {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    if idx < ctrl.visible_clips.len() {
+                        ctrl.selected_index = idx;
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                show_card_context_menu(hwnd, i32::from(x), i32::from(y), ctx);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -460,6 +798,36 @@ unsafe extern "system" fn panel_wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else {
+                match control_id {
+                    CMD_CARD_PASTE => {
+                        perform_paste(hwnd, ctx, false);
+                        return LRESULT(0);
+                    }
+                    CMD_CARD_PASTE_PLAIN => {
+                        perform_paste(hwnd, ctx, true);
+                        return LRESULT(0);
+                    }
+                    CMD_CARD_TOGGLE_PIN => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.toggle_pin();
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    CMD_CARD_STRIP_URL => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.strip_selected_url();
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    CMD_CARD_DELETE => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.delete_selected();
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    _ => {}
+                }
             }
             LRESULT(0)
         }
@@ -468,27 +836,63 @@ unsafe extern "system" fn panel_wnd_proc(
             let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
+            if ctrl_down && vk == VK_OEM_COMMA.0 {
+                let _ = ctx.settings_host.open(
+                    Arc::clone(&ctx.controller),
+                    hwnd,
+                    ctx.system_dark.load(Ordering::Relaxed),
+                );
+                return LRESULT(0);
+            }
+
+            if ctrl_down && vk == b'F' as u16 {
+                if let Ok(mut ctrl) = ctx.controller.lock() {
+                    ctrl.search_expanded = true;
+                }
+                if let Ok(guard) = ctx.search_edit.lock() {
+                    if let Some(edit) = *guard {
+                        let _ = ShowWindow(edit, SW_SHOW);
+                        let _ = SetFocus(edit);
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            if vk == VK_RETURN.0 {
+                perform_paste(hwnd, ctx, shift_down);
+                return LRESULT(0);
+            }
+
             if let Ok(mut ctrl) = ctx.controller.lock() {
-                if vk == VK_LEFT.0 {
+                if vk == VK_LEFT.0 || vk == VK_UP.0 {
                     ctrl.select_prev();
-                } else if vk == VK_RIGHT.0 {
+                } else if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
                     ctrl.select_next();
                 } else if vk == VK_SPACE.0 {
                     ctrl.toggle_quick_look();
                 } else if vk == VK_ESCAPE.0 {
+                    let was_search_expanded = ctrl.search_expanded;
                     let _ = ctrl.handle_escape();
+                    if was_search_expanded && !ctrl.search_expanded {
+                        if let Ok(guard) = ctx.search_edit.lock() {
+                            if let Some(edit) = *guard {
+                                let _ = ShowWindow(edit, SW_HIDE);
+                            }
+                        }
+                    }
                     if !ctrl.panel_visible {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
-                } else if vk == VK_RETURN.0 {
-                    let _ = ctrl.paste_selected(shift_down, ctx.clipboard.as_ref());
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    let prev = ctx.prev_foreground.lock().ok().and_then(|g| *g);
-                    drop(ctrl);
-                    restore_and_send_ctrl_v(prev);
-                    return LRESULT(0);
                 } else if vk == VK_DELETE.0 || vk == VK_BACK.0 {
                     let _ = ctrl.delete_selected();
+                } else if ctrl_down && vk == b'P' as u16 {
+                    let pinned = ctrl.toggle_panel_pinned();
+                    ctrl.toast_message = Some(if pinned {
+                        "Panel pinned (stays open on paste)".to_string()
+                    } else {
+                        "Panel unpinned".to_string()
+                    });
                 } else if ctrl_down && vk == b'Z' as u16 {
                     let _ = ctrl.undo_delete();
                 } else if ctrl_down && vk == b'U' as u16 {

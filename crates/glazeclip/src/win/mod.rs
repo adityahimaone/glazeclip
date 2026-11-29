@@ -4,6 +4,7 @@ pub mod http;
 pub mod panel;
 pub mod render;
 pub mod secret_store;
+pub mod settings_window;
 pub mod tray;
 
 use std::rc::Rc;

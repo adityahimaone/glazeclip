@@ -98,3 +98,17 @@ Seluruh 6 library crate bersifat **100% pure Rust** dan terpisah dari OS FFI mel
 3. **Cross-Target Windows Check**: kompilasi target `x86_64-pc-windows-gnu` (dan CI `windows-latest` dengan `--features bundled-sqlite`).
 4. **Binary Budget Gate**: biner rilis ter-strip wajib **< 10 MB** (target ideal 2–5 MB).
 5. **macOS Live Smoke Test**: jalankan di macOS 26.5.2 `arm64`, verifikasi panel non-activating, Liquid Glass, capture/search/paste, Secret Guard, dan Vault lock/unlock.
+
+---
+
+## 6. Milestone v0.2 — "Obsidian & Prism" (ADR-012 – ADR-018)
+
+Rilis v0.2 menyempurnakan estetika, ergonomi, dan pengemasan rilis GlazeClip sambil mempertahankan disiplin biner ramping dan ~0% idle CPU:
+
+1. **4-Edge Dockable Deck (ADR-012):** Dukungan `PanelEdge` (`Bottom`, `Top`, `Left`, `Right`), `PanelFrameMode` (`FloatingDeck` 12 px / `FlushDocked` 0 px), `ShelfDensity` (`Compact`, `Comfortable`, `Spacious`), tata letak adaptif (strip horizontal vs header 2-baris + tumpukan vertikal), dan animasi *spring slide-in*.
+2. **Keep-Panel-Pinned Mode (ADR-013):** Toggle `panel_pinned` lewat tombol pushpin atau `⌘P`/`Ctrl+P` agar panel tetap terbuka saat klik di luar maupun setelah paste.
+3. **Signature Glaze Theme Engine (ADR-014):** 4 tema (`LiquidGlaze`, `ObsidianCeramic`, `AlabasterStudio`, `TokyoDusk`), `ColorMode` (`System`/`Dark`/`Light`), 7 `AccentPreset`, dan geometri radius konsentris `18/14/8 px`.
+4. **Unified Top Chrome, Interactive Pinboards & Tactile Card Anatomy (ADR-015):** Tombol `+` cepat untuk Pinboard, titik warna, menu konteks klik-kanan, ikon aplikasi OS asli, thumbnail PNG asli, sorotan sintaks kode per-token, pil kontras warna WCAG, lencana Clean URL, dan metrik angka tabular.
+5. **Zero-Idle Native Settings Window (ADR-016):** Jendela Settings native (`⌘,`/`Ctrl+,`/`⚙️`) dengan 6 bagian sidebar (`General`, `Appearance & Themes`, `Panel & Docking`, `Pinboards`, `Privacy & Vault`, `Sync & Updates`); dialokasikan saat dibuka, dibebaskan saat ditutup, dan disimpan di `settings_kv`.
+6. **App Icon & Vector Menu Bar Icon (ADR-017):** Ikon aplikasi refraktif (`AppIcon.icns`, `app.ico`, `docs/brand/app-icon.png`) serta ikon menu bar vektor template 18×18 pt (`setTemplate(true)`) menggantikan teks `"GC"`.
+7. **Bundle Packaging & Release Pipeline v0.2.0 (ADR-018):** Skrip lokal `scripts/bundle-macos.sh` (rakit `dist/GlazeClip.app` + ad-hoc `codesign`) dan pembaruan `.github/workflows/release.yml` agar `AppIcon.icns` otomatis masuk ke bundle Universal `.dmg`.

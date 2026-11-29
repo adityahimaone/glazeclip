@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/brand/glazeclip-logo.svg" width="96" alt="GlazeClip logo: a translucent Liquid Glass clipboard card over a deep slate tile"></p>
+<p align="center"><img src="docs/brand/app-icon.png" width="96" alt="GlazeClip app icon: a refractive Liquid Glass prism clipboard tile"></p>
 
 <h1 align="center">GlazeClip</h1>
 
@@ -37,11 +37,14 @@
 
 ## Features
 
-### Liquid Glass panel, one shortcut away
+### 4-Edge Dockable Deck, Keep Pinned & 4 Signature Glaze Themes
 
-Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a floating Bottom Card Strip appears without stealing focus from the app you are typing in. Press **Enter** to paste straight into your active window, **Shift+Enter** to strip formatting and paste plain text, **Space** for Quick Look (`QLPreviewPanel` on macOS, a lightweight native preview overlay on Windows), and **Esc** to dismiss.
+Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck slides in with critically-damped spring physics without stealing focus from the app you are typing in. Press **Enter** to paste straight into your active window, **Shift+Enter** to strip formatting and paste plain text, **⌘P / Ctrl+P** (or the pushpin button) to **Keep Pinned** across outside clicks and pastes, **Space** for Quick Look (`QLPreviewPanel` on macOS, a lightweight native preview overlay on Windows), **⌘, / Ctrl+,** for native **Settings**, and **Esc** to dismiss.
 
-On macOS 26+, GlazeClip uses the system's native `NSGlassEffectView` Liquid Glass (falling back to `NSVisualEffectView` on macOS 14–15). On Windows 11 it uses DWM System Transient Acrylic so the panel stays translucent even while non-activating, and falls back to Direct2D Smoked Glass on Windows 10 or whenever **Reduce Transparency** is enabled.
+- **4-Edge Docking & Density** — dock to **Bottom**, **Top**, **Left**, or **Right** (automatically adapting between a horizontal card strip and a 2-row header + vertical stack), choose **Floating Deck** (12 px margin) or **Flush Docked** (0 px edge), and pick **Compact**, **Comfortable**, or **Spacious** density.
+- **4 Signature Glaze Themes** — **Liquid Glaze** (native `NSGlassEffectView` on macOS 26+, `NSVisualEffectView` on macOS 14–15, Windows 11 DWM System Transient Acrylic, and Direct2D Smoked Glass fallback on Windows 10 / Reduce Transparency), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk**, paired with `System`/`Dark`/`Light` color modes, 7 curated accent presets, and concentric `18/14/8 px` radii.
+- **Zero-Idle Native Settings (`⌘,` / `Ctrl+,`)** — 6 sidebar sections (**General**, **Appearance & Themes**, **Panel & Docking**, **Pinboards**, **Privacy & Vault**, **Sync & Updates**), allocated lazily on open and freed on close.
+- **Refractive App Icon & Vector Menu Bar Icon** — ships with a refractive prism app icon (`AppIcon.icns` / `app.ico`) and a crisp 18×18 pt vector template menu bar icon.
 
 ### Six smart card types, searchable in 0.3 ms
 
@@ -172,6 +175,8 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 | `Enter` / Click | Copy selected clip, hide panel, and Direct Auto-Paste |
 | `Shift+Enter` | Toggle plain-text paste (`always_plain_text ^ Shift`) |
 | `Space` | Quick Look (`QLPreviewPanel` on macOS, native overlay on Windows) |
+| `⌘P` / `Ctrl+P` | Toggle **Keep Pinned** mode (stay open on outside click & paste) |
+| `⌘,` / `Ctrl+,` | Open native **Settings** window |
 | `⌘/Ctrl+1..9` | Jump between History, Favorites, Vault, and Collections |
 | `⌘/Ctrl+Z` | Undo last deleted clip |
 | `Esc` | Cascade close (Quick Look → clear search/filters → hide panel) |
@@ -180,7 +185,7 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 
 Every technical decision from the Phase 0 research and architectural review is documented in-repo:
 
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-011`)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-018`)
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — Canonical domain glossary mapped to Rust types and SQLite schema
 - [docs/plan.md](docs/plan.md) — Finalized GlazeClip v2.2 MVP Plan (Bahasa Indonesia)
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Phase 0 REA research findings and ADR traceability
@@ -208,6 +213,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p glazeclip
+./scripts/bundle-macos.sh                 # assemble & ad-hoc sign dist/GlazeClip.app
 ./target/release/glazeclip --self-test
 ```
 
@@ -233,7 +239,7 @@ Running `./target/release/glazeclip --self-test` executes an end-to-end smoke an
 
 ## Status
 
-MVP v0.1 is complete and passing all 53 workspace tests, macOS `arm64`/`x86_64` checks, Windows `x86_64` cross-checks, and `--self-test` performance budgets on macOS 26.5.2. Packaging notarized `.dmg` and signed Windows installers via GitHub Actions is wired in [`.github/workflows/release.yml`](.github/workflows/release.yml). Issues and pull requests are welcome.
+GlazeClip **v0.2 ("Obsidian & Prism")** builds on the v0.1 foundation with the 4-edge dockable deck, Keep-Pinned mode (`⌘P`), 4 signature Glaze themes, unified top chrome & interactive Pinboards, tactile card anatomy, zero-idle native Settings window (`⌘,`), refractive app icon & vector menu bar icon, local `.app` bundling (`scripts/bundle-macos.sh`), and automated `v0.2.0` Universal `.dmg` + Windows x64 GitHub Releases in [`.github/workflows/release.yml`](.github/workflows/release.yml). Issues and pull requests are welcome.
 
 ## Credits
 

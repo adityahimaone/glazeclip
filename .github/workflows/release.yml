@@ -29,13 +29,16 @@ jobs:
 
       - name: Create Universal binary with lipo
         run: |
-          mkdir -p dist/GlazeClip.app/Contents/MacOS
+          mkdir -p dist/GlazeClip.app/Contents/MacOS dist/GlazeClip.app/Contents/Resources
           lipo -create \
             target/aarch64-apple-darwin/release/glazeclip \
             target/x86_64-apple-darwin/release/glazeclip \
             -output dist/GlazeClip.app/Contents/MacOS/glazeclip
           chmod +x dist/GlazeClip.app/Contents/MacOS/glazeclip
           cp crates/glazeclip/Info.plist dist/GlazeClip.app/Contents/Info.plist
+          if [ -f crates/glazeclip/assets/AppIcon.icns ]; then
+            cp crates/glazeclip/assets/AppIcon.icns dist/GlazeClip.app/Contents/Resources/AppIcon.icns
+          fi
 
       - name: Codesign & Notarize (when secrets are configured)
         env:

@@ -5,6 +5,7 @@ pub mod glass;
 pub mod http;
 pub mod keychain;
 pub mod panel;
+pub mod settings_window;
 
 use std::mem;
 
@@ -33,6 +34,8 @@ pub fn create_panel_layout_smoke_test() -> Result<((f64, f64), f64), String> {
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| "panel smoke test must run on main thread".to_string())?;
     let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let _screen = objc2_app_kit::NSScreen::mainScreen(mtm);
+    let _font = objc2_app_kit::NSFont::systemFontOfSize(12.5);
     let t0 = std::time::Instant::now();
     let frame = default_bottom_strip_frame(mtm);
     let _panel = panel::GlazePanel::create(mtm, true);
