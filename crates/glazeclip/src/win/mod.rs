@@ -1,6 +1,7 @@
 //! Windows Win32 + Direct2D + DirectWrite native frontend for GlazeClip.
 
 pub mod http;
+pub mod icons;
 pub mod panel;
 pub mod render;
 pub mod secret_store;

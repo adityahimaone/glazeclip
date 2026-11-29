@@ -1,20 +1,29 @@
-//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip on Windows.
+//! Direct2D + DirectWrite virtualized card strip renderer for GlazeClip v0.3 on Windows.
+//!
+//! Renders flush screen-edge directional rounding vs floating Pill, borderless vector
+//! chrome toolbar icons with soft hover wash, PastePal `Ctrl+1`..`Ctrl+9` quick-paste
+//! badges, card gear triggers, syntax-highlighted code cards, and Quick Look overlay.
+//! Zero emojis anywhere in the rendered UI.
 
 use std::ffi::c_void;
 
 use glaze_core::classify::CodeLanguage;
 use glaze_core::highlight::{tokenize, TokenKind};
+use glaze_core::icons::GlazeIcon;
 use glaze_core::model::{ClipKind, Rgba};
 use glaze_core::theme::{
-    format_byte_size, format_relative_time, PanelEdge, ShelfDensity, ThemePalette,
+    format_byte_size, format_relative_time, CornerMask, PanelEdge, PanelFrameMode,
+    SettingsSurfaces, ShelfDensity, ThemePalette,
 };
 use glaze_storage::StoredClip;
 use windows::core::{w, Interface, HRESULT, HSTRING};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -24,6 +33,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 
 use crate::controller::{ActiveTab, AppController};
+use crate::win::icons::{create_directional_rounded_rect, create_round_stroke_style, draw_icon};
 
 /// Layout spacing constants.
 pub const CARD_GAP: f32 = 12.0;
@@ -41,6 +51,7 @@ pub enum ChromeAction {
     CycleFilter,
     TogglePinned,
     CycleDockEdge,
+    ToggleFrameMode,
     OpenSettings,
 }
 
@@ -61,15 +72,19 @@ impl<T> HitRect<T> {
 pub struct PanelRenderer {
     d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
+    stroke_style: Option<ID2D1StrokeStyle>,
     target: Option<ID2D1HwndRenderTarget>,
     font_title: IDWriteTextFormat,
     font_body: IDWriteTextFormat,
     font_mono: IDWriteTextFormat,
     font_badge: IDWriteTextFormat,
+    font_shortcut: IDWriteTextFormat,
     scroll_x: f32,
     scroll_y: f32,
+    hover_pos: Option<(f32, f32)>,
     chrome_hits: Vec<HitRect<ChromeAction>>,
     card_hits: Vec<HitRect<usize>>,
+    card_gear_hits: Vec<HitRect<usize>>,
 }
 
 impl PanelRenderer {
@@ -83,6 +98,7 @@ impl PanelRenderer {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
         };
+        let stroke_style = create_round_stroke_style(&d2d_factory);
 
         let font_title = create_text_format(
             &dwrite_factory,
@@ -105,23 +121,66 @@ impl PanelRenderer {
         let font_badge = create_text_format(
             &dwrite_factory,
             w!("Segoe UI Variable"),
-            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             10.5,
+        )?;
+        let font_shortcut = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_BOLD,
+            9.5,
         )?;
 
         Ok(Self {
             d2d_factory,
             _dwrite_factory: dwrite_factory,
+            stroke_style,
             target: None,
             font_title,
             font_body,
             font_mono,
             font_badge,
+            font_shortcut,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            hover_pos: None,
             chrome_hits: Vec::new(),
             card_hits: Vec::new(),
+            card_gear_hits: Vec::new(),
         })
+    }
+
+    /// Updates the current pointer hover position in client DIPs.
+    /// Returns `true` if hover target visibility changed and a repaint is warranted.
+    pub fn set_hover_pos(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let prev_chrome = self.hover_pos.and_then(|(x, y)| self.hit_test_chrome(x, y));
+        let prev_card = self.hover_pos.and_then(|(x, y)| self.hit_test_card(x, y));
+        let prev_gear = self
+            .hover_pos
+            .and_then(|(x, y)| self.hit_test_card_gear(x, y));
+
+        self.hover_pos = pos;
+
+        let next_chrome = pos.and_then(|(x, y)| self.hit_test_chrome(x, y));
+        let next_card = pos.and_then(|(x, y)| self.hit_test_card(x, y));
+        let next_gear = pos.and_then(|(x, y)| self.hit_test_card_gear(x, y));
+
+        prev_chrome != next_chrome || prev_card != next_card || prev_gear != next_gear
+    }
+
+    /// Scrolls the active strip by `delta` DIPs along its primary axis.
+    pub fn scroll_by(&mut self, edge: PanelEdge, delta: f32) {
+        if edge.is_horizontal() {
+            self.scroll_x = (self.scroll_x + delta).max(0.0);
+        } else {
+            self.scroll_y = (self.scroll_y + delta).max(0.0);
+        }
+    }
+
+    /// Resets strip scroll position back to the start (newest clip).
+    pub fn reset_scroll(&mut self) {
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
     }
 
     /// Hit-tests chrome bar buttons from the most recent render pass.
@@ -130,6 +189,14 @@ impl PanelRenderer {
             .iter()
             .find(|h| h.contains(x, y))
             .map(|h| h.target.clone())
+    }
+
+    /// Hit-tests card bottom-right gear triggers from the most recent render pass.
+    pub fn hit_test_card_gear(&self, x: f32, y: f32) -> Option<usize> {
+        self.card_gear_hits
+            .iter()
+            .find(|h| h.contains(x, y))
+            .map(|h| h.target)
     }
 
     /// Hit-tests clip cards from the most recent render pass.
@@ -207,8 +274,9 @@ impl PanelRenderer {
         }
     }
 
-    /// Renders the full GlazeClip v0.2 panel using `ThemePalette`, adaptive chrome bar,
-    /// horizontal or vertical virtualized card strip, footer, and Quick Look overlay.
+    /// Renders the full GlazeClip v0.3 panel using `ThemePalette`, directional corner mask,
+    /// borderless vector chrome toolbar, horizontal or vertical virtualized card strip,
+    /// footer, and Quick Look overlay.
     pub fn render(
         &mut self,
         hwnd: HWND,
@@ -221,6 +289,7 @@ impl PanelRenderer {
         self.ensure_target(hwnd, width, height)?;
         self.chrome_hits.clear();
         self.card_hits.clear();
+        self.card_gear_hits.clear();
 
         let w = width as f32;
         let h = height as f32;
@@ -255,7 +324,7 @@ impl PanelRenderer {
         unsafe {
             target.BeginDraw();
 
-            // 1. Panel background surface + concentric outer border & specular rim.
+            // 1. Panel background surface with directional CornerMask & specular inner-edge rim.
             let bg_alpha = if dwm_acrylic_active && palette.uses_vibrancy {
                 (f32::from(palette.panel_bg.a) / 255.0) * 0.72
             } else {
@@ -270,33 +339,64 @@ impl PanelRenderer {
                 right: (w - 0.5).max(1.0),
                 bottom: (h - 0.5).max(1.0),
             };
-            if palette.panel_radius > 0.0 {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: panel_rect,
-                    radiusX: palette.panel_radius,
-                    radiusY: palette.panel_radius,
-                };
+            if let Ok(panel_geo) = create_directional_rounded_rect(
+                &self.d2d_factory,
+                panel_rect,
+                palette.panel_radius,
+                palette.corner_mask,
+            ) {
                 if let Ok(border_brush) =
                     create_solid_brush(&target, &rgba_to_d2d(palette.panel_border, None))
                 {
-                    target.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                    target.DrawGeometry(&panel_geo, &border_brush, 1.0, None);
                 }
             }
+
+            // Specular highlight along the inner screen-facing edge.
             if let Ok(rim_brush) =
                 create_solid_brush(&target, &rgba_to_d2d(palette.specular_rim, None))
             {
-                target.FillRectangle(
-                    &D2D_RECT_F {
-                        left: palette.panel_radius * 0.5,
-                        top: 0.0,
-                        right: (w - palette.panel_radius * 0.5).max(1.0),
-                        bottom: 1.0,
-                    },
-                    &rim_brush,
-                );
+                let inset = palette.panel_radius * 0.5;
+                let rim_rect =
+                    if palette.corner_mask == CornerMask::all() || edge == PanelEdge::Bottom {
+                        D2D_RECT_F {
+                            left: inset,
+                            top: 0.0,
+                            right: (w - inset).max(inset + 1.0),
+                            bottom: 1.0,
+                        }
+                    } else {
+                        match edge {
+                            PanelEdge::Top => D2D_RECT_F {
+                                left: inset,
+                                top: (h - 1.0).max(0.0),
+                                right: (w - inset).max(inset + 1.0),
+                                bottom: h,
+                            },
+                            PanelEdge::Left => D2D_RECT_F {
+                                left: (w - 1.0).max(0.0),
+                                top: inset,
+                                right: w,
+                                bottom: (h - inset).max(inset + 1.0),
+                            },
+                            PanelEdge::Right => D2D_RECT_F {
+                                left: 0.0,
+                                top: inset,
+                                right: 1.0,
+                                bottom: (h - inset).max(inset + 1.0),
+                            },
+                            PanelEdge::Bottom => D2D_RECT_F {
+                                left: inset,
+                                top: 0.0,
+                                right: (w - inset).max(inset + 1.0),
+                                bottom: 1.0,
+                            },
+                        }
+                    };
+                target.FillRectangle(&rim_rect, &rim_brush);
             }
 
-            // 2. Adaptive chrome bar (single-row for Bottom/Top, 2-row for Left/Right).
+            // 2. Adaptive chrome bar: left vector tabs + right borderless vector toolbar icons.
             self.draw_chrome_bar(&target, w, controller, &palette);
 
             // 3. Optional Secret Guard top banner card (ADR-006).
@@ -347,16 +447,25 @@ impl PanelRenderer {
         palette: &ThemePalette,
     ) {
         let edge = controller.settings.panel_edge;
-        let Ok(pill_bg) = create_solid_brush(target, &rgba_to_d2d(palette.chrome_pill_bg, None))
-        else {
-            return;
-        };
         let Ok(pill_active_bg) =
             create_solid_brush(target, &rgba_to_d2d(palette.chrome_pill_active_bg, None))
         else {
             return;
         };
-        let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.26)))
+        let Ok(hover_wash) = create_solid_brush(
+            target,
+            &rgba_to_d2d(
+                palette.text_primary,
+                Some(if palette.is_light { 0.08 } else { 0.11 }),
+            ),
+        ) else {
+            return;
+        };
+        let Ok(accent_wash) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.20)))
+        else {
+            return;
+        };
+        let Ok(accent_fg) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(1.0)))
         else {
             return;
         };
@@ -370,101 +479,353 @@ impl PanelRenderer {
             return;
         };
 
-        // Left-side navigation pills: History, Favorites, Pinboards..., +, Vault
-        let mut left_items: Vec<(String, ChromeAction, bool)> = vec![
-            (
-                "History".to_string(),
-                ChromeAction::SelectTab(ActiveTab::History),
-                controller.active_tab == ActiveTab::History,
-            ),
-            (
-                "Favorites".to_string(),
-                ChromeAction::SelectTab(ActiveTab::Favorites),
-                controller.active_tab == ActiveTab::Favorites,
-            ),
+        enum TabGlyph {
+            Icon(GlazeIcon),
+            Dot(Rgba),
+        }
+
+        struct LeftTabItem {
+            label: String,
+            glyph: TabGlyph,
+            action: ChromeAction,
+            active: bool,
+            icon_only: bool,
+        }
+
+        let mut left_items: Vec<LeftTabItem> = vec![
+            LeftTabItem {
+                label: "History".to_string(),
+                glyph: TabGlyph::Icon(GlazeIcon::Clock),
+                action: ChromeAction::SelectTab(ActiveTab::History),
+                active: controller.active_tab == ActiveTab::History,
+                icon_only: false,
+            },
+            LeftTabItem {
+                label: "Favorites".to_string(),
+                glyph: TabGlyph::Icon(if controller.active_tab == ActiveTab::Favorites {
+                    GlazeIcon::StarFill
+                } else {
+                    GlazeIcon::Star
+                }),
+                action: ChromeAction::SelectTab(ActiveTab::Favorites),
+                active: controller.active_tab == ActiveTab::Favorites,
+                icon_only: false,
+            },
         ];
+
         for col in controller.collections.iter().take(5) {
             let active = matches!(
                 &controller.active_tab,
                 ActiveTab::Collection(id) if id == &col.collection.id
             );
-            left_items.push((
-                col.collection.name.clone(),
-                ChromeAction::SelectTab(ActiveTab::Collection(col.collection.id.clone())),
+            let dot_rgba = col
+                .collection
+                .color_hex
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(palette.accent);
+            left_items.push(LeftTabItem {
+                label: col.collection.name.clone(),
+                glyph: TabGlyph::Dot(dot_rgba),
+                action: ChromeAction::SelectTab(ActiveTab::Collection(col.collection.id.clone())),
                 active,
-            ));
+                icon_only: false,
+            });
         }
-        left_items.push(("+".to_string(), ChromeAction::NewPinboard, false));
-        left_items.push((
-            "Vault".to_string(),
-            ChromeAction::SelectTab(ActiveTab::Vault),
-            controller.active_tab == ActiveTab::Vault,
-        ));
 
-        let filter_label = match controller.filter.kind {
-            None => "Filter".to_string(),
-            Some(k) => format!("{k:?}"),
-        };
-        let right_items: Vec<(String, ChromeAction, bool)> = vec![
-            (
-                "🔍".to_string(),
-                ChromeAction::ToggleSearch,
-                controller.search_expanded,
-            ),
-            (
-                filter_label,
-                ChromeAction::CycleFilter,
-                controller.filter.kind.is_some(),
-            ),
-            (
-                "📌".to_string(),
-                ChromeAction::TogglePinned,
-                controller.settings.panel_pinned,
-            ),
-            ("✥".to_string(), ChromeAction::CycleDockEdge, false),
-            (
-                "⚙️".to_string(),
-                ChromeAction::OpenSettings,
-                controller.settings_open,
-            ),
+        left_items.push(LeftTabItem {
+            label: String::new(),
+            glyph: TabGlyph::Icon(GlazeIcon::Plus),
+            action: ChromeAction::NewPinboard,
+            active: false,
+            icon_only: true,
+        });
+
+        left_items.push(LeftTabItem {
+            label: "Vault".to_string(),
+            glyph: TabGlyph::Icon(if controller.vault_session.is_locked() {
+                GlazeIcon::Lock
+            } else {
+                GlazeIcon::Unlock
+            }),
+            action: ChromeAction::SelectTab(ActiveTab::Vault),
+            active: controller.active_tab == ActiveTab::Vault,
+            icon_only: false,
+        });
+
+        struct ToolbarTool {
+            icon: GlazeIcon,
+            label: Option<String>,
+            action: ChromeAction,
+            active: bool,
+        }
+
+        let filter_label = controller.filter.kind.map(|k| format!("{k:?}"));
+        let is_floating = matches!(controller.settings.frame_mode, PanelFrameMode::FloatingDeck)
+            || palette.dock_margin > 0.0;
+
+        let right_tools: Vec<ToolbarTool> = vec![
+            ToolbarTool {
+                icon: GlazeIcon::Search,
+                label: None,
+                action: ChromeAction::ToggleSearch,
+                active: controller.search_expanded,
+            },
+            ToolbarTool {
+                icon: GlazeIcon::ChevronDown,
+                label: filter_label,
+                action: ChromeAction::CycleFilter,
+                active: controller.filter.kind.is_some(),
+            },
+            ToolbarTool {
+                icon: if controller.settings.panel_pinned {
+                    GlazeIcon::PinFill
+                } else {
+                    GlazeIcon::Pin
+                },
+                label: None,
+                action: ChromeAction::TogglePinned,
+                active: controller.settings.panel_pinned,
+            },
+            ToolbarTool {
+                icon: GlazeIcon::MoveArrows,
+                label: None,
+                action: ChromeAction::CycleDockEdge,
+                active: false,
+            },
+            ToolbarTool {
+                icon: GlazeIcon::WindowFrame,
+                label: None,
+                action: ChromeAction::ToggleFrameMode,
+                active: is_floating,
+            },
+            ToolbarTool {
+                icon: GlazeIcon::Gear,
+                label: None,
+                action: ChromeAction::OpenSettings,
+                active: controller.settings_open,
+            },
         ];
 
         let pill_h = 26.0;
         let row1_top = 8.0;
+        let hover_pos = self.hover_pos;
+
+        let draw_toolbar_button = |renderer: &mut Self, rect: D2D_RECT_F, tool: &ToolbarTool| {
+            let hovered = hover_pos
+                .map(|(hx, hy)| {
+                    hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom
+                })
+                .unwrap_or(false);
+
+            // Borderless chrome icon: NO box outline, NO idle background — soft wash on hover/active only.
+            if hovered || tool.active {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                target.FillRoundedRectangle(
+                    &rr,
+                    if tool.active {
+                        &accent_wash
+                    } else {
+                        &hover_wash
+                    },
+                );
+            }
+
+            let fg = if tool.active {
+                &accent_fg
+            } else if hovered {
+                &text_primary
+            } else {
+                &text_secondary
+            };
+
+            if let Some(ref lbl) = tool.label {
+                draw_text(
+                    target,
+                    lbl,
+                    &renderer.font_badge,
+                    D2D_RECT_F {
+                        left: rect.left + 7.0,
+                        top: rect.top + 5.5,
+                        right: rect.right - 18.0,
+                        bottom: rect.bottom,
+                    },
+                    fg,
+                );
+                let icon_rect = D2D_RECT_F {
+                    left: rect.right - 19.0,
+                    top: rect.top + 6.0,
+                    right: rect.right - 5.0,
+                    bottom: rect.bottom - 6.0,
+                };
+                draw_icon(
+                    &renderer.d2d_factory,
+                    target,
+                    tool.icon,
+                    icon_rect,
+                    fg,
+                    renderer.stroke_style.as_ref(),
+                );
+            } else {
+                let cx = (rect.left + rect.right) * 0.5;
+                let cy = (rect.top + rect.bottom) * 0.5;
+                let half = 7.5;
+                let icon_rect = D2D_RECT_F {
+                    left: cx - half,
+                    top: cy - half,
+                    right: cx + half,
+                    bottom: cy + half,
+                };
+                draw_icon(
+                    &renderer.d2d_factory,
+                    target,
+                    tool.icon,
+                    icon_rect,
+                    fg,
+                    renderer.stroke_style.as_ref(),
+                );
+            }
+
+            renderer.chrome_hits.push(HitRect {
+                rect,
+                target: tool.action.clone(),
+            });
+        };
+
+        let draw_left_tab = |renderer: &mut Self, rect: D2D_RECT_F, item: &LeftTabItem| {
+            let hovered = hover_pos
+                .map(|(hx, hy)| {
+                    hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom
+                })
+                .unwrap_or(false);
+
+            if item.active {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: palette.inner_radius,
+                    radiusY: palette.inner_radius,
+                };
+                target.FillRoundedRectangle(&rr, &pill_active_bg);
+            } else if hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: palette.inner_radius,
+                    radiusY: palette.inner_radius,
+                };
+                target.FillRoundedRectangle(&rr, &hover_wash);
+            }
+
+            let fg = if item.active || hovered {
+                &text_primary
+            } else {
+                &text_secondary
+            };
+
+            if item.icon_only {
+                if let TabGlyph::Icon(ic) = item.glyph {
+                    let cx = (rect.left + rect.right) * 0.5;
+                    let cy = (rect.top + rect.bottom) * 0.5;
+                    draw_icon(
+                        &renderer.d2d_factory,
+                        target,
+                        ic,
+                        D2D_RECT_F {
+                            left: cx - 7.0,
+                            top: cy - 7.0,
+                            right: cx + 7.0,
+                            bottom: cy + 7.0,
+                        },
+                        fg,
+                        renderer.stroke_style.as_ref(),
+                    );
+                }
+            } else {
+                let cy = (rect.top + rect.bottom) * 0.5;
+                match item.glyph {
+                    TabGlyph::Icon(ic) => {
+                        draw_icon(
+                            &renderer.d2d_factory,
+                            target,
+                            ic,
+                            D2D_RECT_F {
+                                left: rect.left + 8.0,
+                                top: cy - 6.5,
+                                right: rect.left + 21.0,
+                                bottom: cy + 6.5,
+                            },
+                            fg,
+                            renderer.stroke_style.as_ref(),
+                        );
+                    }
+                    TabGlyph::Dot(rgba) => {
+                        if let Ok(dot_brush) =
+                            create_solid_brush(target, &rgba_to_d2d(rgba, Some(1.0)))
+                        {
+                            target.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F {
+                                        x: rect.left + 13.0,
+                                        y: cy,
+                                    },
+                                    radiusX: 3.5,
+                                    radiusY: 3.5,
+                                },
+                                &dot_brush,
+                            );
+                        }
+                    }
+                }
+
+                draw_text(
+                    target,
+                    &item.label,
+                    &renderer.font_badge,
+                    D2D_RECT_F {
+                        left: rect.left + 24.0,
+                        top: rect.top + 5.5,
+                        right: rect.right - 6.0,
+                        bottom: rect.bottom,
+                    },
+                    fg,
+                );
+            }
+
+            renderer.chrome_hits.push(HitRect {
+                rect,
+                target: item.action.clone(),
+            });
+        };
 
         if edge.is_horizontal() {
-            // Single-row chrome bar: left tabs + right tools.
+            // Single-row chrome bar: right borderless vector toolbar + left tabs.
             let mut rx = width - STRIP_PADDING_X;
-            for (label, action, active) in right_items.into_iter().rev() {
-                let w_pill = (label.chars().count() as f32 * 7.5 + 18.0).clamp(30.0, 92.0);
+            for tool in right_tools.iter().rev() {
+                let w_btn = match &tool.label {
+                    Some(lbl) => (lbl.chars().count() as f32 * 6.8 + 28.0).clamp(52.0, 92.0),
+                    None => 28.0,
+                };
                 let rect = D2D_RECT_F {
-                    left: (rx - w_pill).max(STRIP_PADDING_X),
+                    left: (rx - w_btn).max(STRIP_PADDING_X),
                     top: row1_top,
                     right: rx,
                     bottom: row1_top + pill_h,
                 };
-                self.draw_chrome_pill(
-                    target,
-                    rect,
-                    &label,
-                    active,
-                    palette.inner_radius,
-                    &pill_bg,
-                    if active { &accent_bg } else { &pill_active_bg },
-                    &text_primary,
-                    &text_secondary,
-                );
-                self.chrome_hits.push(HitRect {
-                    rect,
-                    target: action,
-                });
-                rx -= w_pill + 6.0;
+                draw_toolbar_button(self, rect, tool);
+                rx -= w_btn + 4.0;
             }
 
             let max_left = (rx - 8.0).max(STRIP_PADDING_X + 60.0);
             let mut lx = STRIP_PADDING_X;
-            for (label, action, active) in left_items {
-                let w_pill = (label.chars().count() as f32 * 7.2 + 18.0).clamp(28.0, 120.0);
+            for item in &left_items {
+                let w_pill = if item.icon_only {
+                    28.0
+                } else {
+                    (item.label.chars().count() as f32 * 6.8 + 34.0).clamp(54.0, 132.0)
+                };
                 if lx + w_pill > max_left {
                     break;
                 }
@@ -474,28 +835,18 @@ impl PanelRenderer {
                     right: lx + w_pill,
                     bottom: row1_top + pill_h,
                 };
-                self.draw_chrome_pill(
-                    target,
-                    rect,
-                    &label,
-                    active,
-                    palette.inner_radius,
-                    &pill_bg,
-                    &pill_active_bg,
-                    &text_primary,
-                    &text_secondary,
-                );
-                self.chrome_hits.push(HitRect {
-                    rect,
-                    target: action,
-                });
-                lx += w_pill + 6.0;
+                draw_left_tab(self, rect, item);
+                lx += w_pill + 4.0;
             }
         } else {
             // 2-row chrome bar for Left/Right vertical docking.
             let mut lx = STRIP_PADDING_X;
-            for (label, action, active) in left_items {
-                let w_pill = (label.chars().count() as f32 * 6.8 + 16.0).clamp(26.0, 96.0);
+            for item in &left_items {
+                let w_pill = if item.icon_only {
+                    26.0
+                } else {
+                    (item.label.chars().count() as f32 * 6.4 + 30.0).clamp(48.0, 106.0)
+                };
                 if lx + w_pill > width - STRIP_PADDING_X {
                     break;
                 }
@@ -505,88 +856,30 @@ impl PanelRenderer {
                     right: lx + w_pill,
                     bottom: row1_top + pill_h,
                 };
-                self.draw_chrome_pill(
-                    target,
-                    rect,
-                    &label,
-                    active,
-                    palette.inner_radius,
-                    &pill_bg,
-                    &pill_active_bg,
-                    &text_primary,
-                    &text_secondary,
-                );
-                self.chrome_hits.push(HitRect {
-                    rect,
-                    target: action,
-                });
-                lx += w_pill + 5.0;
+                draw_left_tab(self, rect, item);
+                lx += w_pill + 4.0;
             }
 
             let row2_top = row1_top + CHROME_ROW_HEIGHT;
             let mut rx = STRIP_PADDING_X;
-            for (label, action, active) in right_items {
-                let w_pill = (label.chars().count() as f32 * 7.5 + 18.0).clamp(32.0, 88.0);
-                if rx + w_pill > width - STRIP_PADDING_X {
+            for tool in &right_tools {
+                let w_btn = match &tool.label {
+                    Some(lbl) => (lbl.chars().count() as f32 * 6.8 + 26.0).clamp(48.0, 88.0),
+                    None => 28.0,
+                };
+                if rx + w_btn > width - STRIP_PADDING_X {
                     break;
                 }
                 let rect = D2D_RECT_F {
                     left: rx,
                     top: row2_top,
-                    right: rx + w_pill,
+                    right: rx + w_btn,
                     bottom: row2_top + pill_h,
                 };
-                self.draw_chrome_pill(
-                    target,
-                    rect,
-                    &label,
-                    active,
-                    palette.inner_radius,
-                    &pill_bg,
-                    if active { &accent_bg } else { &pill_active_bg },
-                    &text_primary,
-                    &text_secondary,
-                );
-                self.chrome_hits.push(HitRect {
-                    rect,
-                    target: action,
-                });
-                rx += w_pill + 6.0;
+                draw_toolbar_button(self, rect, tool);
+                rx += w_btn + 4.0;
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_chrome_pill(
-        &self,
-        target: &ID2D1HwndRenderTarget,
-        rect: D2D_RECT_F,
-        label: &str,
-        active: bool,
-        radius: f32,
-        bg_idle: &ID2D1SolidColorBrush,
-        bg_active: &ID2D1SolidColorBrush,
-        fg_active: &ID2D1SolidColorBrush,
-        fg_idle: &ID2D1SolidColorBrush,
-    ) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: radius,
-            radiusY: radius,
-        };
-        target.FillRoundedRectangle(&rr, if active { bg_active } else { bg_idle });
-        draw_text(
-            target,
-            label,
-            &self.font_badge,
-            D2D_RECT_F {
-                left: rect.left + 8.0,
-                top: rect.top + 5.0,
-                right: rect.right - 6.0,
-                bottom: rect.bottom,
-            },
-            if active { fg_active } else { fg_idle },
-        );
     }
 
     unsafe fn draw_secret_guard_banner(
@@ -615,6 +908,19 @@ impl PanelRenderer {
             target.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
         if let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Shield,
+                D2D_RECT_F {
+                    left: rect.left + 10.0,
+                    top: rect.top + 9.0,
+                    right: rect.left + 26.0,
+                    bottom: rect.top + 25.0,
+                },
+                &fg,
+                self.stroke_style.as_ref(),
+            );
             let msg = format!(
                 "Secret Guard: {secret_label} kept in RAM only — Press Ctrl+S to Save to Vault"
             );
@@ -623,7 +929,7 @@ impl PanelRenderer {
                 &msg,
                 &self.font_badge,
                 D2D_RECT_F {
-                    left: rect.left + 10.0,
+                    left: rect.left + 32.0,
                     top: rect.top + 9.0,
                     right: rect.right - 10.0,
                     bottom: rect.bottom - 4.0,
@@ -685,6 +991,7 @@ impl PanelRenderer {
                 self.draw_clip_card(
                     target,
                     rect,
+                    idx,
                     clip,
                     idx == controller.selected_index,
                     palette,
@@ -715,6 +1022,7 @@ impl PanelRenderer {
                 self.draw_clip_card(
                     target,
                     rect,
+                    idx,
                     clip,
                     idx == controller.selected_index,
                     palette,
@@ -724,15 +1032,24 @@ impl PanelRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_clip_card(
-        &self,
+        &mut self,
         target: &ID2D1HwndRenderTarget,
         rect: D2D_RECT_F,
+        index: usize,
         stored: &StoredClip,
         selected: bool,
         palette: &ThemePalette,
         now_ms: i64,
     ) {
+        let hovered = self
+            .hover_pos
+            .map(|(hx, hy)| {
+                hx >= rect.left && hx <= rect.right && hy >= rect.top && hy <= rect.bottom
+            })
+            .unwrap_or(false);
+
         let kind_accent = AppController::card_accent(stored.clip.kind);
         let rr = D2D1_ROUNDED_RECT {
             rect,
@@ -742,6 +1059,8 @@ impl PanelRenderer {
 
         let bg_rgba = if selected {
             palette.card_selected_bg
+        } else if hovered {
+            palette.card_hover_bg
         } else {
             palette.card_bg
         };
@@ -758,22 +1077,28 @@ impl PanelRenderer {
             target.DrawRoundedRectangle(&rr, &border_brush, if selected { 2.0 } else { 1.0 }, None);
         }
 
-        // Top kind-accent header bar
+        // Top kind-accent header bar with top-only directional rounding.
         let header_rect = D2D_RECT_F {
             left: rect.left,
             top: rect.top,
             right: rect.right,
             bottom: rect.top + 28.0,
         };
-        if let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.20))) {
-            target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: header_rect,
-                    radiusX: palette.card_radius,
-                    radiusY: palette.card_radius,
-                },
-                &accent_bg,
-            );
+        if let Ok(header_geo) = create_directional_rounded_rect(
+            &self.d2d_factory,
+            header_rect,
+            palette.card_radius,
+            CornerMask {
+                top_left: true,
+                top_right: true,
+                bottom_left: false,
+                bottom_right: false,
+            },
+        ) {
+            if let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.20)))
+            {
+                target.FillGeometry(&header_geo, &accent_bg, None);
+            }
         }
 
         let Ok(fg_primary) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None))
@@ -790,6 +1115,71 @@ impl PanelRenderer {
             return;
         };
 
+        // Header left kind vector glyph
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            icon_for_clip_kind(stored.clip.kind),
+            D2D_RECT_F {
+                left: rect.left + 8.0,
+                top: rect.top + 7.5,
+                right: rect.left + 21.0,
+                bottom: rect.top + 20.5,
+            },
+            &fg_primary,
+            self.stroke_style.as_ref(),
+        );
+
+        // PastePal blue Ctrl+1..Ctrl+9 quick-paste badge on top-right of header for slots 0..8
+        let mut header_text_right = rect.right - 8.0;
+        if index < 9 {
+            let badge_w = 44.0;
+            let badge_h = 17.0;
+            let badge_rect = D2D_RECT_F {
+                left: (rect.right - badge_w - 7.0).max(rect.left + 80.0),
+                top: rect.top + 5.5,
+                right: rect.right - 7.0,
+                bottom: rect.top + 5.5 + badge_h,
+            };
+            header_text_right = badge_rect.left - 6.0;
+
+            let surfaces = SettingsSurfaces::for_appearance(palette.is_light);
+            if let Ok(blue_bg) = create_solid_brush(target, &rgba_to_d2d(surfaces.blue, Some(0.95)))
+            {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge_rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &blue_bg,
+                );
+            }
+            if let Ok(white_fg) = create_solid_brush(
+                target,
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            ) {
+                let shortcut_label = format!("Ctrl+{}", index + 1);
+                draw_text(
+                    target,
+                    &shortcut_label,
+                    &self.font_shortcut,
+                    D2D_RECT_F {
+                        left: badge_rect.left + 5.5,
+                        top: badge_rect.top + 2.0,
+                        right: badge_rect.right - 2.0,
+                        bottom: badge_rect.bottom,
+                    },
+                    &white_fg,
+                );
+            }
+        }
+
         let badge = card_header_label(stored);
         let rel_time = format_relative_time(stored.clip.created_at_ms, now_ms);
         let header_text = format!("{badge} · {rel_time}");
@@ -798,9 +1188,9 @@ impl PanelRenderer {
             &header_text,
             &self.font_badge,
             D2D_RECT_F {
-                left: rect.left + 10.0,
+                left: rect.left + 25.0,
                 top: rect.top + 7.0,
-                right: rect.right - 10.0,
+                right: header_text_right,
                 bottom: rect.top + 26.0,
             },
             &fg_primary,
@@ -810,7 +1200,7 @@ impl PanelRenderer {
             left: rect.left + 10.0,
             top: rect.top + 34.0,
             right: rect.right - 10.0,
-            bottom: (rect.bottom - 24.0).max(rect.top + 52.0),
+            bottom: (rect.bottom - 26.0).max(rect.top + 52.0),
         };
 
         match stored.clip.kind {
@@ -848,6 +1238,21 @@ impl PanelRenderer {
                 {
                     target.DrawRoundedRectangle(&thumb_rr, &img_border, 1.0, None);
                 }
+                let cx = (thumb_rect.left + thumb_rect.right) * 0.5;
+                let cy = (thumb_rect.top + thumb_rect.bottom) * 0.5;
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::Image,
+                    D2D_RECT_F {
+                        left: cx - 12.0,
+                        top: cy - 12.0,
+                        right: cx + 12.0,
+                        bottom: cy + 12.0,
+                    },
+                    &fg_secondary,
+                    self.stroke_style.as_ref(),
+                );
                 let dims = match (stored.clip.image_width, stored.clip.image_height) {
                     (Some(iw), Some(ih)) => {
                         format!("{iw}x{ih} px · {}", format_byte_size(stored.clip.byte_size))
@@ -903,8 +1308,31 @@ impl PanelRenderer {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| stored.clip.preview.clone());
                 let size_label = format_byte_size(stored.clip.byte_size);
-                let text = format!("[FILE] {file_name}\n{size_label}");
-                draw_text(target, &text, &self.font_body, body_rect, &fg_primary);
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::File,
+                    D2D_RECT_F {
+                        left: body_rect.left,
+                        top: body_rect.top + 2.0,
+                        right: body_rect.left + 18.0,
+                        bottom: body_rect.top + 20.0,
+                    },
+                    &fg_secondary,
+                    self.stroke_style.as_ref(),
+                );
+                draw_text(
+                    target,
+                    &format!("{file_name}\n{size_label}"),
+                    &self.font_body,
+                    D2D_RECT_F {
+                        left: body_rect.left + 22.0,
+                        top: body_rect.top,
+                        right: body_rect.right,
+                        bottom: body_rect.bottom,
+                    },
+                    &fg_primary,
+                );
             }
             ClipKind::Color => {
                 let swatch_rgba = stored.clip.color_rgba.unwrap_or(kind_accent);
@@ -947,18 +1375,102 @@ impl PanelRenderer {
             }
         }
 
-        // Source app + size footer inside card
+        // Bottom-right GlazeIcon::Gear menu trigger on selected or hovered card
+        let show_gear = selected || hovered;
+        let mut footer_right = rect.right - 10.0;
+        if show_gear {
+            let gear_hit = D2D_RECT_F {
+                left: rect.right - 28.0,
+                top: rect.bottom - 26.0,
+                right: rect.right - 4.0,
+                bottom: rect.bottom - 2.0,
+            };
+            footer_right = gear_hit.left - 4.0;
+            let gear_hovered = self
+                .hover_pos
+                .map(|(hx, hy)| {
+                    hx >= gear_hit.left
+                        && hx <= gear_hit.right
+                        && hy >= gear_hit.top
+                        && hy <= gear_hit.bottom
+                })
+                .unwrap_or(false);
+
+            if gear_hovered {
+                if let Ok(wash) = create_solid_brush(
+                    target,
+                    &rgba_to_d2d(
+                        palette.text_primary,
+                        Some(if palette.is_light { 0.10 } else { 0.14 }),
+                    ),
+                ) {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: gear_hit,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &wash,
+                    );
+                }
+            }
+            let cx = (gear_hit.left + gear_hit.right) * 0.5;
+            let cy = (gear_hit.top + gear_hit.bottom) * 0.5;
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Gear,
+                D2D_RECT_F {
+                    left: cx - 6.5,
+                    top: cy - 6.5,
+                    right: cx + 6.5,
+                    bottom: cy + 6.5,
+                },
+                if gear_hovered {
+                    &fg_primary
+                } else {
+                    &fg_secondary
+                },
+                self.stroke_style.as_ref(),
+            );
+            self.card_gear_hits.push(HitRect {
+                rect: gear_hit,
+                target: index,
+            });
+        }
+
+        // Source app + pin vector star + size footer inside card
+        let mut footer_left = rect.left + 10.0;
+        if stored.clip.pinned {
+            if let Ok(star_brush) =
+                create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(245, 158, 11), Some(1.0)))
+            {
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::StarFill,
+                    D2D_RECT_F {
+                        left: footer_left,
+                        top: rect.bottom - 18.5,
+                        right: footer_left + 11.0,
+                        bottom: rect.bottom - 7.5,
+                    },
+                    &star_brush,
+                    self.stroke_style.as_ref(),
+                );
+            }
+            footer_left += 14.0;
+        }
         let source = stored.clip.source_app.as_deref().unwrap_or("Clipboard");
-        let pin_marker = if stored.clip.pinned { "★ " } else { "" };
         let size_str = format_byte_size(stored.clip.byte_size);
         draw_text(
             target,
-            &format!("{pin_marker}{source} · {size_str}"),
+            &format!("{source} · {size_str}"),
             &self.font_badge,
             D2D_RECT_F {
-                left: rect.left + 10.0,
+                left: footer_left,
                 top: rect.bottom - 20.0,
-                right: rect.right - 10.0,
+                right: footer_right,
                 bottom: rect.bottom - 4.0,
             },
             &fg_muted,
@@ -1038,12 +1550,25 @@ impl PanelRenderer {
         };
 
         if controller.vault_session.is_locked() {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Lock,
+                D2D_RECT_F {
+                    left: STRIP_PADDING_X,
+                    top: top + 19.0,
+                    right: STRIP_PADDING_X + 18.0,
+                    bottom: top + 37.0,
+                },
+                &fg,
+                self.stroke_style.as_ref(),
+            );
             draw_text(
                 target,
                 "Vault is Locked — Unlock with Master Password or Windows Hello (Ctrl+L to lock)",
                 &self.font_title,
                 D2D_RECT_F {
-                    left: STRIP_PADDING_X,
+                    left: STRIP_PADDING_X + 24.0,
                     top: top + 20.0,
                     right: width - STRIP_PADDING_X,
                     bottom,
@@ -1075,7 +1600,7 @@ impl PanelRenderer {
                 break;
             }
             let prefix = if idx == controller.selected_index {
-                "▸ "
+                "> "
             } else {
                 "  "
             };
@@ -1195,13 +1720,36 @@ impl PanelRenderer {
         let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_secondary, None)) else {
             return;
         };
-        let pinned_badge = if controller.settings.panel_pinned {
-            "📌 Pinned · "
+
+        let mut left_x = STRIP_PADDING_X;
+        if controller.settings.panel_pinned && controller.toast_message.is_none() {
+            if let Ok(accent_fg) =
+                create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(1.0)))
+            {
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::PinFill,
+                    D2D_RECT_F {
+                        left: left_x,
+                        top: height - FOOTER_HEIGHT + 6.0,
+                        right: left_x + 12.0,
+                        bottom: height - FOOTER_HEIGHT + 18.0,
+                    },
+                    &accent_fg,
+                    self.stroke_style.as_ref(),
+                );
+            }
+            left_x += 16.0;
+        }
+
+        let pinned_prefix = if controller.settings.panel_pinned {
+            "Pinned · "
         } else {
             ""
         };
         let default_status = format!(
-            "{pinned_badge}Enter: Paste · Ctrl+F: Search · Ctrl+P: Pin · Ctrl+,: Settings · Esc: Close"
+            "{pinned_prefix}Enter: Paste · Ctrl+1-9: Quick Paste · Ctrl+C: Copy · Ctrl+F: Search · Tab: Tabs · Ctrl+,: Settings"
         );
         let status = controller
             .toast_message
@@ -1212,7 +1760,7 @@ impl PanelRenderer {
             status,
             &self.font_badge,
             D2D_RECT_F {
-                left: STRIP_PADDING_X,
+                left: left_x,
                 top: height - FOOTER_HEIGHT + 5.0,
                 right: width - STRIP_PADDING_X,
                 bottom: height - 4.0,
@@ -1302,6 +1850,28 @@ impl PanelRenderer {
             );
         }
     }
+}
+
+fn icon_for_clip_kind(kind: ClipKind) -> GlazeIcon {
+    match kind {
+        ClipKind::Text => GlazeIcon::PlainText,
+        ClipKind::Code => GlazeIcon::Code,
+        ClipKind::Image => GlazeIcon::Image,
+        ClipKind::Link => GlazeIcon::Link,
+        ClipKind::File => GlazeIcon::File,
+        ClipKind::Color => GlazeIcon::Palette,
+    }
+}
+
+fn parse_hex_rgba(hex: &str) -> Option<Rgba> {
+    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+    Some(Rgba::rgb(r, g, b))
 }
 
 pub(crate) fn create_text_format(

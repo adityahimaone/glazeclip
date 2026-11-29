@@ -15,7 +15,9 @@ use glaze_core::secret_guard::{guard_secret, EphemeralSecret};
 use glaze_core::theme::{
     AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
 };
-use glaze_core::transform::{resolve_plain_text, strip_tracking_url};
+use glaze_core::transform::{
+    apply_text_transform, resolve_plain_text, strip_tracking_url, TextTransform,
+};
 use glaze_crypto::{
     create_canary, derive_master_key, generate_salt, verify_canary, Argon2Params, Canary,
     VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
@@ -356,10 +358,48 @@ impl AppController {
         self.refresh_visible_clips()
     }
 
+    fn ordered_tabs(&self) -> Vec<ActiveTab> {
+        let mut tabs = Vec::with_capacity(3 + self.collections.len());
+        tabs.push(ActiveTab::History);
+        tabs.push(ActiveTab::Favorites);
+        for col in &self.collections {
+            tabs.push(ActiveTab::Collection(col.collection.id.clone()));
+        }
+        tabs.push(ActiveTab::Vault);
+        tabs
+    }
+
+    /// Cycles forward through `History -> Favorites -> Collection(0..N) -> Vault -> History`
+    /// (`Tab` / `⌘]`).
+    pub fn cycle_tab_next(&mut self) -> Result<(), String> {
+        let tabs = self.ordered_tabs();
+        let next = match tabs.iter().position(|t| *t == self.active_tab) {
+            Some(pos) => tabs[(pos + 1) % tabs.len()].clone(),
+            None => ActiveTab::History,
+        };
+        self.set_tab(next)
+    }
+
+    /// Cycles backward through `History <- Favorites <- Collection(0..N) <- Vault <- History`
+    /// (`⇧Tab` / `⌘[`).
+    pub fn cycle_tab_prev(&mut self) -> Result<(), String> {
+        let tabs = self.ordered_tabs();
+        let prev = match tabs.iter().position(|t| *t == self.active_tab) {
+            Some(pos) => tabs[(pos + tabs.len() - 1) % tabs.len()].clone(),
+            None => ActiveTab::History,
+        };
+        self.set_tab(prev)
+    }
+
     pub fn set_search_query(&mut self, query: String) -> Result<(), String> {
         self.search_query = query;
         self.selected_index = 0;
         self.refresh_visible_clips()
+    }
+
+    /// Jumps selection to index 0 (newest clip).
+    pub fn select_first(&mut self) {
+        self.selected_index = 0;
     }
 
     pub fn select_next(&mut self) {
@@ -373,7 +413,7 @@ impl AppController {
         self.selected_index = self.selected_index.saturating_sub(1);
     }
 
-    /// Switches to History (`0`) or a collection by 1-based shortcut (`⌘1..9`).
+    /// Switches to History (`0`) or a collection by 1-based shortcut.
     pub fn select_collection_index(&mut self, one_based: usize) -> Result<(), String> {
         if one_based == 0 {
             return self.set_tab(ActiveTab::History);
@@ -402,9 +442,12 @@ impl AppController {
         }
     }
 
-    /// Soft-deletes the currently selected clip.
-    pub fn delete_selected(&mut self) -> Result<bool, String> {
-        let Some(clip_id) = self.selected_clip().map(|c| c.clip.id.clone()) else {
+    /// Soft-deletes the clip at `idx` (`⌫` / card context menu).
+    pub fn delete_clip_by_index(&mut self, idx: usize) -> Result<bool, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(false);
+        }
+        let Some(clip_id) = self.visible_clips.get(idx).map(|c| c.clip.id.clone()) else {
             return Ok(false);
         };
         let deleted = self
@@ -416,6 +459,11 @@ impl AppController {
             self.refresh_visible_clips()?;
         }
         Ok(deleted)
+    }
+
+    /// Soft-deletes the currently selected clip.
+    pub fn delete_selected(&mut self) -> Result<bool, String> {
+        self.delete_clip_by_index(self.selected_index)
     }
 
     /// Undoes the most recent soft-delete (`⌘Z`).
@@ -444,10 +492,14 @@ impl AppController {
         Ok(updated)
     }
 
-    /// Toggles pin/favorite state on the selected clip.
-    pub fn toggle_pin(&mut self) -> Result<bool, String> {
+    /// Toggles pin/favorite state on the clip at `idx` (`⌘L` / card context menu).
+    pub fn toggle_pin_by_index(&mut self, idx: usize) -> Result<bool, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(false);
+        }
         let Some((clip_id, pinned)) = self
-            .selected_clip()
+            .visible_clips
+            .get(idx)
             .map(|c| (c.clip.id.clone(), c.clip.pinned))
         else {
             return Ok(false);
@@ -457,9 +509,22 @@ impl AppController {
             .set_clip_pinned(&clip_id, !pinned, Self::now_ms(), &self.device_id)
             .map_err(|e| format!("set_clip_pinned failed: {e}"))?;
         if ok {
+            self.toast_message = Some(
+                if !pinned {
+                    "Pinned to Favorites"
+                } else {
+                    "Removed from Favorites"
+                }
+                .to_string(),
+            );
             self.refresh_visible_clips()?;
         }
         Ok(ok)
+    }
+
+    /// Toggles pin/favorite state on the selected clip.
+    pub fn toggle_pin(&mut self) -> Result<bool, String> {
+        self.toggle_pin_by_index(self.selected_index)
     }
 
     /// Creates a collection if needed and adds a clip to it.
@@ -496,6 +561,81 @@ impl AppController {
         self.refresh_visible_clips()
     }
 
+    /// Adds the clip at `idx` to the collection with `collection_id` (card context menu).
+    pub fn add_clip_by_index_to_collection(
+        &mut self,
+        idx: usize,
+        collection_id: &str,
+    ) -> Result<bool, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(false);
+        }
+        let Some(clip_id) = self.visible_clips.get(idx).map(|c| c.clip.id.clone()) else {
+            return Ok(false);
+        };
+        let col_name = self
+            .collections
+            .iter()
+            .find(|c| c.collection.id == collection_id)
+            .map(|c| c.collection.name.clone());
+        self.add_to_collection(collection_id, &clip_id)?;
+        self.toast_message = Some(match col_name {
+            Some(name) => format!("Added to {name}"),
+            None => "Added to collection".to_string(),
+        });
+        Ok(true)
+    }
+
+    /// Applies a [`TextTransform`] to the clip at `idx`, updates history when the text changes,
+    /// writes the transformed string to the clipboard with `SelfRecordGuard`, and sets a toast.
+    pub fn apply_transform_by_index(
+        &mut self,
+        idx: usize,
+        transform: TextTransform,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<Option<String>, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(None);
+        }
+        let Some(selected) = self.visible_clips.get(idx).cloned() else {
+            return Ok(None);
+        };
+        let Some(ref raw_text) = selected.clip.text_content else {
+            return Ok(None);
+        };
+        let transformed = apply_text_transform(raw_text, transform);
+        let new_hash = sha256_hex(transformed.as_bytes());
+
+        self.policy
+            .self_record
+            .mark_self_write(Some(new_hash.clone()));
+        backend
+            .write_payload(Some(&transformed), None, None, None, &[], true, false)
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+
+        if transformed != *raw_text {
+            let old_id = selected.clip.id.clone();
+            let now_ms = Self::now_ms();
+            let mut updated = selected;
+            updated.clip.id = self.next_id("clip");
+            updated.clip.text_content = Some(transformed.clone());
+            updated.clip.preview = transformed.chars().take(240).collect();
+            updated.clip.content_hash = new_hash;
+            updated.clip.byte_size = transformed.len() as u64;
+            updated.clip.updated_at_ms = now_ms;
+            self.history
+                .delete_clip(&old_id, now_ms, &self.device_id)
+                .map_err(|e| format!("failed to replace original clip: {e}"))?;
+            self.history
+                .upsert_clip(&updated)
+                .map_err(|e| format!("failed to save transformed clip: {e}"))?;
+            self.refresh_visible_clips()?;
+        }
+
+        self.toast_message = Some(format!("{} — Copied", transform.display_name()));
+        Ok(Some(transformed))
+    }
+
     /// Strips tracking query parameters from the selected Link clip (ADR-011 explicit action).
     pub fn strip_selected_url(&mut self) -> Result<Option<String>, String> {
         let Some(selected) = self.selected_clip().cloned() else {
@@ -528,6 +668,88 @@ impl AppController {
         Ok(Some(cleaned))
     }
 
+    fn write_clip_to_clipboard(
+        &mut self,
+        clip: &StoredClip,
+        plain_text: bool,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<(), String> {
+        let text = clip.clip.text_content.as_deref();
+        let image_bytes = if plain_text {
+            None
+        } else {
+            clip.blob_path
+                .as_deref()
+                .and_then(|p| std::fs::read(p).ok())
+        };
+        let file_paths = if plain_text {
+            &[][..]
+        } else {
+            clip.clip.file_paths.as_slice()
+        };
+
+        self.policy
+            .self_record
+            .mark_self_write(Some(clip.clip.content_hash.clone()));
+        backend
+            .write_payload(
+                text,
+                None,
+                None,
+                image_bytes.as_deref(),
+                file_paths,
+                plain_text,
+                false,
+            )
+            .map_err(|e| format!("clipboard write failed: {e}"))
+    }
+
+    /// Copies the clip at `idx` to the clipboard with `SelfRecordGuard` and shows a toast,
+    /// without synthesizing Cmd+V / Ctrl+V or closing the panel (`⌘C` / `⇧⌘C`).
+    pub fn copy_clip_by_index(
+        &mut self,
+        idx: usize,
+        shift_held: bool,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<PasteOutcome, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(PasteOutcome::NothingSelected);
+        }
+        let Some(selected) = self.visible_clips.get(idx).cloned() else {
+            return Ok(PasteOutcome::NothingSelected);
+        };
+        self.selected_index = idx;
+        let plain_text = resolve_plain_text(self.always_plain_text, shift_held);
+        self.write_clip_to_clipboard(&selected, plain_text, backend)?;
+        self.toast_message = Some(
+            if plain_text {
+                "Copied as Plain Text"
+            } else {
+                "Copied"
+            }
+            .to_string(),
+        );
+        Ok(PasteOutcome::CopiedOnly {
+            clip_id: selected.clip.id,
+            plain_text,
+        })
+    }
+
+    /// Selects the clip at `idx` (newest-order index) and pastes it immediately
+    /// (`⌘1`–`⌘9` / `⇧⌘1`–`⇧⌘9`).
+    pub fn paste_clip_by_index(
+        &mut self,
+        idx: usize,
+        shift_held: bool,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<PasteOutcome, String> {
+        if self.active_tab == ActiveTab::Vault || idx >= self.visible_clips.len() {
+            return Ok(PasteOutcome::NothingSelected);
+        }
+        self.selected_index = idx;
+        self.paste_selected(shift_held, backend)
+    }
+
     /// Pastes the selected clip using `always_plain_text ^ shift_held` (ADR-011).
     pub fn paste_selected(
         &mut self,
@@ -538,19 +760,7 @@ impl AppController {
             return Ok(PasteOutcome::NothingSelected);
         };
         let plain_text = resolve_plain_text(self.always_plain_text, shift_held);
-        let text = selected.clip.text_content.as_deref();
-        let file_paths = if plain_text {
-            &[][..]
-        } else {
-            selected.clip.file_paths.as_slice()
-        };
-
-        self.policy
-            .self_record
-            .mark_self_write(Some(selected.clip.content_hash.clone()));
-        backend
-            .write_payload(text, None, None, None, file_paths, false, false)
-            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        self.write_clip_to_clipboard(&selected, plain_text, backend)?;
 
         if backend.can_direct_paste() {
             backend
@@ -669,6 +879,60 @@ impl AppController {
         Ok(Some(id))
     }
 
+    /// Encrypts the clip at `idx` as a [`VaultItemPayload::SecureNote`] and stores it in `vault.db`.
+    /// If the Vault is currently locked, sets a helpful toast and returns `Ok(None)`.
+    pub fn save_clip_to_vault(&mut self, idx: usize) -> Result<Option<String>, String> {
+        if self.active_tab == ActiveTab::Vault {
+            return Ok(None);
+        }
+        let Some(clip) = self.visible_clips.get(idx).cloned() else {
+            return Ok(None);
+        };
+        let Some(text) = clip.clip.text_content else {
+            return Ok(None);
+        };
+        if self.vault_session.is_locked() {
+            self.toast_message = Some("Unlock Vault first to save secret".to_string());
+            return Ok(None);
+        }
+
+        let id = self.next_id("vault");
+        let now_ms = Self::now_ms();
+        let meta = VaultItemMeta {
+            id: id.clone(),
+            kind: VaultItemKind::SecureNote,
+            created_at: now_ms,
+        };
+        let payload = VaultItemPayload::SecureNote {
+            body: Zeroizing::new(text),
+        };
+        let encrypted = self
+            .vault_session
+            .encrypt_item(Instant::now(), &meta, &payload)
+            .map_err(|e| format!("vault encrypt failed: {e}"))?;
+        let label = clip
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| clip.clip.source_app.clone())
+            .unwrap_or_else(|| "Secure Note".to_string());
+
+        self.vault
+            .upsert_item(&VaultItemRecord {
+                id: id.clone(),
+                kind: "secure_note".to_string(),
+                label,
+                encrypted_payload: encrypted.ciphertext,
+                nonce: encrypted.nonce.to_vec(),
+                created_at: now_ms,
+                updated_at: now_ms,
+                last_used_at: None,
+            })
+            .map_err(|e| format!("vault upsert failed: {e}"))?;
+        self.toast_message = Some("Saved clip to encrypted Vault".to_string());
+        self.refresh_visible_clips()?;
+        Ok(Some(id))
+    }
+
     /// Schedules 20-second Vault clipboard auto-clear after copying a secret.
     pub fn schedule_vault_clipboard_clear(&mut self, secret_text: &str) {
         let hash = sha256_hex(secret_text.as_bytes());
@@ -743,20 +1007,30 @@ impl AppController {
         self.settings.save_to_store(&self.history)
     }
 
-    /// Resolves the active [`ThemePalette`] from user settings and OS state.
+    /// Resolves the active [`ThemePalette`] from user settings, panel edge, and OS state.
     pub fn palette(&self, system_dark: bool) -> ThemePalette {
-        ThemePalette::resolve(
+        ThemePalette::resolve_for_edge(
             self.settings.theme,
             self.settings.color_mode,
             self.settings.accent,
             system_dark,
             self.reduce_transparency,
+            self.settings.panel_edge,
             self.settings.frame_mode,
         )
     }
 
     pub fn set_theme(&mut self, theme: GlazeTheme) {
         self.settings.theme = theme;
+        match theme {
+            GlazeTheme::Pill => {
+                self.settings.frame_mode = PanelFrameMode::FloatingDeck;
+            }
+            GlazeTheme::LiquidGlaze => {
+                self.settings.frame_mode = PanelFrameMode::FlushDocked;
+            }
+            _ => {}
+        }
         let _ = self.save_settings();
     }
 
@@ -1097,6 +1371,177 @@ mod tests {
         assert!(reopened.auto_strip_tracking_url);
         assert!(reopened.launch_at_login);
         assert_eq!(reopened.dark_mode_override, Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v03_pastepal_flow_tabs_transforms_vault_and_pill_geometry() {
+        use glaze_core::theme::CornerMask;
+
+        let dir = temp_dir("v03_flow");
+        let mut ctrl = AppController::open(&dir).unwrap();
+
+        // Default Glass theme docks flush with directional rounding across all 4 edges
+        assert_eq!(ctrl.settings.theme, GlazeTheme::LiquidGlaze);
+        assert_eq!(ctrl.settings.frame_mode, PanelFrameMode::FlushDocked);
+        for &edge in PanelEdge::all() {
+            ctrl.set_panel_edge(edge);
+            let pal = ctrl.palette(true);
+            assert_eq!(pal.dock_margin, 0.0);
+            assert_eq!(pal.panel_radius, 16.0);
+            assert_eq!(pal.corner_mask, edge.docked_corners());
+        }
+
+        // Switching to Pill floats 12pt with all 4 corners rounded; switching back to Glass snaps FlushDocked
+        ctrl.set_panel_edge(PanelEdge::Bottom);
+        ctrl.set_theme(GlazeTheme::Pill);
+        assert_eq!(ctrl.settings.frame_mode, PanelFrameMode::FloatingDeck);
+        let pill_pal = ctrl.palette(true);
+        assert_eq!(pill_pal.dock_margin, 12.0);
+        assert_eq!(pill_pal.panel_radius, 18.0);
+        assert_eq!(pill_pal.corner_mask, CornerMask::all());
+
+        ctrl.set_theme(GlazeTheme::LiquidGlaze);
+        assert_eq!(ctrl.settings.frame_mode, PanelFrameMode::FlushDocked);
+        let glass_pal = ctrl.palette(true);
+        assert_eq!(glass_pal.dock_margin, 0.0);
+        assert_eq!(glass_pal.corner_mask, PanelEdge::Bottom.docked_corners());
+
+        // Ingest 3 clips (ensure deterministic ordering by stepping timestamps via separate ingests)
+        let now = Instant::now();
+        for text in [
+            "  first clip  ",
+            "https://glazeclip.app/?utm_source=x&ok=1",
+            "newest clip",
+        ] {
+            let payload = RawClipboardPayload {
+                plain_text: Some(text.to_string()),
+                source_app: Some("Notes".to_string()),
+                ..RawClipboardPayload::default()
+            };
+            ctrl.ingest_clipboard_payload(&payload, now).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(ctrl.visible_clips.len(), 3);
+        assert_eq!(
+            ctrl.visible_clips[0].clip.text_content.as_deref(),
+            Some("newest clip")
+        );
+
+        // select_first
+        ctrl.select_next();
+        assert_eq!(ctrl.selected_index, 1);
+        ctrl.select_first();
+        assert_eq!(ctrl.selected_index, 0);
+
+        // copy_clip_by_index: does NOT send Cmd+V or close panel
+        let backend = MockClipboardBackend::new();
+        ctrl.panel_visible = true;
+        let copied = ctrl.copy_clip_by_index(2, false, &backend).unwrap();
+        assert!(matches!(
+            copied,
+            PasteOutcome::CopiedOnly {
+                plain_text: false,
+                ..
+            }
+        ));
+        assert_eq!(ctrl.toast_message.as_deref(), Some("Copied"));
+        assert_eq!(backend.paste_count(), 0);
+        assert!(ctrl.panel_visible);
+
+        let copied_plain = ctrl.copy_clip_by_index(1, true, &backend).unwrap();
+        assert!(matches!(
+            copied_plain,
+            PasteOutcome::CopiedOnly {
+                plain_text: true,
+                ..
+            }
+        ));
+        assert_eq!(ctrl.toast_message.as_deref(), Some("Copied as Plain Text"));
+        assert_eq!(backend.paste_count(), 0);
+        assert!(ctrl.panel_visible);
+
+        // paste_clip_by_index: instant newest-order paste (⌘1..⌘9)
+        let pasted = ctrl.paste_clip_by_index(0, false, &backend).unwrap();
+        assert!(matches!(
+            pasted,
+            PasteOutcome::DirectPasted {
+                plain_text: false,
+                ..
+            }
+        ));
+        assert_eq!(ctrl.selected_index, 0);
+        assert_eq!(backend.paste_count(), 1);
+        assert!(!ctrl.panel_visible);
+        assert_eq!(
+            ctrl.paste_clip_by_index(99, false, &backend).unwrap(),
+            PasteOutcome::NothingSelected
+        );
+
+        // apply_transform_by_index
+        let trimmed = ctrl
+            .apply_transform_by_index(2, TextTransform::TrimWhitespace, &backend)
+            .unwrap();
+        assert_eq!(trimmed.as_deref(), Some("first clip"));
+        assert_eq!(
+            ctrl.visible_clips[2].clip.text_content.as_deref(),
+            Some("first clip")
+        );
+        let upper = ctrl
+            .apply_transform_by_index(0, TextTransform::Uppercase, &backend)
+            .unwrap();
+        assert_eq!(upper.as_deref(), Some("NEWEST CLIP"));
+        assert_eq!(
+            ctrl.visible_clips[0].clip.text_content.as_deref(),
+            Some("NEWEST CLIP")
+        );
+
+        // toggle_pin_by_index & add_clip_by_index_to_collection
+        assert!(ctrl.toggle_pin_by_index(0).unwrap());
+        assert!(ctrl.visible_clips[0].clip.pinned);
+        let col_id = ctrl.create_collection("Design", Some("#06B6D4")).unwrap();
+        assert!(ctrl.add_clip_by_index_to_collection(0, &col_id).unwrap());
+
+        // cycle_tab_next & cycle_tab_prev
+        assert_eq!(ctrl.active_tab, ActiveTab::History);
+        ctrl.cycle_tab_next().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Favorites);
+        ctrl.cycle_tab_next().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Collection(col_id.clone()));
+        assert_eq!(ctrl.visible_clips.len(), 1);
+        ctrl.cycle_tab_next().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Vault);
+        ctrl.cycle_tab_next().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::History);
+
+        ctrl.cycle_tab_prev().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Vault);
+        ctrl.cycle_tab_prev().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Collection(col_id));
+        ctrl.cycle_tab_prev().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::Favorites);
+        ctrl.cycle_tab_prev().unwrap();
+        assert_eq!(ctrl.active_tab, ActiveTab::History);
+
+        // save_clip_to_vault: locked toast first, then unlocked encryption
+        let locked_res = ctrl.save_clip_to_vault(0).unwrap();
+        assert!(locked_res.is_none());
+        assert_eq!(
+            ctrl.toast_message.as_deref(),
+            Some("Unlock Vault first to save secret")
+        );
+
+        ctrl.unlock_vault(b"v03-pass", Argon2Params::fast_for_tests())
+            .unwrap();
+        let saved_id = ctrl.save_clip_to_vault(0).unwrap();
+        assert!(saved_id.is_some());
+        assert_eq!(ctrl.vault.count_items().unwrap(), 1);
+
+        // delete_clip_by_index
+        let count_before = ctrl.visible_clips.len();
+        assert!(ctrl.delete_clip_by_index(0).unwrap());
+        assert_eq!(ctrl.visible_clips.len(), count_before - 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -37,13 +37,15 @@
 
 ## Features
 
-### 4-Edge Dockable Deck, Keep Pinned & 4 Signature Glaze Themes
+### Flush Edge Docking, 5 Themes, Vector Craft & PastePal Flow
 
-Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck slides in with critically-damped spring physics without stealing focus from the app you are typing in. Press **Enter** to paste straight into your active window, **Shift+Enter** to strip formatting and paste plain text, **⌘P / Ctrl+P** (or the pushpin button) to **Keep Pinned** across outside clicks and pastes, **Space** for Quick Look (`QLPreviewPanel` on macOS, a lightweight native preview overlay on Windows), **⌘, / Ctrl+,** for native **Settings**, and **Esc** to dismiss.
+Press **⌘⇧V** on macOS or **Ctrl+Shift+V** on Windows and a non-activating deck slides in with critically-damped spring physics without stealing focus from the app you are typing in. Hit **⌘1–⌘9** (or **Ctrl+1–9**) to copy and Direct Auto-Paste any of the 9 newest clips in one chord, **⇧⌘1–⇧⌘9** for plain text, **Enter** to paste the selected clip, **Tab / ⇧Tab** or **⌘[ / ⌘]** to switch tabs, **⌘F** for instant search focus, **⌘P / Ctrl+P** to **Keep Pinned**, **⌘, / Ctrl+,** for **Advanced settings**, and **Esc** to dismiss.
 
-- **4-Edge Docking & Density** — dock to **Bottom**, **Top**, **Left**, or **Right** (automatically adapting between a horizontal card strip and a 2-row header + vertical stack), choose **Floating Deck** (12 px margin) or **Flush Docked** (0 px edge), and pick **Compact**, **Comfortable**, or **Spacious** density.
-- **4 Signature Glaze Themes** — **Liquid Glaze** (native `NSGlassEffectView` on macOS 26+, `NSVisualEffectView` on macOS 14–15, Windows 11 DWM System Transient Acrylic, and Direct2D Smoked Glass fallback on Windows 10 / Reduce Transparency), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk**, paired with `System`/`Dark`/`Light` color modes, 7 curated accent presets, and concentric `18/14/8 px` radii.
-- **Zero-Idle Native Settings (`⌘,` / `Ctrl+,`)** — 6 sidebar sections (**General**, **Appearance & Themes**, **Panel & Docking**, **Pinboards**, **Privacy & Vault**, **Sync & Updates**), allocated lazily on open and freed on close.
+- **Flush Screen-Edge Docking & Directional Rounding** — dock flush (`0 px` margin) to **Bottom**, **Top**, **Left**, or **Right** with directional corner rounding (`Bottom` rounds only the top corners, `Top` rounds bottom corners, `Left` rounds right corners, `Right` rounds left corners), adaptive horizontal/vertical reflow, and **Compact**, **Comfortable**, or **Spacious** density.
+- **5 Signature Themes** — **Glass** (default — Oyenza frosted glass docked flush to the screen edge via native `NSGlassEffectView` / `NSVisualEffectView` on macOS and DWM Transient Acrylic / Direct2D Smoked Glass on Windows), **Pill** (Oyenza floating pill `12 px` off the edge with all 4 corners rounded at `18 px`), **Obsidian Ceramic**, **Alabaster Studio**, and **Tokyo Dusk**, paired with `System`/`Dark`/`Light` modes and 7 curated accent presets.
+- **Zero-Emoji Vector Icon System & Borderless Chrome** — pure-Rust `24×24` SVG path icons (`glaze-core::svgpath` + `glaze-core::icons`) across every toolbar button, sidebar tile, card badge, and menu row; borderless chrome toolbar controls (`Search`, `Filter`, `Pin`, `Edge`, `Frame`, `Settings`) with subtle hover washes only.
+- **Dual-Trigger Card Action Menu** — open the full monochrome-icon action menu via two-finger right-click or the bottom-right gear icon on the selected/hovered card (`Copy`, `Copy as Plain Text`, `Paste`, `Paste as Plain Text`, `Add to collection`, `View`, `View as Plain Text`, `Pin / Lock`, `Transform` [`Strip Tracking URL`, `Trim Whitespace`, `UPPERCASE`, `lowercase`], `Save to Vault`, `Delete`).
+- **Oyenza-Grade Native Settings (`⌘,` / `Ctrl+,`)** — `840×580` zero-idle native window with `22×22` colored vector sidebar tiles, `About` pinned at the bottom, Apple-style capsule switches, 3-column mini-wallpaper theme preview cards, and segmented pickers.
 - **Refractive App Icon & Vector Menu Bar Icon** — ships with a refractive prism app icon (`AppIcon.icns` / `app.ico`) and a crisp 18×18 pt vector template menu bar icon.
 
 ### Six smart card types, searchable in 0.3 ms
@@ -57,7 +59,7 @@ Every clip is classified automatically on capture and stored in SQLite with exte
 - **File** — native file representation with byte size.
 - **Color** — full color swatch normalized to sRGB with `#HEX` and `RGB` values.
 
-Organize clips with **Pin / Favorites**, many-to-many **Collections (Pinboards)** (`⌘/Ctrl+1..9`), custom labels, type/app/date filters, and **Undo Delete** (`⌘/Ctrl+Z`).
+Organize clips with **Pin / Lock** (`⌘L` / `Ctrl+L`), many-to-many **Collections (Pinboards)** (`Tab` / `⇧Tab` or `⌘[` / `⌘]`), custom labels, type/app/date filters, and **Undo Delete** (`⌘Z` / `Ctrl+Z`).
 
 ### Secret Guard & Encrypted Vault
 
@@ -171,23 +173,31 @@ Yes. Windows 11 renders DWM System Transient Acrylic on the non-activating panel
 | Shortcut | Action |
 |---|---|
 | `⌘⇧V` / `Ctrl+Shift+V` | Toggle the non-activating Liquid Glass panel |
-| Type anywhere | Instant FTS5 + fuzzy search via native `NSTextField` / Win32 `EDIT` |
+| `⌘1`–`⌘9` / `Ctrl+1`–`9` | Instant copy & Direct Auto-Paste for 1st–9th newest clips (blue `⌘1`..`⌘9` card badges) |
+| `⇧⌘1`–`⇧⌘9` / `Ctrl+Shift+1`–`9` | Instant copy & paste 1st–9th newest clips as plain text |
+| `⌘F` / `Ctrl+F` (or type anywhere) | Instant FTS5 + fuzzy search focus |
+| `←` / `→` or `↑` / `↓` | Navigate cards with automatic scroll-into-view |
+| `Home` / `⌘←` / `Ctrl+Home` | Jump back to the newest clip |
+| `Tab` / `⇧Tab` or `⌘[` / `⌘]` (`Ctrl+[` / `Ctrl+]`) | Switch between History, Favorites, Vault, and Collections tabs |
 | `Enter` / Click | Copy selected clip, hide panel, and Direct Auto-Paste |
-| `Shift+Enter` | Toggle plain-text paste (`always_plain_text ^ Shift`) |
-| `Space` | Quick Look (`QLPreviewPanel` on macOS, native overlay on Windows) |
+| `Shift+Enter` | Paste selected clip as plain text (`always_plain_text ^ Shift`) |
+| `⌘C` / `Ctrl+C` | Copy selected clip to clipboard without pasting |
+| `⇧⌘C` / `Ctrl+Shift+C` | Copy selected clip as plain text |
+| `⌘L` / `Ctrl+L` | Pin / Lock selected clip |
+| `Space` / `⇧Space` | Quick Look (`View` / `View as Plain Text`) |
+| Right-click / Card gear icon | Open dual-trigger vector-icon card action menu (`Copy`, `Paste`, `Add to collection`, `View`, `Pin / Lock`, `Transform`, `Save to Vault`, `Delete`) |
 | `⌘P` / `Ctrl+P` | Toggle **Keep Pinned** mode (stay open on outside click & paste) |
-| `⌘,` / `Ctrl+,` | Open native **Settings** window |
-| `⌘/Ctrl+1..9` | Jump between History, Favorites, Vault, and Collections |
-| `⌘/Ctrl+Z` | Undo last deleted clip |
+| `⌘,` / `Ctrl+,` | Open native **Advanced settings** window (`840×580`) |
+| `⌫` / `Delete` & `⌘Z` / `Ctrl+Z` | Delete selected clip / Undo last deleted clip |
 | `Esc` | Cascade close (Quick Look → clear search/filters → hide panel) |
 
 ### Architecture & design docs
 
 Every technical decision from the Phase 0 research and architectural review is documented in-repo:
 
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-018`)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (`ADR-001`–`ADR-024`)
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — Canonical domain glossary mapped to Rust types and SQLite schema
-- [docs/plan.md](docs/plan.md) — Finalized GlazeClip v2.2 MVP Plan (Bahasa Indonesia)
+- [docs/plan.md](docs/plan.md) — Finalized GlazeClip Plan & Milestones v0.1–v0.3 (Bahasa Indonesia)
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Phase 0 REA research findings and ADR traceability
 - [docs/SECURITY.md](docs/SECURITY.md) — Cryptography, Vault isolation, Secret Guard, Sync & Updater security
 - [docs/PRIVACY.md](docs/PRIVACY.md) — Zero-telemetry guarantees and local storage layout
@@ -198,7 +208,7 @@ GlazeClip is a 7-crate Cargo workspace where all core libraries stay 100% pure R
 
 | Crate | What |
 |---|---|
-| `crates/glaze-core` | Pure Rust models, 6-type smart classifier, heuristic code language detector & token lexer, Secret Guard (`Zeroizing` RAM + Luhn), Plain-Text & Strip-Tracking-URL transforms, fuzzy reranker, Liquid Glass & spring math. |
+| `crates/glaze-core` | Pure Rust models, 6-type smart classifier, heuristic code language detector & token lexer, Secret Guard (`Zeroizing` RAM + Luhn), `TextTransform` & Strip-Tracking-URL transforms, `svgpath` parser & 24×24 `GlazeIcon` catalog, 5-theme `ThemePalette` (`CornerMask`, `SettingsSurfaces`), fuzzy reranker, Liquid Glass & spring math. |
 | `crates/glaze-storage` | `HistoryStore` (`history.db` WAL + FTS5 triggers + many-to-many `collection_items` + LWW delta sync + `BlobManager` max-320 px PNG thumbnails) and isolated `VaultStore` (`vault.db`). |
 | `crates/glaze-crypto` | Pure Rust Argon2id (`m=64 MiB, t=3, p=4`), `XChaCha20-Poly1305` per-record AEAD + AAD, `VaultSession` 3-minute auto-lock + `ZeroizeOnDrop`, CSPRNG `PasswordGenerator`, and `OsSecretStore` trait. |
 | `crates/glaze-clipboard` | `SelfRecordGuard` (2s suppress window + `skip_next_change`), `ExcludedApps`, OS privacy marker filters, 20s hash-verified `VaultAutoClear`, and native macOS (`NSPasteboard`/`CGEvent`) & Windows (Win32 Clipboard/`SendInput`) backends. |
@@ -239,7 +249,7 @@ Running `./target/release/glazeclip --self-test` executes an end-to-end smoke an
 
 ## Status
 
-GlazeClip **v0.2 ("Obsidian & Prism")** builds on the v0.1 foundation with the 4-edge dockable deck, Keep-Pinned mode (`⌘P`), 4 signature Glaze themes, unified top chrome & interactive Pinboards, tactile card anatomy, zero-idle native Settings window (`⌘,`), refractive app icon & vector menu bar icon, local `.app` bundling (`scripts/bundle-macos.sh`), and automated `v0.2.0` Universal `.dmg` + Windows x64 GitHub Releases in [`.github/workflows/release.yml`](.github/workflows/release.yml). Issues and pull requests are welcome.
+GlazeClip **v0.3 ("Oyenza Craft × PastePal Flow")** builds on v0.1–v0.2 with Oyenza-grade `840×580` `Advanced settings` (`SettingsSurfaces`, `22×22` colored vector sidebar tiles, capsule switches, 3-column mini-wallpaper theme cards), a zero-emoji `24×24` SVG vector icon system & borderless chrome toolbar controls, flush screen-edge docking with directional `CornerMask` rounding and 5 themes (**Glass**, **Pill**, **Obsidian Ceramic**, **Alabaster Studio**, **Tokyo Dusk**), PastePal 1:1 keyboard & auto-scroll flow (`⌘1`–`⌘9`, `⇧⌘1`–`⇧⌘9`, `Tab`/`⌘[`/`⌘]`, `⌘F`, `Home`/`⌘←`), a dual-trigger vector-icon card action menu (right-click or bottom-right card gear icon with `Transform ▸`), local `.app` bundling (`scripts/bundle-macos.sh`), and automated Universal `.dmg` + Windows x64 GitHub Releases in [`.github/workflows/release.yml`](.github/workflows/release.yml). Issues and pull requests are welcome.
 
 ## Credits
 

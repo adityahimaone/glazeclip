@@ -1,4 +1,5 @@
-//! Theme presets, layout geometry enums, resolved color palettes, and display formatting helpers.
+//! Theme presets, layout geometry enums, resolved color palettes, settings surfaces,
+//! and display formatting helpers.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,18 +9,26 @@ use crate::model::Rgba;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GlazeTheme {
+    /// Oyenza Liquid Glass — frosted glass docked flush to the screen edge with directional rounding.
     #[default]
+    #[serde(alias = "glass")]
     LiquidGlaze,
+    /// Oyenza Pill — frosted glass floating 12pt off the screen edge with all 4 corners rounded.
+    Pill,
     ObsidianCeramic,
     AlabasterStudio,
     TokyoDusk,
 }
 
 impl GlazeTheme {
+    /// Alias constant for [`Self::LiquidGlaze`] ("Glass").
+    pub const GLASS: Self = Self::LiquidGlaze;
+
     /// All available theme presets in display order.
     pub const fn all() -> &'static [Self] {
         &[
             Self::LiquidGlaze,
+            Self::Pill,
             Self::ObsidianCeramic,
             Self::AlabasterStudio,
             Self::TokyoDusk,
@@ -29,6 +38,7 @@ impl GlazeTheme {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LiquidGlaze => "liquid_glaze",
+            Self::Pill => "pill",
             Self::ObsidianCeramic => "obsidian_ceramic",
             Self::AlabasterStudio => "alabaster_studio",
             Self::TokyoDusk => "tokyo_dusk",
@@ -37,16 +47,29 @@ impl GlazeTheme {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::LiquidGlaze => "Liquid Glaze",
+            Self::LiquidGlaze => "Glass",
+            Self::Pill => "Pill",
             Self::ObsidianCeramic => "Obsidian Ceramic",
             Self::AlabasterStudio => "Alabaster Studio",
             Self::TokyoDusk => "Tokyo Dusk",
         }
     }
 
+    /// Short description shown below the theme title in Settings → Appearance.
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::LiquidGlaze => "Frosted glass flush to the screen edge",
+            Self::Pill => "Floats just off the edge with rounded corners",
+            Self::ObsidianCeramic => "Matte dark ceramic with crisp hairlines",
+            Self::AlabasterStudio => "Warm studio paper with high contrast",
+            Self::TokyoDusk => "Translucent twilight indigo vibrancy",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "liquid_glaze" | "liquid-glaze" | "liquid glaze" => Some(Self::LiquidGlaze),
+            "glass" | "liquid_glaze" | "liquid-glaze" | "liquid glaze" => Some(Self::LiquidGlaze),
+            "pill" => Some(Self::Pill),
             "obsidian_ceramic" | "obsidian-ceramic" | "obsidian ceramic" => {
                 Some(Self::ObsidianCeramic)
             }
@@ -60,7 +83,7 @@ impl GlazeTheme {
 
     /// Whether this theme uses native OS vibrancy/backdrop blur when transparency is enabled.
     pub const fn uses_native_vibrancy(self) -> bool {
-        matches!(self, Self::LiquidGlaze | Self::TokyoDusk)
+        matches!(self, Self::LiquidGlaze | Self::Pill | Self::TokyoDusk)
     }
 
     /// Whether this theme defaults to a light surface appearance.
@@ -185,6 +208,37 @@ impl AccentPreset {
     }
 }
 
+/// Per-corner rounding mask for the GlazeClip panel frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct CornerMask {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+}
+
+impl CornerMask {
+    /// All four corners rounded (used by [`GlazeTheme::Pill`] and [`PanelFrameMode::FloatingDeck`]).
+    pub const fn all() -> Self {
+        Self {
+            top_left: true,
+            top_right: true,
+            bottom_left: true,
+            bottom_right: true,
+        }
+    }
+
+    /// No corners rounded.
+    pub const fn none() -> Self {
+        Self {
+            top_left: false,
+            top_right: false,
+            bottom_left: false,
+            bottom_right: false,
+        }
+    }
+}
+
 /// Screen edge where the GlazeClip panel anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,6 +268,37 @@ impl PanelEdge {
             Self::Left => Self::Top,
             Self::Top => Self::Right,
             Self::Right => Self::Bottom,
+        }
+    }
+
+    /// Returns which corners should be rounded when docked flush to this screen edge.
+    /// Only the two inner corners facing the screen are rounded; monitor-edge corners stay square.
+    pub const fn docked_corners(self) -> CornerMask {
+        match self {
+            Self::Bottom => CornerMask {
+                top_left: true,
+                top_right: true,
+                bottom_left: false,
+                bottom_right: false,
+            },
+            Self::Top => CornerMask {
+                top_left: false,
+                top_right: false,
+                bottom_left: true,
+                bottom_right: true,
+            },
+            Self::Left => CornerMask {
+                top_left: false,
+                top_right: true,
+                bottom_left: false,
+                bottom_right: true,
+            },
+            Self::Right => CornerMask {
+                top_left: true,
+                top_right: false,
+                bottom_left: true,
+                bottom_right: false,
+            },
         }
     }
 
@@ -256,12 +341,12 @@ impl PanelEdge {
     }
 }
 
-/// Panel framing mode: floating with rounded corners or flush against the screen edge.
+/// Panel framing mode: flush against the screen edge (directional rounding) or floating deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelFrameMode {
-    #[default]
     FloatingDeck,
+    #[default]
     FlushDocked,
 }
 
@@ -278,7 +363,7 @@ impl PanelFrameMode {
     pub const fn panel_radius(self) -> f32 {
         match self {
             Self::FloatingDeck => 18.0,
-            Self::FlushDocked => 0.0,
+            Self::FlushDocked => 16.0,
         }
     }
 
@@ -378,6 +463,66 @@ impl ShelfDensity {
     }
 }
 
+/// Oyenza Studio Advanced Settings surface palette for macOS & Windows settings windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SettingsSurfaces {
+    pub ground: Rgba,
+    pub sidebar: Rgba,
+    pub group: Rgba,
+    pub hover: Rgba,
+    pub press: Rgba,
+    pub rule: Rgba,
+    pub edge: Rgba,
+    pub wallpaper: Rgba,
+    pub blue: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub text_muted: Rgba,
+}
+
+impl SettingsSurfaces {
+    /// Oyenza Studio Dark Settings surface palette.
+    pub const DARK: Self = Self {
+        ground: Rgba::rgb(0x1C, 0x1C, 0x1E),
+        sidebar: Rgba::rgb(0x24, 0x24, 0x26),
+        group: Rgba::rgb(0x2C, 0x2C, 0x2E),
+        hover: Rgba::rgb(0x33, 0x33, 0x36),
+        press: Rgba::rgb(0x3A, 0x3A, 0x3D),
+        rule: Rgba::new(255, 255, 255, 20), // white 8%
+        edge: Rgba::new(255, 255, 255, 26), // white 10%
+        wallpaper: Rgba::rgb(0x3B, 0x4A, 0x7A),
+        blue: Rgba::rgb(0x0A, 0x84, 0xFF),
+        text_primary: Rgba::rgb(245, 245, 247),
+        text_secondary: Rgba::rgb(174, 174, 178),
+        text_muted: Rgba::rgb(142, 142, 147),
+    };
+
+    /// Oyenza Studio Light Settings surface palette.
+    pub const LIGHT: Self = Self {
+        ground: Rgba::rgb(0xF2, 0xF2, 0xF7),
+        sidebar: Rgba::rgb(0xE6, 0xE6, 0xEB),
+        group: Rgba::rgb(0xFF, 0xFF, 0xFF),
+        hover: Rgba::rgb(0xF7, 0xF7, 0xF9),
+        press: Rgba::rgb(0xED, 0xED, 0xF1),
+        rule: Rgba::new(0, 0, 0, 20), // black 8%
+        edge: Rgba::new(0, 0, 0, 26), // black 10%
+        wallpaper: Rgba::rgb(0x3B, 0x4A, 0x7A),
+        blue: Rgba::rgb(0x00, 0x7A, 0xFF),
+        text_primary: Rgba::rgb(28, 28, 30),
+        text_secondary: Rgba::rgb(99, 99, 102),
+        text_muted: Rgba::rgb(142, 142, 147),
+    };
+
+    /// Selects [`Self::LIGHT`] or [`Self::DARK`] based on appearance polarity.
+    pub const fn for_appearance(is_light: bool) -> Self {
+        if is_light {
+            Self::LIGHT
+        } else {
+            Self::DARK
+        }
+    }
+}
+
 /// Fully resolved visual palette for rendering the GlazeClip panel and cards.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThemePalette {
@@ -401,10 +546,31 @@ pub struct ThemePalette {
     pub panel_radius: f32,
     pub card_radius: f32,
     pub inner_radius: f32,
+    pub corner_mask: CornerMask,
+    pub dock_margin: f32,
 }
 
 impl ThemePalette {
-    /// Resolves concrete color and geometry tokens from user preferences and OS state.
+    /// Resolves `(dock_margin, panel_radius, corner_mask)` from `(theme, edge, frame_mode)`.
+    ///
+    /// - When `theme == GlazeTheme::Pill` or `frame_mode == PanelFrameMode::FloatingDeck`:
+    ///   `dock_margin = 12.0`, `panel_radius = 18.0`, `corner_mask = CornerMask::all()`.
+    /// - Otherwise (default `Glass` & docked themes with `FlushDocked`):
+    ///   `dock_margin = 0.0`, `panel_radius = 16.0`, `corner_mask = edge.docked_corners()`.
+    pub const fn resolve_geometry(
+        theme: GlazeTheme,
+        edge: PanelEdge,
+        frame_mode: PanelFrameMode,
+    ) -> (f32, f32, CornerMask) {
+        if matches!(theme, GlazeTheme::Pill) || matches!(frame_mode, PanelFrameMode::FloatingDeck) {
+            (12.0, 18.0, CornerMask::all())
+        } else {
+            (0.0, 16.0, edge.docked_corners())
+        }
+    }
+
+    /// Resolves concrete color and geometry tokens from user preferences and OS state,
+    /// assuming [`PanelEdge::Bottom`] when edge-specific corner masking is not supplied.
     pub fn resolve(
         theme: GlazeTheme,
         color_mode: ColorMode,
@@ -413,19 +579,42 @@ impl ThemePalette {
         reduce_transparency: bool,
         frame_mode: PanelFrameMode,
     ) -> Self {
+        Self::resolve_for_edge(
+            theme,
+            color_mode,
+            accent,
+            system_dark,
+            reduce_transparency,
+            PanelEdge::Bottom,
+            frame_mode,
+        )
+    }
+
+    /// Resolves concrete color and edge-aware geometry tokens (`corner_mask`, `dock_margin`,
+    /// `panel_radius`) from user preferences, panel edge, and OS state.
+    pub fn resolve_for_edge(
+        theme: GlazeTheme,
+        color_mode: ColorMode,
+        accent: AccentPreset,
+        system_dark: bool,
+        reduce_transparency: bool,
+        edge: PanelEdge,
+        frame_mode: PanelFrameMode,
+    ) -> Self {
         let is_light = match color_mode {
             ColorMode::Light => true,
             ColorMode::Dark => false,
             ColorMode::System => match theme {
                 GlazeTheme::AlabasterStudio => true,
                 GlazeTheme::ObsidianCeramic | GlazeTheme::TokyoDusk => false,
-                GlazeTheme::LiquidGlaze => !system_dark,
+                GlazeTheme::LiquidGlaze | GlazeTheme::Pill => !system_dark,
             },
         };
 
         let uses_vibrancy = theme.uses_native_vibrancy() && !reduce_transparency;
         let accent_rgba = accent.rgba();
-        let panel_radius = frame_mode.panel_radius();
+        let (dock_margin, panel_radius, corner_mask) =
+            Self::resolve_geometry(theme, edge, frame_mode);
         let card_radius = 14.0;
         let inner_radius = 8.0;
 
@@ -458,6 +647,8 @@ impl ThemePalette {
                     panel_radius,
                     card_radius,
                     inner_radius,
+                    corner_mask,
+                    dock_margin,
                 }
             }
             (GlazeTheme::LiquidGlaze, true) => {
@@ -483,6 +674,67 @@ impl ThemePalette {
                     panel_radius,
                     card_radius,
                     inner_radius,
+                    corner_mask,
+                    dock_margin,
+                }
+            }
+            (GlazeTheme::Pill, false) => {
+                let panel_alpha = if reduce_transparency { 248 } else { 204 };
+                Self {
+                    is_light: false,
+                    uses_vibrancy,
+                    panel_bg: Rgba::new(20, 23, 30, panel_alpha),
+                    panel_border: Rgba::new(255, 255, 255, 48),
+                    specular_rim: Rgba::new(255, 255, 255, 72),
+                    chrome_pill_bg: Rgba::new(255, 255, 255, 20),
+                    chrome_pill_active_bg: Rgba::new(255, 255, 255, 40),
+                    card_bg: Rgba::new(32, 36, 46, if reduce_transparency { 244 } else { 196 }),
+                    card_hover_bg: Rgba::new(
+                        42,
+                        48,
+                        60,
+                        if reduce_transparency { 248 } else { 218 },
+                    ),
+                    card_selected_bg: Rgba::new(accent_rgba.r, accent_rgba.g, accent_rgba.b, 58),
+                    card_border: Rgba::new(255, 255, 255, 30),
+                    image_inner_border: Rgba::new(255, 255, 255, 34),
+                    text_primary: Rgba::rgb(246, 248, 252),
+                    text_secondary: Rgba::rgb(182, 190, 205),
+                    text_muted: Rgba::rgb(132, 141, 158),
+                    accent: accent_rgba,
+                    danger: Rgba::rgb(239, 68, 68),
+                    panel_radius,
+                    card_radius,
+                    inner_radius,
+                    corner_mask,
+                    dock_margin,
+                }
+            }
+            (GlazeTheme::Pill, true) => {
+                let panel_alpha = if reduce_transparency { 250 } else { 214 };
+                Self {
+                    is_light: true,
+                    uses_vibrancy,
+                    panel_bg: Rgba::new(246, 248, 253, panel_alpha),
+                    panel_border: Rgba::new(15, 23, 42, 32),
+                    specular_rim: Rgba::new(255, 255, 255, 210),
+                    chrome_pill_bg: Rgba::new(15, 23, 42, 16),
+                    chrome_pill_active_bg: Rgba::new(15, 23, 42, 30),
+                    card_bg: Rgba::new(255, 255, 255, if reduce_transparency { 252 } else { 224 }),
+                    card_hover_bg: Rgba::new(255, 255, 255, 248),
+                    card_selected_bg: Rgba::new(accent_rgba.r, accent_rgba.g, accent_rgba.b, 44),
+                    card_border: Rgba::new(15, 23, 42, 24),
+                    image_inner_border: Rgba::new(15, 23, 42, 26),
+                    text_primary: Rgba::rgb(15, 23, 42),
+                    text_secondary: Rgba::rgb(71, 85, 105),
+                    text_muted: Rgba::rgb(100, 116, 139),
+                    accent: accent_rgba,
+                    danger: Rgba::rgb(220, 38, 38),
+                    panel_radius,
+                    card_radius,
+                    inner_radius,
+                    corner_mask,
+                    dock_margin,
                 }
             }
             (GlazeTheme::ObsidianCeramic, false) => Self {
@@ -506,6 +758,8 @@ impl ThemePalette {
                 panel_radius,
                 card_radius,
                 inner_radius,
+                corner_mask,
+                dock_margin,
             },
             (GlazeTheme::ObsidianCeramic, true) => Self {
                 is_light: true,
@@ -528,6 +782,8 @@ impl ThemePalette {
                 panel_radius,
                 card_radius,
                 inner_radius,
+                corner_mask,
+                dock_margin,
             },
             (GlazeTheme::AlabasterStudio, true) => Self {
                 is_light: true,
@@ -550,6 +806,8 @@ impl ThemePalette {
                 panel_radius,
                 card_radius,
                 inner_radius,
+                corner_mask,
+                dock_margin,
             },
             (GlazeTheme::AlabasterStudio, false) => Self {
                 is_light: false,
@@ -572,6 +830,8 @@ impl ThemePalette {
                 panel_radius,
                 card_radius,
                 inner_radius,
+                corner_mask,
+                dock_margin,
             },
             (GlazeTheme::TokyoDusk, false) => {
                 let panel_alpha = if reduce_transparency { 248 } else { 202 };
@@ -601,6 +861,8 @@ impl ThemePalette {
                     panel_radius,
                     card_radius,
                     inner_radius,
+                    corner_mask,
+                    dock_margin,
                 }
             }
             (GlazeTheme::TokyoDusk, true) => {
@@ -626,6 +888,8 @@ impl ThemePalette {
                     panel_radius,
                     card_radius,
                     inner_radius,
+                    corner_mask,
+                    dock_margin,
                 }
             }
         }
@@ -677,18 +941,20 @@ mod tests {
     use crate::glass::{contrast_ratio, TEXT_CONTRAST};
 
     #[test]
-    fn all_four_themes_meet_wcag_aa_contrast() {
+    fn all_five_themes_meet_wcag_aa_contrast() {
+        assert_eq!(GlazeTheme::all().len(), 5);
         for &theme in GlazeTheme::all() {
             for mode in [ColorMode::System, ColorMode::Dark, ColorMode::Light] {
                 for system_dark in [true, false] {
                     for reduce_transparency in [false, true] {
-                        let palette = ThemePalette::resolve(
+                        let palette = ThemePalette::resolve_for_edge(
                             theme,
                             mode,
                             AccentPreset::Cyan,
                             system_dark,
                             reduce_transparency,
-                            PanelFrameMode::FloatingDeck,
+                            PanelEdge::Bottom,
+                            PanelFrameMode::default(),
                         );
                         let ratio = contrast_ratio(palette.text_primary, palette.panel_bg);
                         assert!(
@@ -702,16 +968,158 @@ mod tests {
     }
 
     #[test]
-    fn theme_metadata_flags_match_spec() {
+    fn theme_metadata_flags_and_names_match_v03_spec() {
+        assert_eq!(GlazeTheme::default(), GlazeTheme::LiquidGlaze);
+        assert_eq!(GlazeTheme::LiquidGlaze.display_name(), "Glass");
+        assert_eq!(GlazeTheme::Pill.display_name(), "Pill");
+        assert_eq!(GlazeTheme::parse("glass"), Some(GlazeTheme::LiquidGlaze));
+        assert_eq!(
+            GlazeTheme::parse("liquid_glaze"),
+            Some(GlazeTheme::LiquidGlaze)
+        );
+        assert_eq!(GlazeTheme::parse("pill"), Some(GlazeTheme::Pill));
+
         assert!(GlazeTheme::LiquidGlaze.uses_native_vibrancy());
+        assert!(GlazeTheme::Pill.uses_native_vibrancy());
         assert!(GlazeTheme::TokyoDusk.uses_native_vibrancy());
         assert!(!GlazeTheme::ObsidianCeramic.uses_native_vibrancy());
         assert!(!GlazeTheme::AlabasterStudio.uses_native_vibrancy());
 
         assert!(GlazeTheme::AlabasterStudio.is_light_by_default());
         assert!(!GlazeTheme::LiquidGlaze.is_light_by_default());
+        assert!(!GlazeTheme::Pill.is_light_by_default());
         assert!(!GlazeTheme::ObsidianCeramic.is_light_by_default());
         assert!(!GlazeTheme::TokyoDusk.is_light_by_default());
+
+        for &t in GlazeTheme::all() {
+            assert!(!t.subtitle().is_empty());
+        }
+    }
+
+    #[test]
+    fn directional_corner_masks_and_pill_geometry() {
+        assert_eq!(PanelFrameMode::default(), PanelFrameMode::FlushDocked);
+
+        assert_eq!(
+            PanelEdge::Bottom.docked_corners(),
+            CornerMask {
+                top_left: true,
+                top_right: true,
+                bottom_left: false,
+                bottom_right: false,
+            }
+        );
+        assert_eq!(
+            PanelEdge::Top.docked_corners(),
+            CornerMask {
+                top_left: false,
+                top_right: false,
+                bottom_left: true,
+                bottom_right: true,
+            }
+        );
+        assert_eq!(
+            PanelEdge::Left.docked_corners(),
+            CornerMask {
+                top_left: false,
+                top_right: true,
+                bottom_left: false,
+                bottom_right: true,
+            }
+        );
+        assert_eq!(
+            PanelEdge::Right.docked_corners(),
+            CornerMask {
+                top_left: true,
+                top_right: false,
+                bottom_left: true,
+                bottom_right: false,
+            }
+        );
+
+        // Glass + FlushDocked => flush against edge with directional 16pt corners.
+        for &edge in PanelEdge::all() {
+            let p = ThemePalette::resolve_for_edge(
+                GlazeTheme::LiquidGlaze,
+                ColorMode::Dark,
+                AccentPreset::Cyan,
+                true,
+                false,
+                edge,
+                PanelFrameMode::FlushDocked,
+            );
+            assert_eq!(p.dock_margin, 0.0);
+            assert_eq!(p.panel_radius, 16.0);
+            assert_eq!(p.corner_mask, edge.docked_corners());
+        }
+
+        // Pill floats 12pt off the edge with all 4 corners rounded 18pt even when FlushDocked.
+        let pill = ThemePalette::resolve_for_edge(
+            GlazeTheme::Pill,
+            ColorMode::Dark,
+            AccentPreset::Cyan,
+            true,
+            false,
+            PanelEdge::Left,
+            PanelFrameMode::FlushDocked,
+        );
+        assert_eq!(pill.dock_margin, 12.0);
+        assert_eq!(pill.panel_radius, 18.0);
+        assert_eq!(pill.corner_mask, CornerMask::all());
+
+        // FloatingDeck also forces 12pt margin, 18pt radius, all 4 corners rounded.
+        let floating = ThemePalette::resolve_for_edge(
+            GlazeTheme::ObsidianCeramic,
+            ColorMode::Dark,
+            AccentPreset::Cyan,
+            true,
+            false,
+            PanelEdge::Top,
+            PanelFrameMode::FloatingDeck,
+        );
+        assert_eq!(floating.dock_margin, 12.0);
+        assert_eq!(floating.panel_radius, 18.0);
+        assert_eq!(floating.corner_mask, CornerMask::all());
+    }
+
+    #[test]
+    fn settings_surfaces_match_oyenza_palette_and_contrast() {
+        assert_eq!(SettingsSurfaces::DARK.ground, Rgba::rgb(0x1C, 0x1C, 0x1E));
+        assert_eq!(SettingsSurfaces::DARK.sidebar, Rgba::rgb(0x24, 0x24, 0x26));
+        assert_eq!(SettingsSurfaces::DARK.group, Rgba::rgb(0x2C, 0x2C, 0x2E));
+        assert_eq!(SettingsSurfaces::DARK.hover, Rgba::rgb(0x33, 0x33, 0x36));
+        assert_eq!(SettingsSurfaces::DARK.press, Rgba::rgb(0x3A, 0x3A, 0x3D));
+        assert_eq!(
+            SettingsSurfaces::DARK.wallpaper,
+            Rgba::rgb(0x3B, 0x4A, 0x7A)
+        );
+        assert_eq!(SettingsSurfaces::DARK.blue, Rgba::rgb(0x0A, 0x84, 0xFF));
+
+        assert_eq!(SettingsSurfaces::LIGHT.ground, Rgba::rgb(0xF2, 0xF2, 0xF7));
+        assert_eq!(SettingsSurfaces::LIGHT.sidebar, Rgba::rgb(0xE6, 0xE6, 0xEB));
+        assert_eq!(SettingsSurfaces::LIGHT.group, Rgba::rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(SettingsSurfaces::LIGHT.hover, Rgba::rgb(0xF7, 0xF7, 0xF9));
+        assert_eq!(SettingsSurfaces::LIGHT.press, Rgba::rgb(0xED, 0xED, 0xF1));
+        assert_eq!(
+            SettingsSurfaces::LIGHT.wallpaper,
+            Rgba::rgb(0x3B, 0x4A, 0x7A)
+        );
+        assert_eq!(SettingsSurfaces::LIGHT.blue, Rgba::rgb(0x00, 0x7A, 0xFF));
+
+        assert_eq!(
+            SettingsSurfaces::for_appearance(false),
+            SettingsSurfaces::DARK
+        );
+        assert_eq!(
+            SettingsSurfaces::for_appearance(true),
+            SettingsSurfaces::LIGHT
+        );
+
+        for s in [SettingsSurfaces::DARK, SettingsSurfaces::LIGHT] {
+            assert!(contrast_ratio(s.text_primary, s.ground) >= TEXT_CONTRAST);
+            assert!(contrast_ratio(s.text_primary, s.sidebar) >= TEXT_CONTRAST);
+            assert!(contrast_ratio(s.text_primary, s.group) >= TEXT_CONTRAST);
+        }
     }
 
     #[test]
@@ -762,7 +1170,7 @@ mod tests {
         assert_eq!(PanelFrameMode::FloatingDeck.margin(), 12.0);
         assert_eq!(PanelFrameMode::FloatingDeck.panel_radius(), 18.0);
         assert_eq!(PanelFrameMode::FlushDocked.margin(), 0.0);
-        assert_eq!(PanelFrameMode::FlushDocked.panel_radius(), 0.0);
+        assert_eq!(PanelFrameMode::FlushDocked.panel_radius(), 16.0);
     }
 
     #[test]

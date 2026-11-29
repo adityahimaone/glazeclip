@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
+use glaze_clipboard::MockClipboardBackend;
 use glaze_core::hash::sha256_hex;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, RawClipboardPayload};
 use glaze_core::search::score_fuzzy;
 use glaze_core::theme::{
-    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity,
+    AccentPreset, ColorMode, CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity,
 };
+use glaze_core::transform::{apply_text_transform, TextTransform};
 use glaze_crypto::{
     decrypt_vault_item, derive_master_key, encrypt_vault_item, generate_salt, Argon2Params,
     CryptoError, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
@@ -28,7 +30,7 @@ use glaze_updater::{
 };
 use zeroize::Zeroizing;
 
-use crate::controller::{AppController, IngestOutcome};
+use crate::controller::{AppController, IngestOutcome, PasteOutcome};
 use crate::settings::AppSettings;
 
 /// Runs all 8 automated end-to-end checks in a temporary data directory.
@@ -333,8 +335,14 @@ pub fn run_self_test() -> Result<(), String> {
         }
     }
 
-    // 8. v0.2 AppSettings persistence roundtrip, all 4 GlazeThemes, all 4 PanelEdges, and PNG thumbnail generation
+    // 8. v0.3 AppSettings persistence, all 5 GlazeThemes (including Pill), directional CornerMask
+    //    across all 4 PanelEdges, TextTransform, copy/paste by index, and PNG thumbnail generation
     {
+        if AppSettings::default().frame_mode != PanelFrameMode::FlushDocked {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("AppSettings::default().frame_mode must be FlushDocked".to_string());
+        }
+
         ctrl.set_theme(GlazeTheme::TokyoDusk);
         ctrl.set_color_mode(ColorMode::Dark);
         ctrl.set_accent(AccentPreset::Violet);
@@ -349,10 +357,10 @@ pub fn run_self_test() -> Result<(), String> {
             return Err("AppSettings persistence roundtrip mismatch".to_string());
         }
 
-        // Verify all 4 themes resolve valid palettes
-        if GlazeTheme::all().len() != 4 {
+        // Verify all 5 themes (including Pill) resolve valid palettes
+        if GlazeTheme::all().len() != 5 {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err("expected 4 GlazeTheme presets".to_string());
+            return Err("expected 5 GlazeTheme presets".to_string());
         }
         for &theme in GlazeTheme::all() {
             ctrl.set_theme(theme);
@@ -360,6 +368,37 @@ pub fn run_self_test() -> Result<(), String> {
             if pal.text_primary == pal.panel_bg {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(format!("invalid palette for theme {theme:?}"));
+            }
+        }
+
+        // Verify GlazeTheme::Pill floating geometry & GlazeTheme::LiquidGlaze directional CornerMask across all 4 edges
+        for &edge in PanelEdge::all() {
+            ctrl.set_panel_edge(edge);
+
+            ctrl.set_theme(GlazeTheme::Pill);
+            let pill_pal = ctrl.palette(true);
+            if pill_pal.dock_margin != 12.0
+                || pill_pal.panel_radius != 18.0
+                || pill_pal.corner_mask != CornerMask::all()
+            {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!(
+                    "Pill palette geometry mismatch on edge {edge:?}: margin={} radius={} mask={:?}",
+                    pill_pal.dock_margin, pill_pal.panel_radius, pill_pal.corner_mask
+                ));
+            }
+
+            ctrl.set_theme(GlazeTheme::LiquidGlaze);
+            let glass_pal = ctrl.palette(true);
+            if glass_pal.dock_margin != 0.0
+                || glass_pal.panel_radius != 16.0
+                || glass_pal.corner_mask != edge.docked_corners()
+            {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!(
+                    "Glass directional CornerMask mismatch on edge {edge:?}: margin={} radius={} mask={:?}",
+                    glass_pal.dock_margin, glass_pal.panel_radius, glass_pal.corner_mask
+                ));
             }
         }
 
@@ -383,6 +422,71 @@ pub fn run_self_test() -> Result<(), String> {
         {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(format!("unexpected PanelEdge cycle order: {visited:?}"));
+        }
+
+        // Verify TextTransform + copy_clip_by_index / paste_clip_by_index flow
+        if apply_text_transform(
+            "https://glazeclip.dev/?utm_source=test&id=42",
+            TextTransform::StripTrackingUrl,
+        ) != "https://glazeclip.dev/?id=42"
+            || apply_text_transform("  glaze  ", TextTransform::TrimWhitespace) != "glaze"
+            || apply_text_transform("glaze", TextTransform::Uppercase) != "GLAZE"
+            || apply_text_transform("GLAZE", TextTransform::Lowercase) != "glaze"
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("TextTransform verification failed".to_string());
+        }
+
+        let mock_backend = MockClipboardBackend::new();
+        let now = Instant::now();
+        ctrl.ingest_clipboard_payload(
+            &RawClipboardPayload {
+                plain_text: Some("  older clip  ".to_string()),
+                source_app: Some("Notes".to_string()),
+                ..RawClipboardPayload::default()
+            },
+            now,
+        )?;
+        thread::sleep(Duration::from_millis(2));
+        ctrl.ingest_clipboard_payload(
+            &RawClipboardPayload {
+                plain_text: Some("newest clip".to_string()),
+                source_app: Some("Notes".to_string()),
+                ..RawClipboardPayload::default()
+            },
+            now,
+        )?;
+        ctrl.panel_visible = true;
+        let copy_res = ctrl.copy_clip_by_index(1, true, &mock_backend)?;
+        if !matches!(
+            copy_res,
+            PasteOutcome::CopiedOnly {
+                plain_text: true,
+                ..
+            }
+        ) || mock_backend.paste_count() != 0
+            || !ctrl.panel_visible
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("copy_clip_by_index verification failed".to_string());
+        }
+        let paste_res = ctrl.paste_clip_by_index(0, false, &mock_backend)?;
+        if !matches!(
+            paste_res,
+            PasteOutcome::DirectPasted {
+                plain_text: false,
+                ..
+            }
+        ) || mock_backend.paste_count() != 1
+        {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("paste_clip_by_index verification failed".to_string());
+        }
+        let transformed =
+            ctrl.apply_transform_by_index(1, TextTransform::TrimWhitespace, &mock_backend)?;
+        if transformed.as_deref() != Some("older clip") {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("apply_transform_by_index verification failed".to_string());
         }
 
         // Verify write_thumbnail_png generation via BlobManager
@@ -411,7 +515,7 @@ pub fn run_self_test() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     println!(
-        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok settings_v2=ok thumb_png=ok rss_mb={rss_mb:.2}",
+        "SELF_TEST_OK startup_ms={startup_ms:.2} glass={glass_surface} panel_ms={panel_ms:.2} panel={}x{} search_10k_ms={search_ms:.2} secret_guard=ram_only vault=ok sync_ms={sync_ms:.2} updater_ed25519=ok settings_v3=ok pill_corners=ok pastepal_flow=ok thumb_png=ok rss_mb={rss_mb:.2}",
         panel_size.0 as u32,
         panel_size.1 as u32
     );

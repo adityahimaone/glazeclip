@@ -1,19 +1,24 @@
-//! Zero-idle native macOS `SettingsWindow` (`NSWindow` 760×520), allocated on demand
-//! via `open_settings_window()` and completely released on close.
+//! Oyenza-grade native macOS `Advanced settings` window (`840×580`, `SIDEBAR_W = 220`, `PAD = 28`),
+//! allocated lazily on demand via `open_settings_window()` and completely released on close.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use glaze_core::icons::GlazeIcon;
+use glaze_core::model::Rgba;
 use glaze_core::theme::{
-    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
+    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, SettingsSurfaces, ShelfDensity,
+    ThemePalette,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSBackingStoreType, NSColor, NSEvent, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSScreen, NSStringDrawing, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSScreen, NSStringDrawing, NSTextAlignment, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGMutablePath};
@@ -22,12 +27,35 @@ use objc2_foundation::{
 };
 
 use crate::mac::glass::system_is_dark;
+use crate::mac::icons::{draw_brand_icon, draw_icon};
 use crate::mac::panel::{apply_theme_and_layout, with_controller};
 use crate::settings::SettingsSection;
 
-const SETTINGS_W: CGFloat = 760.0;
-const SETTINGS_H: CGFloat = 520.0;
-const SIDEBAR_W: CGFloat = 200.0;
+const SETTINGS_W: CGFloat = 840.0;
+const SETTINGS_H: CGFloat = 580.0;
+const SIDEBAR_W: CGFloat = 220.0;
+const PAD: CGFloat = 28.0;
+const CONTENT_TOP: CGFloat = 68.0;
+
+const NAV_H: CGFloat = 32.0;
+const NAV_GAP: CGFloat = 2.0;
+const NAV_TILE: CGFloat = 22.0;
+
+const GROUP_R: CGFloat = 10.0;
+const GROUP_TITLE_H: CGFloat = 22.0;
+const GROUP_GAP: CGFloat = 18.0;
+const ROW_H: CGFloat = 42.0;
+const ROW_H_SUB: CGFloat = 54.0;
+const ROW_PAD: CGFloat = 14.0;
+
+const SWITCH_W: CGFloat = 36.0;
+const SWITCH_H: CGFloat = 20.0;
+const SWITCH_KNOB: CGFloat = 16.0;
+
+const THEME_COLS: usize = 3;
+const THEME_CARD_H: CGFloat = 154.0;
+const THEME_PREVIEW_H: CGFloat = 74.0;
+const THEME_GAP: CGFloat = 12.0;
 
 struct SettingsWindowHandle {
     window: Retained<NSWindow>,
@@ -64,6 +92,10 @@ struct HitTarget {
 thread_local! {
     static SETTINGS_WIN: RefCell<Option<SettingsWindowHandle>> = const { RefCell::new(None) };
     static HIT_TARGETS: RefCell<Vec<HitTarget>> = const { RefCell::new(Vec::new()) };
+    static HOVER_PT: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
+    static HOVER_HIT_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+    static CONTENT_SCROLL: Cell<f64> = const { Cell::new(0.0) };
+    static MAX_CONTENT_SCROLL: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// Returns `true` if the native Settings window is currently open or key.
@@ -75,7 +107,7 @@ pub fn is_settings_window_open() -> bool {
     })
 }
 
-/// Opens (or brings to front) the native `SettingsWindow`. Allocated lazily for zero idle RAM.
+/// Opens (or brings to front) the native `Advanced settings` window. Allocated lazily for zero idle RAM.
 pub fn open_settings_window() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -97,6 +129,7 @@ pub fn open_settings_window() {
         return;
     }
 
+    CONTENT_SCROLL.set(0.0);
     let frame = centered_settings_frame(mtm);
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -111,7 +144,7 @@ pub fn open_settings_window() {
             false,
         )
     };
-    window.setTitle(&NSString::from_str("GlazeClip Settings"));
+    window.setTitle(&NSString::from_str("Advanced settings"));
     window.setTitlebarAppearsTransparent(true);
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setMovableByWindowBackground(true);
@@ -206,6 +239,9 @@ define_class!(
                 ctrl.settings_open = false;
             });
             HIT_TARGETS.with(|t| t.borrow_mut().clear());
+            HOVER_PT.set(None);
+            HOVER_HIT_IDX.set(None);
+            CONTENT_SCROLL.set(0.0);
             SETTINGS_WIN.with(|slot| {
                 *slot.borrow_mut() = None;
             });
@@ -240,6 +276,33 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             self.handle_click(event);
         }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.handle_mouse_moved(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if HOVER_PT.get().is_some() || HOVER_HIT_IDX.get().is_some() {
+                HOVER_PT.set(None);
+                HOVER_HIT_IDX.set(None);
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let max_scroll = MAX_CONTENT_SCROLL.get();
+            if max_scroll <= 0.0 {
+                return;
+            }
+            let next = (CONTENT_SCROLL.get() - event.scrollingDeltaY()).clamp(0.0, max_scroll);
+            if (next - CONTENT_SCROLL.get()).abs() > 0.2 {
+                CONTENT_SCROLL.set(next);
+                self.setNeedsDisplay(true);
+            }
+        }
     }
 );
 
@@ -247,7 +310,40 @@ impl GlazeSettingsView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let view: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] };
         view.setWantsLayer(true);
+        let opts = NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInKeyWindow
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                frame,
+                opts,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
         view
+    }
+
+    fn handle_mouse_moved(&self, event: &NSEvent) {
+        let win_pt = event.locationInWindow();
+        let pt = self.convertPoint_fromView(win_pt, None);
+        HOVER_PT.set(Some((pt.x, pt.y)));
+
+        let idx = HIT_TARGETS.with(|targets| {
+            for (i, t) in targets.borrow().iter().enumerate().rev() {
+                if point_in_rect(pt, t.rect) {
+                    return Some(i);
+                }
+            }
+            None
+        });
+        if idx != HOVER_HIT_IDX.get() {
+            HOVER_HIT_IDX.set(idx);
+            self.setNeedsDisplay(true);
+        }
     }
 
     fn handle_click(&self, event: &NSEvent) {
@@ -256,11 +352,7 @@ impl GlazeSettingsView {
 
         let matched = HIT_TARGETS.with(|targets| {
             for t in targets.borrow().iter().rev() {
-                if pt.x >= t.rect.origin.x
-                    && pt.x <= t.rect.origin.x + t.rect.size.width
-                    && pt.y >= t.rect.origin.y
-                    && pt.y <= t.rect.origin.y + t.rect.size.height
-                {
+                if point_in_rect(pt, t.rect) {
                     return Some(t.action.clone());
                 }
             }
@@ -274,7 +366,10 @@ impl GlazeSettingsView {
         let mut needs_panel_update = false;
         with_controller(|ctrl| match action {
             SettingsAction::SelectSection(sec) => {
-                ctrl.active_settings_section = sec;
+                if ctrl.active_settings_section != sec {
+                    ctrl.active_settings_section = sec;
+                    CONTENT_SCROLL.set(0.0);
+                }
             }
             SettingsAction::SetTheme(theme) => {
                 ctrl.set_theme(theme);
@@ -334,7 +429,7 @@ impl GlazeSettingsView {
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.2.0 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.3.0 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
@@ -355,885 +450,1684 @@ impl GlazeSettingsView {
         let cg_ctx = ns_ctx.CGContext();
         let sys_dark = system_is_dark(mtm);
         let bounds = self.bounds();
+        let hover_pt = HOVER_PT.get().map(|(x, y)| NSPoint::new(x, y));
 
         HIT_TARGETS.with(|t| t.borrow_mut().clear());
 
         with_controller(|ctrl| {
             let palette = ctrl.palette(sys_dark);
-            let bg = palette.panel_bg.to_f32_array();
-            let card_bg = palette.card_bg.to_f32_array();
-            let border = palette.panel_border.to_f32_array();
-            let accent = palette.accent.to_f32_array();
-            let text_primary = rgba_to_nscolor(palette.text_primary.to_f32_array());
-            let text_secondary = rgba_to_nscolor(palette.text_secondary.to_f32_array());
-            let text_muted = rgba_to_nscolor(palette.text_muted.to_f32_array());
+            let is_light = palette.is_light;
+            let sf = SettingsSurfaces::for_appearance(is_light);
 
-            // Full window background
+            // 1. Window ground + Sidebar background + 1px divider rule
             fill_rect(
                 &cg_ctx,
                 CGRect::new(
                     CGPoint::new(0.0, 0.0),
                     CGSize::new(bounds.size.width, bounds.size.height),
                 ),
-                (f64::from(bg[0]), f64::from(bg[1]), f64::from(bg[2]), 1.0),
+                rgba_tuple(sf.ground),
             );
-
-            // Sidebar background
-            let sidebar_bg = if palette.is_light {
-                (0.93, 0.94, 0.96, 1.0)
-            } else {
-                (0.08, 0.09, 0.12, 1.0)
-            };
             fill_rect(
                 &cg_ctx,
                 CGRect::new(
                     CGPoint::new(0.0, 0.0),
                     CGSize::new(SIDEBAR_W, bounds.size.height),
                 ),
-                sidebar_bg,
+                rgba_tuple(sf.sidebar),
             );
-            // Sidebar divider
             fill_rect(
                 &cg_ctx,
                 CGRect::new(
                     CGPoint::new(SIDEBAR_W - 1.0, 0.0),
                     CGSize::new(1.0, bounds.size.height),
                 ),
-                (
-                    f64::from(border[0]),
-                    f64::from(border[1]),
-                    f64::from(border[2]),
-                    f64::from(border[3]),
+                rgba_tuple(sf.rule),
+            );
+
+            // 2. Sidebar (Oyenza Studio layout: 22×22 icon + "Advanced settings", colored tiles, About at bottom)
+            paint_sidebar(&cg_ctx, ctrl, bounds.size.height, &sf, is_light, hover_pt);
+
+            // 3. Content header
+            let cx = SIDEBAR_W + PAD;
+            let cw = bounds.size.width - SIDEBAR_W - PAD * 2.0;
+            draw_text_styled(
+                ctrl.active_settings_section.display_name(),
+                NSRect::new(NSPoint::new(cx, 22.0), NSSize::new(cw, 30.0)),
+                22.0,
+                true,
+                false,
+                NSTextAlignment::Left,
+                rgba_ns(sf.text_primary),
+            );
+
+            // 4. Clipped scrollable content region
+            let view_rect = CGRect::new(
+                CGPoint::new(SIDEBAR_W + 1.0, CONTENT_TOP),
+                CGSize::new(
+                    bounds.size.width - SIDEBAR_W - 1.0,
+                    bounds.size.height - CONTENT_TOP,
                 ),
             );
-
-            // Sidebar title
-            draw_text(
-                "GlazeClip",
-                NSRect::new(NSPoint::new(20.0, 38.0), NSSize::new(160.0, 22.0)),
-                15.0,
-                true,
-                text_primary.clone(),
-            );
-            draw_text(
-                "v0.2.0 · Obsidian & Prism",
-                NSRect::new(NSPoint::new(20.0, 58.0), NSSize::new(160.0, 16.0)),
-                11.0,
-                false,
-                text_muted.clone(),
-            );
-
-            // Sidebar items
-            let mut sy = 94.0;
-            for &sec in SettingsSection::all() {
-                let row_rect =
-                    CGRect::new(CGPoint::new(12.0, sy), CGSize::new(SIDEBAR_W - 24.0, 34.0));
-                let active = ctrl.active_settings_section == sec;
-                if active {
-                    fill_rounded_rect(
-                        &cg_ctx,
-                        row_rect,
-                        8.0,
-                        (
-                            f64::from(accent[0]),
-                            f64::from(accent[1]),
-                            f64::from(accent[2]),
-                            0.22,
-                        ),
-                    );
-                }
-                draw_text(
-                    sec.display_name(),
-                    NSRect::new(NSPoint::new(24.0, sy + 8.0), NSSize::new(152.0, 18.0)),
-                    13.0,
-                    active,
-                    if active {
-                        text_primary.clone()
-                    } else {
-                        text_secondary.clone()
-                    },
+            let scroll = CONTENT_SCROLL.get();
+            if scroll > 0.5 {
+                fill_rect(
+                    &cg_ctx,
+                    CGRect::new(
+                        CGPoint::new(SIDEBAR_W + 1.0, CONTENT_TOP),
+                        CGSize::new(bounds.size.width - SIDEBAR_W - 1.0, 1.0),
+                    ),
+                    rgba_tuple(sf.rule),
                 );
-                register_hit(row_rect, SettingsAction::SelectSection(sec));
-                sy += 40.0;
             }
 
-            // Content area
-            let cx = SIDEBAR_W + 28.0;
-            let cw = bounds.size.width - SIDEBAR_W - 56.0;
+            CGContext::save_g_state(Some(&cg_ctx));
+            CGContext::clip_to_rect(Some(&cg_ctx), view_rect);
 
-            draw_text(
-                ctrl.active_settings_section.display_name(),
-                NSRect::new(NSPoint::new(cx, 28.0), NSSize::new(cw, 26.0)),
-                18.0,
-                true,
-                text_primary.clone(),
-            );
-
-            match ctrl.active_settings_section {
+            let start_y = CONTENT_TOP + 6.0 - scroll;
+            let end_y = match ctrl.active_settings_section {
                 SettingsSection::General => {
-                    let mut y = 74.0;
-                    draw_toggle_row(
-                        &cg_ctx,
-                        cx,
-                        y,
-                        cw,
-                        "Launch GlazeClip at Login",
-                        "Start silently in the menu bar when you sign in",
-                        ctrl.settings.launch_at_login,
-                        &palette,
-                        SettingsAction::ToggleLaunchAtLogin,
-                    );
-                    y += 62.0;
-                    draw_toggle_row(
-                        &cg_ctx,
-                        cx,
-                        y,
-                        cw,
-                        "Always Paste as Plain Text",
-                        "Strip rich formatting by default (Shift+Enter inverts)",
-                        ctrl.settings.always_plain_text,
-                        &palette,
-                        SettingsAction::TogglePlainText,
-                    );
-                    y += 62.0;
-                    draw_toggle_row(
-                        &cg_ctx,
-                        cx,
-                        y,
-                        cw,
-                        "Auto-Strip Tracking URLs",
-                        "Automatically remove utm_*, fbclid, and gclid on copy",
-                        ctrl.settings.auto_strip_tracking_url,
-                        &palette,
-                        SettingsAction::ToggleAutoStrip,
-                    );
-                    y += 72.0;
-
-                    draw_text(
-                        "History Retention Limit",
-                        NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    y += 26.0;
-                    let limits = [250usize, 500, 1000, 2500];
-                    let btn_w = (cw - 30.0) / 4.0;
-                    for (i, &lim) in limits.iter().enumerate() {
-                        let r = CGRect::new(
-                            CGPoint::new(cx + i as f64 * (btn_w + 10.0), y),
-                            CGSize::new(btn_w, 32.0),
-                        );
-                        let sel = ctrl.settings.max_history_clips == lim;
-                        draw_pill_button(
-                            &cg_ctx,
-                            r,
-                            &format!("{lim} clips"),
-                            sel,
-                            &palette,
-                            SettingsAction::SetMaxHistory(lim),
-                        );
-                    }
-                    y += 56.0;
-
-                    let clear_rect = CGRect::new(CGPoint::new(cx, y), CGSize::new(200.0, 34.0));
-                    let danger = palette.danger.to_f32_array();
-                    fill_rounded_rect(
-                        &cg_ctx,
-                        clear_rect,
-                        8.0,
-                        (
-                            f64::from(danger[0]),
-                            f64::from(danger[1]),
-                            f64::from(danger[2]),
-                            0.18,
-                        ),
-                    );
-                    stroke_rounded_rect(
-                        &cg_ctx,
-                        clear_rect,
-                        8.0,
-                        (
-                            f64::from(danger[0]),
-                            f64::from(danger[1]),
-                            f64::from(danger[2]),
-                            0.75,
-                        ),
-                        1.0,
-                    );
-                    draw_text(
-                        "Clear Unpinned History",
-                        NSRect::new(NSPoint::new(cx + 22.0, y + 8.0), NSSize::new(170.0, 18.0)),
-                        12.5,
-                        true,
-                        rgba_to_nscolor(danger),
-                    );
-                    register_hit(clear_rect, SettingsAction::ClearUnpinnedHistory);
+                    paint_general_section(&cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt)
                 }
-
-                SettingsSection::Appearance => {
-                    draw_text(
-                        "Theme Preset",
-                        NSRect::new(NSPoint::new(cx, 66.0), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    let card_w = (cw - 14.0) / 2.0;
-                    let card_h = 84.0;
-                    for (i, &theme) in GlazeTheme::all().iter().enumerate() {
-                        let col = (i % 2) as f64;
-                        let row = (i / 2) as f64;
-                        let r = CGRect::new(
-                            CGPoint::new(cx + col * (card_w + 14.0), 92.0 + row * (card_h + 12.0)),
-                            CGSize::new(card_w, card_h),
-                        );
-                        let p = ThemePalette::resolve(
-                            theme,
-                            ctrl.settings.color_mode,
-                            ctrl.settings.accent,
-                            sys_dark,
-                            false,
-                            PanelFrameMode::FloatingDeck,
-                        );
-                        let pbg = p.panel_bg.to_f32_array();
-                        let pc = p.card_bg.to_f32_array();
-                        fill_rounded_rect(
-                            &cg_ctx,
-                            r,
-                            10.0,
-                            (f64::from(pbg[0]), f64::from(pbg[1]), f64::from(pbg[2]), 1.0),
-                        );
-                        let sel = ctrl.settings.theme == theme;
-                        stroke_rounded_rect(
-                            &cg_ctx,
-                            r,
-                            10.0,
-                            if sel {
-                                (
-                                    f64::from(accent[0]),
-                                    f64::from(accent[1]),
-                                    f64::from(accent[2]),
-                                    1.0,
-                                )
-                            } else {
-                                (
-                                    f64::from(border[0]),
-                                    f64::from(border[1]),
-                                    f64::from(border[2]),
-                                    0.6,
-                                )
-                            },
-                            if sel { 2.0 } else { 1.0 },
-                        );
-                        // Mini card preview inside theme card
-                        fill_rounded_rect(
-                            &cg_ctx,
-                            CGRect::new(
-                                CGPoint::new(r.origin.x + 12.0, r.origin.y + 12.0),
-                                CGSize::new(42.0, 28.0),
-                            ),
-                            5.0,
-                            (f64::from(pc[0]), f64::from(pc[1]), f64::from(pc[2]), 1.0),
-                        );
-                        draw_text(
-                            theme.display_name(),
-                            NSRect::new(
-                                NSPoint::new(r.origin.x + 12.0, r.origin.y + 48.0),
-                                NSSize::new(card_w - 24.0, 18.0),
-                            ),
-                            13.0,
-                            true,
-                            rgba_to_nscolor(p.text_primary.to_f32_array()),
-                        );
-                        register_hit(r, SettingsAction::SetTheme(theme));
-                    }
-
-                    // Color Mode
-                    let mut y = 296.0;
-                    draw_text(
-                        "Color Polarity",
-                        NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    y += 26.0;
-                    let modes = [ColorMode::System, ColorMode::Dark, ColorMode::Light];
-                    let mw = (cw - 20.0) / 3.0;
-                    for (i, &mode) in modes.iter().enumerate() {
-                        let r = CGRect::new(
-                            CGPoint::new(cx + i as f64 * (mw + 10.0), y),
-                            CGSize::new(mw, 32.0),
-                        );
-                        draw_pill_button(
-                            &cg_ctx,
-                            r,
-                            mode.display_name(),
-                            ctrl.settings.color_mode == mode,
-                            &palette,
-                            SettingsAction::SetColorMode(mode),
-                        );
-                    }
-
-                    // Accent Swatches
-                    y += 56.0;
-                    draw_text(
-                        "Accent Color",
-                        NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    y += 28.0;
-                    for (i, &preset) in AccentPreset::all().iter().enumerate() {
-                        let r = CGRect::new(
-                            CGPoint::new(cx + i as f64 * 46.0, y),
-                            CGSize::new(32.0, 32.0),
-                        );
-                        let c = preset.rgba().to_f32_array();
-                        fill_rounded_rect(
-                            &cg_ctx,
-                            r,
-                            16.0,
-                            (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]), 1.0),
-                        );
-                        if ctrl.settings.accent == preset {
-                            stroke_rounded_rect(&cg_ctx, r, 16.0, (1.0, 1.0, 1.0, 0.95), 2.5);
-                        }
-                        register_hit(r, SettingsAction::SetAccent(preset));
-                    }
-                }
-
-                SettingsSection::PanelDock => {
-                    draw_text(
-                        "Dock Screen Edge",
-                        NSRect::new(NSPoint::new(cx, 66.0), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-
-                    // Interactive 4-edge monitor diagram
-                    let mon_rect = CGRect::new(CGPoint::new(cx, 94.0), CGSize::new(260.0, 150.0));
-                    fill_rounded_rect(
-                        &cg_ctx,
-                        mon_rect,
-                        12.0,
-                        (
-                            f64::from(card_bg[0]),
-                            f64::from(card_bg[1]),
-                            f64::from(card_bg[2]),
-                            1.0,
-                        ),
-                    );
-                    stroke_rounded_rect(
-                        &cg_ctx,
-                        mon_rect,
-                        12.0,
-                        (
-                            f64::from(border[0]),
-                            f64::from(border[1]),
-                            f64::from(border[2]),
-                            0.8,
-                        ),
-                        1.0,
-                    );
-
-                    let edges: [(PanelEdge, CGRect); 4] = [
-                        (
-                            PanelEdge::Top,
-                            CGRect::new(
-                                CGPoint::new(mon_rect.origin.x + 48.0, mon_rect.origin.y + 10.0),
-                                CGSize::new(164.0, 24.0),
-                            ),
-                        ),
-                        (
-                            PanelEdge::Bottom,
-                            CGRect::new(
-                                CGPoint::new(mon_rect.origin.x + 48.0, mon_rect.origin.y + 116.0),
-                                CGSize::new(164.0, 24.0),
-                            ),
-                        ),
-                        (
-                            PanelEdge::Left,
-                            CGRect::new(
-                                CGPoint::new(mon_rect.origin.x + 10.0, mon_rect.origin.y + 38.0),
-                                CGSize::new(30.0, 74.0),
-                            ),
-                        ),
-                        (
-                            PanelEdge::Right,
-                            CGRect::new(
-                                CGPoint::new(mon_rect.origin.x + 220.0, mon_rect.origin.y + 38.0),
-                                CGSize::new(30.0, 74.0),
-                            ),
-                        ),
-                    ];
-                    for (edge, r) in edges {
-                        let sel = ctrl.settings.panel_edge == edge;
-                        fill_rounded_rect(
-                            &cg_ctx,
-                            r,
-                            6.0,
-                            if sel {
-                                (
-                                    f64::from(accent[0]),
-                                    f64::from(accent[1]),
-                                    f64::from(accent[2]),
-                                    0.9,
-                                )
-                            } else {
-                                (
-                                    f64::from(border[0]),
-                                    f64::from(border[1]),
-                                    f64::from(border[2]),
-                                    0.4,
-                                )
-                            },
-                        );
-                        register_hit(r, SettingsAction::SetEdge(edge));
-                    }
-
-                    // Edge label pills to the right of the monitor diagram
-                    let mut ey = 96.0;
-                    for &edge in PanelEdge::all() {
-                        let r = CGRect::new(CGPoint::new(cx + 280.0, ey), CGSize::new(140.0, 30.0));
-                        draw_pill_button(
-                            &cg_ctx,
-                            r,
-                            &format!("Dock {}", edge.display_name()),
-                            ctrl.settings.panel_edge == edge,
-                            &palette,
-                            SettingsAction::SetEdge(edge),
-                        );
-                        ey += 36.0;
-                    }
-
-                    // Frame mode
-                    let mut y = 266.0;
-                    draw_text(
-                        "Panel Frame Style",
-                        NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    y += 26.0;
-                    let fw = (cw - 12.0) / 2.0;
-                    for (i, mode) in [PanelFrameMode::FloatingDeck, PanelFrameMode::FlushDocked]
-                        .iter()
-                        .enumerate()
-                    {
-                        let r = CGRect::new(
-                            CGPoint::new(cx + i as f64 * (fw + 12.0), y),
-                            CGSize::new(fw, 32.0),
-                        );
-                        draw_pill_button(
-                            &cg_ctx,
-                            r,
-                            mode.display_name(),
-                            ctrl.settings.frame_mode == *mode,
-                            &palette,
-                            SettingsAction::SetFrameMode(*mode),
-                        );
-                    }
-
-                    // Density
-                    y += 52.0;
-                    draw_text(
-                        "Shelf Density",
-                        NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 18.0)),
-                        13.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    y += 26.0;
-                    let dw = (cw - 20.0) / 3.0;
-                    for (i, d) in [
-                        ShelfDensity::Compact,
-                        ShelfDensity::Comfortable,
-                        ShelfDensity::Spacious,
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let r = CGRect::new(
-                            CGPoint::new(cx + i as f64 * (dw + 10.0), y),
-                            CGSize::new(dw, 32.0),
-                        );
-                        draw_pill_button(
-                            &cg_ctx,
-                            r,
-                            d.display_name(),
-                            ctrl.settings.density == *d,
-                            &palette,
-                            SettingsAction::SetDensity(*d),
-                        );
-                    }
-
-                    y += 50.0;
-                    draw_toggle_row(
-                        &cg_ctx,
-                        cx,
-                        y,
-                        cw,
-                        "Keep Panel Pinned (⌘P)",
-                        "Stay open when clicking outside or pasting",
-                        ctrl.settings.panel_pinned,
-                        &palette,
-                        SettingsAction::TogglePanelPinned,
-                    );
-                }
-
+                SettingsSection::Appearance => paint_appearance_section(
+                    &cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt,
+                ),
+                SettingsSection::PanelDock => paint_panel_dock_section(
+                    &cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt,
+                ),
                 SettingsSection::Pinboards => {
-                    let add_rect = CGRect::new(CGPoint::new(cx, 68.0), CGSize::new(160.0, 32.0));
-                    draw_pill_button(
-                        &cg_ctx,
-                        add_rect,
-                        "+ New Pinboard",
-                        true,
-                        &palette,
-                        SettingsAction::CreatePinboard,
-                    );
-
-                    let mut y = 116.0;
-                    if ctrl.collections.is_empty() {
-                        draw_text(
-                            "No Pinboards yet. Click \"+ New Pinboard\" to organize clips.",
-                            NSRect::new(NSPoint::new(cx, y), NSSize::new(cw, 22.0)),
-                            13.0,
-                            false,
-                            text_muted.clone(),
-                        );
-                    } else {
-                        for col in ctrl.collections.iter().take(7) {
-                            let row = CGRect::new(CGPoint::new(cx, y), CGSize::new(cw, 40.0));
-                            fill_rounded_rect(
-                                &cg_ctx,
-                                row,
-                                8.0,
-                                (
-                                    f64::from(card_bg[0]),
-                                    f64::from(card_bg[1]),
-                                    f64::from(card_bg[2]),
-                                    1.0,
-                                ),
-                            );
-                            // Colored dot
-                            let dot_color = parse_hex_color(
-                                col.collection.color_hex.as_deref().unwrap_or("#06B6D4"),
-                            );
-                            fill_rounded_rect(
-                                &cg_ctx,
-                                CGRect::new(
-                                    CGPoint::new(cx + 14.0, y + 14.0),
-                                    CGSize::new(12.0, 12.0),
-                                ),
-                                6.0,
-                                dot_color,
-                            );
-                            draw_text(
-                                &col.collection.name,
-                                NSRect::new(
-                                    NSPoint::new(cx + 36.0, y + 11.0),
-                                    NSSize::new(cw - 130.0, 18.0),
-                                ),
-                                13.0,
-                                true,
-                                text_primary.clone(),
-                            );
-                            let del_rect = CGRect::new(
-                                CGPoint::new(cx + cw - 74.0, y + 7.0),
-                                CGSize::new(64.0, 26.0),
-                            );
-                            draw_pill_button(
-                                &cg_ctx,
-                                del_rect,
-                                "Delete",
-                                false,
-                                &palette,
-                                SettingsAction::DeletePinboard(col.collection.id.clone()),
-                            );
-                            y += 48.0;
-                        }
-                    }
+                    paint_pinboards_section(&cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt)
                 }
+                SettingsSection::PrivacyVault => paint_privacy_vault_section(
+                    &cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt,
+                ),
+                SettingsSection::SyncUpdates => paint_sync_updates_section(
+                    &cg_ctx, ctrl, cx, start_y, cw, &sf, is_light, hover_pt,
+                ),
+                SettingsSection::About => paint_about_section(&cg_ctx, cx, start_y, cw, &sf),
+            };
 
-                SettingsSection::PrivacyVault => {
-                    let locked = ctrl.vault_session.is_locked();
-                    let status = if locked {
-                        "Vault Status: Locked (AES-256-GCM + Argon2id)"
-                    } else {
-                        "Vault Status: Unlocked"
-                    };
-                    draw_text(
-                        status,
-                        NSRect::new(NSPoint::new(cx, 72.0), NSSize::new(cw, 20.0)),
-                        14.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    draw_text(
-                        &format!(
-                            "Auto-lock idle timeout: {}s · Vault clipboard auto-clear: {}s",
-                            ctrl.settings.vault_idle_secs, ctrl.settings.vault_clear_secs
-                        ),
-                        NSRect::new(NSPoint::new(cx, 100.0), NSSize::new(cw, 20.0)),
-                        12.5,
-                        false,
-                        text_secondary.clone(),
-                    );
-                    let lock_rect = CGRect::new(CGPoint::new(cx, 136.0), CGSize::new(160.0, 34.0));
-                    draw_pill_button(
-                        &cg_ctx,
-                        lock_rect,
-                        "Lock Vault Now",
-                        !locked,
-                        &palette,
-                        SettingsAction::LockVault,
-                    );
-                    draw_text(
-                        "Secret Guard automatically intercepts API keys, JWTs, and private keys in RAM-only zeroized buffers so they never touch history.db.",
-                        NSRect::new(NSPoint::new(cx, 192.0), NSSize::new(cw, 48.0)),
-                        12.5,
-                        false,
-                        text_muted.clone(),
-                    );
-                }
+            CGContext::restore_g_state(Some(&cg_ctx));
 
-                SettingsSection::SyncUpdates => {
-                    let offer = ctrl.ensure_pairing_offer(54321);
-                    let pairing_code = offer.compact_code.clone();
-
-                    draw_text(
-                        "LAN Pairing (E2E Encrypted)",
-                        NSRect::new(NSPoint::new(cx, 68.0), NSSize::new(cw, 20.0)),
-                        14.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    draw_text(
-                        &pairing_code,
-                        NSRect::new(NSPoint::new(cx, 94.0), NSSize::new(cw, 20.0)),
-                        13.0,
-                        false,
-                        rgba_to_nscolor(accent),
-                    );
-
-                    // Render deterministic QR-style matrix from pairing code
-                    let qr_origin = CGPoint::new(cx, 126.0);
-                    let cell = 7.0;
-                    let grid = 15usize;
-                    let qr_size = cell * grid as f64 + 16.0;
-                    fill_rounded_rect(
-                        &cg_ctx,
-                        CGRect::new(qr_origin, CGSize::new(qr_size, qr_size)),
-                        10.0,
-                        (1.0, 1.0, 1.0, 1.0),
-                    );
-                    let bytes = pairing_code.as_bytes();
-                    for row in 0..grid {
-                        for col in 0..grid {
-                            let finder = (row < 4 && col < 4)
-                                || (row < 4 && col >= grid - 4)
-                                || (row >= grid - 4 && col < 4);
-                            let idx = (row * grid + col) % bytes.len().max(1);
-                            let bit = (bytes[idx] as usize)
-                                .wrapping_mul(31)
-                                .wrapping_add(row * 7 + col * 13)
-                                .is_multiple_of(3);
-                            if finder || bit {
-                                fill_rect(
-                                    &cg_ctx,
-                                    CGRect::new(
-                                        CGPoint::new(
-                                            qr_origin.x + 8.0 + col as f64 * cell,
-                                            qr_origin.y + 8.0 + row as f64 * cell,
-                                        ),
-                                        CGSize::new(cell - 0.5, cell - 0.5),
-                                    ),
-                                    (0.08, 0.09, 0.12, 1.0),
-                                );
-                            }
-                        }
-                    }
-
-                    let uy = 270.0;
-                    draw_text(
-                        "GlazeClip v0.2.0 (Obsidian & Prism)",
-                        NSRect::new(NSPoint::new(cx, uy), NSSize::new(cw, 20.0)),
-                        14.0,
-                        true,
-                        text_primary.clone(),
-                    );
-                    let upd_rect =
-                        CGRect::new(CGPoint::new(cx, uy + 32.0), CGSize::new(170.0, 34.0));
-                    draw_pill_button(
-                        &cg_ctx,
-                        upd_rect,
-                        "Check for Updates…",
-                        false,
-                        &palette,
-                        SettingsAction::CheckUpdates,
-                    );
-                }
+            let content_h = (end_y + scroll) - (CONTENT_TOP + 6.0);
+            let max_scroll = (content_h - view_rect.size.height + 24.0).max(0.0);
+            MAX_CONTENT_SCROLL.set(max_scroll);
+            if scroll > max_scroll {
+                CONTENT_SCROLL.set(max_scroll);
             }
         });
     }
 }
 
+fn paint_sidebar(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    win_h: CGFloat,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+) {
+    // Top header below macOS traffic lights: 22×22 GlazeClip app icon + bold "Advanced settings"
+    let top_y = 38.0;
+    let icon_rect = CGRect::new(CGPoint::new(18.0, top_y), CGSize::new(22.0, 22.0));
+    draw_brand_icon(ctx, icon_rect);
+    draw_text_styled(
+        "Advanced settings",
+        NSRect::new(
+            NSPoint::new(48.0, top_y + 2.0),
+            NSSize::new(SIDEBAR_W - 60.0, 20.0),
+        ),
+        14.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+
+    // Main sidebar sections (6 items)
+    let mut sy = 76.0;
+    for &sec in SettingsSection::sidebar_main() {
+        let row = CGRect::new(CGPoint::new(10.0, sy), CGSize::new(SIDEBAR_W - 20.0, NAV_H));
+        paint_sidebar_row(
+            ctx,
+            row,
+            sec,
+            ctrl.active_settings_section == sec,
+            hover_pt.is_some_and(|p| point_in_rect(p, row)),
+            sf,
+            is_light,
+        );
+        sy += NAV_H + NAV_GAP;
+    }
+
+    // Bottom-pinned About row
+    let about_row = CGRect::new(
+        CGPoint::new(10.0, win_h - 14.0 - NAV_H),
+        CGSize::new(SIDEBAR_W - 20.0, NAV_H),
+    );
+    paint_sidebar_row(
+        ctx,
+        about_row,
+        SettingsSection::About,
+        ctrl.active_settings_section == SettingsSection::About,
+        hover_pt.is_some_and(|p| point_in_rect(p, about_row)),
+        sf,
+        is_light,
+    );
+}
+
+fn paint_sidebar_row(
+    ctx: &CGContext,
+    row: CGRect,
+    sec: SettingsSection,
+    active: bool,
+    hovered: bool,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+) {
+    if active {
+        let sel_bg = if is_light {
+            (0.0, 0.0, 0.0, 0.09)
+        } else {
+            (1.0, 1.0, 1.0, 0.12)
+        };
+        fill_rounded_rect(ctx, row, 8.0, sel_bg);
+    } else if hovered {
+        let hov_bg = if is_light {
+            (0.0, 0.0, 0.0, 0.045)
+        } else {
+            (1.0, 1.0, 1.0, 0.055)
+        };
+        fill_rounded_rect(ctx, row, 8.0, hov_bg);
+    }
+
+    // 22×22 macOS System Settings rounded colored icon tile with crisp white vector glyph
+    let tile = CGRect::new(
+        CGPoint::new(row.origin.x + 8.0, row.origin.y + (NAV_H - NAV_TILE) * 0.5),
+        CGSize::new(NAV_TILE, NAV_TILE),
+    );
+    fill_rounded_rect(ctx, tile, 6.0, rgba_tuple(sec.badge_color()));
+    let glyph = CGRect::new(
+        CGPoint::new(tile.origin.x + 4.0, tile.origin.y + 4.0),
+        CGSize::new(14.0, 14.0),
+    );
+    draw_icon(ctx, sec.icon(), glyph, (1.0, 1.0, 1.0, 0.98));
+
+    let tx = tile.origin.x + tile.size.width + 10.0;
+    let color = if active {
+        rgba_ns(sf.text_primary)
+    } else {
+        rgba_ns(sf.text_secondary)
+    };
+    draw_text_styled(
+        sec.display_name(),
+        NSRect::new(
+            NSPoint::new(tx, row.origin.y + 7.5),
+            NSSize::new(row.origin.x + row.size.width - tx - 6.0, 18.0),
+        ),
+        13.0,
+        active,
+        false,
+        NSTextAlignment::Left,
+        color,
+    );
+
+    register_hit(row, SettingsAction::SelectSection(sec));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_general_section(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    // 1. Top hero card: 44×44 GlazeClip icon + bold "GlazeClip" + "Version 0.3.0" + right-aligned blue "Check now"
+    let hero = CGRect::new(CGPoint::new(x, y), CGSize::new(w, 72.0));
+    fill_rounded_rect(ctx, hero, GROUP_R, rgba_tuple(sf.group));
+    draw_brand_icon(
+        ctx,
+        CGRect::new(CGPoint::new(x + ROW_PAD, y + 14.0), CGSize::new(44.0, 44.0)),
+    );
+    draw_text_styled(
+        "GlazeClip",
+        NSRect::new(
+            NSPoint::new(x + 70.0, y + 17.0),
+            NSSize::new(w - 200.0, 20.0),
+        ),
+        15.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        "Version 0.3.0",
+        NSRect::new(
+            NSPoint::new(x + 70.0, y + 38.0),
+            NSSize::new(w - 200.0, 17.0),
+        ),
+        12.0,
+        false,
+        true,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+    let check_btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 96.0, y + 22.0),
+        CGSize::new(96.0, 28.0),
+    );
+    draw_accent_button(
+        ctx,
+        check_btn,
+        "Check now",
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, check_btn)),
+        SettingsAction::CheckUpdates,
+    );
+    y += 72.0 + GROUP_GAP;
+
+    // 2. Startup & clipboard grouped card
+    y = draw_group_caption(ctx, x, y, w, "Behavior", sf);
+    let card_h = ROW_H_SUB * 4.0 + ROW_H_SUB;
+    let card = CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h));
+    fill_rounded_rect(ctx, card, GROUP_R, rgba_tuple(sf.group));
+
+    let rows: [(&str, &str, bool, SettingsAction); 4] = [
+        (
+            "Start at login",
+            "Opens GlazeClip silently in the menu bar when you log in",
+            ctrl.settings.launch_at_login,
+            SettingsAction::ToggleLaunchAtLogin,
+        ),
+        (
+            "Paste as plain text",
+            "Strips rich formatting by default (Shift+Return inverts)",
+            ctrl.settings.always_plain_text,
+            SettingsAction::TogglePlainText,
+        ),
+        (
+            "Auto-strip tracking URLs",
+            "Removes utm_*, fbclid, and gclid parameters on copy",
+            ctrl.settings.auto_strip_tracking_url,
+            SettingsAction::ToggleAutoStrip,
+        ),
+        (
+            "Keep panel pinned",
+            "Keeps the shelf open when clicking outside or pasting (⌘P)",
+            ctrl.settings.panel_pinned,
+            SettingsAction::TogglePanelPinned,
+        ),
+    ];
+
+    let mut ry = y;
+    for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            draw_row_divider(ctx, x, ry, w, sf);
+        }
+        draw_switch_row(
+            ctx,
+            CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+            title,
+            Some(sub),
+            on,
+            sf,
+            is_light,
+            hover_pt,
+            action,
+        );
+        ry += ROW_H_SUB;
+    }
+
+    // History limit row with segmented pill picker inside the same grouped card
+    draw_row_divider(ctx, x, ry, w, sf);
+    let lim_row = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB));
+    draw_row_labels(
+        lim_row,
+        "History limit",
+        Some("Maximum unpinned clips kept in local SQLite history"),
+        230.0,
+        sf,
+    );
+    let limits = [250usize, 500, 1000, 2500];
+    let labels = ["250", "500", "1000", "2500"];
+    let sel_lim = limits
+        .iter()
+        .position(|&l| l == ctrl.settings.max_history_clips);
+    let picker_w = 216.0;
+    let picker_r = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - picker_w, ry + (ROW_H_SUB - 26.0) * 0.5),
+        CGSize::new(picker_w, 26.0),
+    );
+    draw_segmented_picker(
+        ctx,
+        picker_r,
+        &labels,
+        sel_lim,
+        sf,
+        is_light,
+        hover_pt,
+        |idx| SettingsAction::SetMaxHistory(limits[idx]),
+    );
+    y += card_h + GROUP_GAP;
+
+    // 3. Maintenance group
+    y = draw_group_caption(ctx, x, y, w, "Maintenance", sf);
+    let maint = CGRect::new(CGPoint::new(x, y), CGSize::new(w, ROW_H_SUB));
+    fill_rounded_rect(ctx, maint, GROUP_R, rgba_tuple(sf.group));
+    draw_row_labels(
+        maint,
+        "Clear unpinned history",
+        Some("Removes unpinned clips not assigned to any Pinboard"),
+        130.0,
+        sf,
+    );
+    let clr_r = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 104.0, y + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(104.0, 28.0),
+    );
+    draw_danger_button(
+        ctx,
+        clr_r,
+        "Clear history",
+        hover_pt.is_some_and(|p| point_in_rect(p, clr_r)),
+        SettingsAction::ClearUnpinnedHistory,
+    );
+    y + ROW_H_SUB + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_appearance_section(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    // 1. 3-column Visual Theme Preview Cards (Oyenza Studio exact grid)
+    y = draw_group_caption(ctx, x, y, w, "Theme", sf);
+    let themes = GlazeTheme::all();
+    let cols = THEME_COLS as f64;
+    let card_w = ((w - (cols - 1.0) * THEME_GAP) / cols).floor();
+    let rows = themes.len().div_ceil(THEME_COLS);
+
+    for (i, &theme) in themes.iter().enumerate() {
+        let col = (i % THEME_COLS) as f64;
+        let row = (i / THEME_COLS) as f64;
+        let card = CGRect::new(
+            CGPoint::new(
+                x + col * (card_w + THEME_GAP),
+                y + row * (THEME_CARD_H + THEME_GAP),
+            ),
+            CGSize::new(card_w, THEME_CARD_H),
+        );
+        let active = ctrl.settings.theme == theme;
+        let hovered = hover_pt.is_some_and(|p| point_in_rect(p, card));
+
+        fill_rounded_rect(
+            ctx,
+            card,
+            GROUP_R,
+            rgba_tuple(if hovered && !active {
+                sf.hover
+            } else {
+                sf.group
+            }),
+        );
+        if active {
+            stroke_rounded_rect(
+                ctx,
+                CGRect::new(
+                    CGPoint::new(card.origin.x + 1.0, card.origin.y + 1.0),
+                    CGSize::new(card.size.width - 2.0, card.size.height - 2.0),
+                ),
+                GROUP_R - 1.0,
+                rgba_tuple(sf.blue),
+                2.0,
+            );
+        } else {
+            stroke_rounded_rect(ctx, card, GROUP_R, rgba_tuple(sf.edge), 1.0);
+        }
+
+        // Miniature desktop + GlazeClip panel preview
+        let screen = CGRect::new(
+            CGPoint::new(card.origin.x + 10.0, card.origin.y + 10.0),
+            CGSize::new(card.size.width - 20.0, THEME_PREVIEW_H),
+        );
+        paint_theme_mini_preview(ctx, theme, screen, sf);
+
+        let tx = card.origin.x + 12.0;
+        let ty = screen.origin.y + screen.size.height + 10.0;
+        let title_w = card.size.width - 24.0 - if active { 22.0 } else { 0.0 };
+        draw_text_styled(
+            theme.display_name(),
+            NSRect::new(NSPoint::new(tx, ty), NSSize::new(title_w, 18.0)),
+            13.0,
+            true,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_primary),
+        );
+
+        // Blue circular checkmark badge when active
+        if active {
+            let dot = CGRect::new(
+                CGPoint::new(card.origin.x + card.size.width - 26.0, ty + 1.0),
+                CGSize::new(16.0, 16.0),
+            );
+            fill_rounded_rect(ctx, dot, 8.0, rgba_tuple(sf.blue));
+            draw_icon(
+                ctx,
+                GlazeIcon::Check,
+                CGRect::new(
+                    CGPoint::new(dot.origin.x + 3.0, dot.origin.y + 3.0),
+                    CGSize::new(10.0, 10.0),
+                ),
+                (1.0, 1.0, 1.0, 1.0),
+            );
+        }
+
+        // Subtitle wrapped neatly inside card
+        draw_wrapped_text(
+            theme.subtitle(),
+            NSRect::new(
+                NSPoint::new(tx, ty + 20.0),
+                NSSize::new(card.size.width - 24.0, 34.0),
+            ),
+            11.0,
+            rgba_ns(sf.text_muted),
+        );
+
+        register_hit(card, SettingsAction::SetTheme(theme));
+    }
+
+    y += rows as f64 * THEME_CARD_H + (rows.saturating_sub(1) as f64) * THEME_GAP + GROUP_GAP;
+
+    // 2. Grouped card: Color mode, Accent dots, Shelf density
+    y = draw_group_caption(ctx, x, y, w, "Colors & Density", sf);
+    let group_h = ROW_H * 3.0;
+    let group = CGRect::new(CGPoint::new(x, y), CGSize::new(w, group_h));
+    fill_rounded_rect(ctx, group, GROUP_R, rgba_tuple(sf.group));
+
+    // Row 1: Color mode (System | Dark | Light)
+    let mut ry = y;
+    let r1 = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H));
+    draw_row_labels(r1, "Color mode", None, 210.0, sf);
+    let modes = [ColorMode::System, ColorMode::Dark, ColorMode::Light];
+    let mode_names = ["System", "Dark", "Light"];
+    let sel_mode = modes.iter().position(|&m| m == ctrl.settings.color_mode);
+    draw_segmented_picker(
+        ctx,
+        CGRect::new(
+            CGPoint::new(x + w - ROW_PAD - 196.0, ry + (ROW_H - 26.0) * 0.5),
+            CGSize::new(196.0, 26.0),
+        ),
+        &mode_names,
+        sel_mode,
+        sf,
+        is_light,
+        hover_pt,
+        |idx| SettingsAction::SetColorMode(modes[idx]),
+    );
+    ry += ROW_H;
+
+    // Row 2: Accent color dots
+    draw_row_divider(ctx, x, ry, w, sf);
+    let r2 = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H));
+    draw_row_labels(r2, "Accent", None, 220.0, sf);
+    let accents = AccentPreset::all();
+    let dot_sz = 20.0;
+    let dot_gap = 8.0;
+    let total_dots_w = accents.len() as f64 * dot_sz + (accents.len() - 1) as f64 * dot_gap;
+    let mut dx = x + w - ROW_PAD - total_dots_w;
+    let dy = ry + (ROW_H - dot_sz) * 0.5;
+    for &preset in accents {
+        let dr = CGRect::new(CGPoint::new(dx, dy), CGSize::new(dot_sz, dot_sz));
+        fill_rounded_rect(ctx, dr, dot_sz * 0.5, rgba_tuple(preset.rgba()));
+        if ctrl.settings.accent == preset {
+            stroke_rounded_rect(
+                ctx,
+                CGRect::new(
+                    CGPoint::new(dx - 2.0, dy - 2.0),
+                    CGSize::new(dot_sz + 4.0, dot_sz + 4.0),
+                ),
+                (dot_sz + 4.0) * 0.5,
+                rgba_tuple(sf.blue),
+                1.8,
+            );
+            fill_rounded_rect(
+                ctx,
+                CGRect::new(CGPoint::new(dx + 7.0, dy + 7.0), CGSize::new(6.0, 6.0)),
+                3.0,
+                (1.0, 1.0, 1.0, 0.96),
+            );
+        }
+        register_hit(dr, SettingsAction::SetAccent(preset));
+        dx += dot_sz + dot_gap;
+    }
+    ry += ROW_H;
+
+    // Row 3: Shelf density (Compact | Comfortable | Spacious)
+    draw_row_divider(ctx, x, ry, w, sf);
+    let r3 = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H));
+    draw_row_labels(r3, "Shelf density", None, 250.0, sf);
+    let densities = [
+        ShelfDensity::Compact,
+        ShelfDensity::Comfortable,
+        ShelfDensity::Spacious,
+    ];
+    let density_names = ["Compact", "Comfortable", "Spacious"];
+    let sel_dens = densities.iter().position(|&d| d == ctrl.settings.density);
+    draw_segmented_picker(
+        ctx,
+        CGRect::new(
+            CGPoint::new(x + w - ROW_PAD - 246.0, ry + (ROW_H - 26.0) * 0.5),
+            CGSize::new(246.0, 26.0),
+        ),
+        &density_names,
+        sel_dens,
+        sf,
+        is_light,
+        hover_pt,
+        |idx| SettingsAction::SetDensity(densities[idx]),
+    );
+
+    y + group_h + 12.0
+}
+
+/// Paints a miniature desktop wallpaper (`#3B4A7A`) and GlazeClip panel preview inside `screen`.
+fn paint_theme_mini_preview(
+    ctx: &CGContext,
+    theme: GlazeTheme,
+    screen: CGRect,
+    sf: &SettingsSurfaces,
+) {
+    CGContext::save_g_state(Some(ctx));
+    let clip = rounded_rect_path(screen, 7.0);
+    CGContext::add_path(Some(ctx), Some(&clip));
+    CGContext::clip(Some(ctx));
+
+    // Wallpaper sky + lower horizon band (Oyenza signature `#3B4A7A` + `#56679C`)
+    fill_rect(ctx, screen, rgba_tuple(sf.wallpaper));
+    fill_rect(
+        ctx,
+        CGRect::new(
+            CGPoint::new(screen.origin.x, screen.origin.y + screen.size.height * 0.52),
+            CGSize::new(screen.size.width, screen.size.height * 0.48),
+        ),
+        (
+            0x56 as f64 / 255.0,
+            0x67 as f64 / 255.0,
+            0x9C as f64 / 255.0,
+            1.0,
+        ),
+    );
+
+    // Subtle macOS menu bar strip at top of mini screen
+    fill_rect(
+        ctx,
+        CGRect::new(
+            CGPoint::new(screen.origin.x, screen.origin.y),
+            CGSize::new(screen.size.width, 7.0),
+        ),
+        (0.0, 0.0, 0.0, 0.25),
+    );
+
+    let (panel_rect, panel_r, panel_bg, panel_border, card_bg) = match theme {
+        GlazeTheme::LiquidGlaze => (
+            // Flush to bottom edge, rounded top corners only (oversized bottom clipped by screen)
+            CGRect::new(
+                CGPoint::new(screen.origin.x, screen.origin.y + screen.size.height - 28.0),
+                CGSize::new(screen.size.width, 36.0),
+            ),
+            7.0,
+            (0.95, 0.97, 1.0, 0.30),
+            (1.0, 1.0, 1.0, 0.46),
+            (1.0, 1.0, 1.0, 0.34),
+        ),
+        GlazeTheme::Pill => {
+            // Soft drop shadow beneath floating pill
+            let pr = CGRect::new(
+                CGPoint::new(
+                    screen.origin.x + 8.0,
+                    screen.origin.y + screen.size.height - 32.0,
+                ),
+                CGSize::new(screen.size.width - 16.0, 26.0),
+            );
+            fill_rounded_rect(
+                ctx,
+                CGRect::new(CGPoint::new(pr.origin.x, pr.origin.y + 2.0), pr.size),
+                8.0,
+                (0.0, 0.0, 0.0, 0.32),
+            );
+            (
+                pr,
+                8.0,
+                (0.11, 0.12, 0.16, 0.86),
+                (1.0, 1.0, 1.0, 0.34),
+                (1.0, 1.0, 1.0, 0.16),
+            )
+        }
+        GlazeTheme::ObsidianCeramic => (
+            CGRect::new(
+                CGPoint::new(screen.origin.x, screen.origin.y + screen.size.height - 28.0),
+                CGSize::new(screen.size.width, 36.0),
+            ),
+            7.0,
+            (0.06, 0.07, 0.08, 0.96),
+            (1.0, 1.0, 1.0, 0.18),
+            (0.14, 0.15, 0.18, 1.0),
+        ),
+        GlazeTheme::AlabasterStudio => (
+            CGRect::new(
+                CGPoint::new(screen.origin.x, screen.origin.y + screen.size.height - 28.0),
+                CGSize::new(screen.size.width, 36.0),
+            ),
+            7.0,
+            (0.97, 0.96, 0.94, 0.98),
+            (0.12, 0.10, 0.09, 0.18),
+            (1.0, 1.0, 1.0, 1.0),
+        ),
+        GlazeTheme::TokyoDusk => (
+            CGRect::new(
+                CGPoint::new(screen.origin.x, screen.origin.y + screen.size.height - 28.0),
+                CGSize::new(screen.size.width, 36.0),
+            ),
+            7.0,
+            (0.11, 0.12, 0.22, 0.88),
+            (0.65, 0.71, 0.99, 0.36),
+            (0.20, 0.23, 0.38, 0.90),
+        ),
+    };
+
+    fill_rounded_rect(ctx, panel_rect, panel_r, panel_bg);
+    stroke_rounded_rect(ctx, panel_rect, panel_r, panel_border, 1.0);
+
+    // 3 miniature clipboard cards inside the mini panel
+    let card_gap = 4.0;
+    let inner_x = panel_rect.origin.x + 6.0;
+    let inner_w = panel_rect.size.width - 12.0;
+    let mini_cw = (inner_w - card_gap * 2.0) / 3.0;
+    let mini_ch = if theme == GlazeTheme::Pill {
+        15.0
+    } else {
+        17.0
+    };
+    let mini_y = panel_rect.origin.y + 6.0;
+    for i in 0..3 {
+        let cr = CGRect::new(
+            CGPoint::new(inner_x + i as f64 * (mini_cw + card_gap), mini_y),
+            CGSize::new(mini_cw, mini_ch),
+        );
+        fill_rounded_rect(ctx, cr, 3.0, card_bg);
+        if i == 0 {
+            stroke_rounded_rect(ctx, cr, 3.0, rgba_tuple(sf.blue), 1.0);
+        }
+    }
+
+    CGContext::restore_g_state(Some(ctx));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_panel_dock_section(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    y = draw_group_caption(ctx, x, y, w, "Screen Edge", sf);
+    let card_h = 176.0;
+    let card = CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h));
+    fill_rounded_rect(ctx, card, GROUP_R, rgba_tuple(sf.group));
+
+    // Interactive 4-edge monitor diagram on left
+    let mon = CGRect::new(CGPoint::new(x + 16.0, y + 16.0), CGSize::new(250.0, 144.0));
+    fill_rounded_rect(ctx, mon, 10.0, rgba_tuple(sf.wallpaper));
+    stroke_rounded_rect(ctx, mon, 10.0, rgba_tuple(sf.edge), 1.0);
+
+    let is_pill = matches!(ctrl.settings.theme, GlazeTheme::Pill)
+        || matches!(ctrl.settings.frame_mode, PanelFrameMode::FloatingDeck);
+    let pad = if is_pill { 8.0 } else { 0.0 };
+    let edge_rects: [(PanelEdge, CGRect); 4] = [
+        (
+            PanelEdge::Top,
+            CGRect::new(
+                CGPoint::new(mon.origin.x + 36.0, mon.origin.y + pad),
+                CGSize::new(mon.size.width - 72.0, 22.0),
+            ),
+        ),
+        (
+            PanelEdge::Bottom,
+            CGRect::new(
+                CGPoint::new(
+                    mon.origin.x + 36.0,
+                    mon.origin.y + mon.size.height - 22.0 - pad,
+                ),
+                CGSize::new(mon.size.width - 72.0, 22.0),
+            ),
+        ),
+        (
+            PanelEdge::Left,
+            CGRect::new(
+                CGPoint::new(mon.origin.x + pad, mon.origin.y + 28.0),
+                CGSize::new(26.0, mon.size.height - 56.0),
+            ),
+        ),
+        (
+            PanelEdge::Right,
+            CGRect::new(
+                CGPoint::new(
+                    mon.origin.x + mon.size.width - 26.0 - pad,
+                    mon.origin.y + 28.0,
+                ),
+                CGSize::new(26.0, mon.size.height - 56.0),
+            ),
+        ),
+    ];
+    for (edge, r) in edge_rects {
+        let sel = ctrl.settings.panel_edge == edge;
+        let fill = if sel {
+            rgba_tuple(sf.blue)
+        } else {
+            (1.0, 1.0, 1.0, 0.22)
+        };
+        fill_rounded_rect(ctx, r, 6.0, fill);
+        register_hit(r, SettingsAction::SetEdge(edge));
+    }
+
+    // Right side of diagram: 4 clean selectable edge rows
+    let rx = mon.origin.x + mon.size.width + 20.0;
+    let rw = (x + w - ROW_PAD - rx).max(140.0);
+    let mut ey = y + 18.0;
+    for &edge in PanelEdge::all() {
+        let er = CGRect::new(CGPoint::new(rx, ey), CGSize::new(rw, 30.0));
+        let sel = ctrl.settings.panel_edge == edge;
+        let hov = hover_pt.is_some_and(|p| point_in_rect(p, er));
+        if sel {
+            fill_rounded_rect(ctx, er, 7.0, rgba_tuple(sf.blue));
+        } else if hov {
+            fill_rounded_rect(ctx, er, 7.0, rgba_tuple(sf.hover));
+        } else {
+            fill_rounded_rect(
+                ctx,
+                er,
+                7.0,
+                if is_light {
+                    (0.0, 0.0, 0.0, 0.05)
+                } else {
+                    (1.0, 1.0, 1.0, 0.06)
+                },
+            );
+        }
+        draw_text_styled(
+            &format!("Dock {}", edge.display_name()),
+            NSRect::new(
+                NSPoint::new(er.origin.x + 12.0, er.origin.y + 7.0),
+                NSSize::new(er.size.width - 24.0, 16.0),
+            ),
+            12.5,
+            sel,
+            false,
+            NSTextAlignment::Left,
+            if sel {
+                NSColor::whiteColor()
+            } else {
+                rgba_ns(sf.text_primary)
+            },
+        );
+        register_hit(er, SettingsAction::SetEdge(edge));
+        ey += 36.0;
+    }
+
+    y += card_h + GROUP_GAP;
+
+    // Frame style, density, and pinned switch grouped card
+    y = draw_group_caption(ctx, x, y, w, "Dock Geometry & Pinning", sf);
+    let gh = ROW_H + ROW_H + ROW_H_SUB;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, gh)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+
+    let mut ry = y;
+    let r1 = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H));
+    draw_row_labels(r1, "Frame mode", None, 240.0, sf);
+    let frames = [PanelFrameMode::FlushDocked, PanelFrameMode::FloatingDeck];
+    let frame_names = ["Flush Docked", "Floating Deck"];
+    let sel_frame = frames.iter().position(|&f| f == ctrl.settings.frame_mode);
+    draw_segmented_picker(
+        ctx,
+        CGRect::new(
+            CGPoint::new(x + w - ROW_PAD - 224.0, ry + (ROW_H - 26.0) * 0.5),
+            CGSize::new(224.0, 26.0),
+        ),
+        &frame_names,
+        sel_frame,
+        sf,
+        is_light,
+        hover_pt,
+        |idx| SettingsAction::SetFrameMode(frames[idx]),
+    );
+    ry += ROW_H;
+
+    draw_row_divider(ctx, x, ry, w, sf);
+    let r2 = CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H));
+    draw_row_labels(r2, "Shelf density", None, 250.0, sf);
+    let densities = [
+        ShelfDensity::Compact,
+        ShelfDensity::Comfortable,
+        ShelfDensity::Spacious,
+    ];
+    let density_names = ["Compact", "Comfortable", "Spacious"];
+    let sel_dens = densities.iter().position(|&d| d == ctrl.settings.density);
+    draw_segmented_picker(
+        ctx,
+        CGRect::new(
+            CGPoint::new(x + w - ROW_PAD - 246.0, ry + (ROW_H - 26.0) * 0.5),
+            CGSize::new(246.0, 26.0),
+        ),
+        &density_names,
+        sel_dens,
+        sf,
+        is_light,
+        hover_pt,
+        |idx| SettingsAction::SetDensity(densities[idx]),
+    );
+    ry += ROW_H;
+
+    draw_row_divider(ctx, x, ry, w, sf);
+    draw_switch_row(
+        ctx,
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "Keep panel pinned (⌘P)",
+        Some("Stay open when clicking outside or pasting a clip"),
+        ctrl.settings.panel_pinned,
+        sf,
+        is_light,
+        hover_pt,
+        SettingsAction::TogglePanelPinned,
+    );
+
+    y + gh + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pinboards_section(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    _is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    let add_r = CGRect::new(CGPoint::new(x, y), CGSize::new(142.0, 30.0));
+    draw_accent_button(
+        ctx,
+        add_r,
+        "New Pinboard",
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, add_r)),
+        SettingsAction::CreatePinboard,
+    );
+    y += 44.0;
+
+    y = draw_group_caption(ctx, x, y, w, "Collections", sf);
+    if ctrl.collections.is_empty() {
+        let empty_card = CGRect::new(CGPoint::new(x, y), CGSize::new(w, 60.0));
+        fill_rounded_rect(ctx, empty_card, GROUP_R, rgba_tuple(sf.group));
+        draw_text_styled(
+            "No Pinboards yet. Create one to organize snippets and screenshots.",
+            NSRect::new(
+                NSPoint::new(x + ROW_PAD, y + 21.0),
+                NSSize::new(w - ROW_PAD * 2.0, 18.0),
+            ),
+            12.5,
+            false,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_muted),
+        );
+        return y + 72.0;
+    }
+
+    let count = ctrl.collections.len();
+    let card_h = count as f64 * ROW_H;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+
+    let mut ry = y;
+    for (i, col) in ctrl.collections.iter().enumerate() {
+        if i > 0 {
+            draw_row_divider(ctx, x, ry, w, sf);
+        }
+        let dot = parse_hex_color(col.collection.color_hex.as_deref().unwrap_or("#0A84FF"));
+        fill_rounded_rect(
+            ctx,
+            CGRect::new(
+                CGPoint::new(x + ROW_PAD, ry + (ROW_H - 10.0) * 0.5),
+                CGSize::new(10.0, 10.0),
+            ),
+            5.0,
+            dot,
+        );
+        draw_text_styled(
+            &col.collection.name,
+            NSRect::new(
+                NSPoint::new(x + ROW_PAD + 20.0, ry + 12.0),
+                NSSize::new(w - 130.0, 18.0),
+            ),
+            13.0,
+            false,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_primary),
+        );
+        let del_r = CGRect::new(
+            CGPoint::new(x + w - ROW_PAD - 68.0, ry + (ROW_H - 26.0) * 0.5),
+            CGSize::new(68.0, 26.0),
+        );
+        draw_danger_button(
+            ctx,
+            del_r,
+            "Delete",
+            hover_pt.is_some_and(|p| point_in_rect(p, del_r)),
+            SettingsAction::DeletePinboard(col.collection.id.clone()),
+        );
+        ry += ROW_H;
+    }
+
+    y + card_h + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_privacy_vault_section(
+    ctx: &CGContext,
+    ctrl: &crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    _is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    let locked = ctrl.vault_session.is_locked();
+    y = draw_group_caption(ctx, x, y, w, "Encrypted Vault", sf);
+    let hero = CGRect::new(CGPoint::new(x, y), CGSize::new(w, 68.0));
+    fill_rounded_rect(ctx, hero, GROUP_R, rgba_tuple(sf.group));
+
+    let badge = CGRect::new(CGPoint::new(x + ROW_PAD, y + 16.0), CGSize::new(36.0, 36.0));
+    let badge_color = if locked {
+        (0.19, 0.82, 0.35, 1.0)
+    } else {
+        rgba_tuple(sf.blue)
+    };
+    fill_rounded_rect(ctx, badge, 9.0, badge_color);
+    draw_icon(
+        ctx,
+        if locked {
+            GlazeIcon::Lock
+        } else {
+            GlazeIcon::Unlock
+        },
+        CGRect::new(
+            CGPoint::new(badge.origin.x + 8.0, badge.origin.y + 8.0),
+            CGSize::new(20.0, 20.0),
+        ),
+        (1.0, 1.0, 1.0, 1.0),
+    );
+
+    draw_text_styled(
+        if locked {
+            "Vault is Locked"
+        } else {
+            "Vault is Unlocked"
+        },
+        NSRect::new(
+            NSPoint::new(x + 62.0, y + 16.0),
+            NSSize::new(w - 200.0, 18.0),
+        ),
+        14.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        "Argon2id key derivation · XChaCha20-Poly1305 item encryption",
+        NSRect::new(
+            NSPoint::new(x + 62.0, y + 36.0),
+            NSSize::new(w - 200.0, 16.0),
+        ),
+        11.5,
+        false,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+
+    let lock_btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 106.0, y + 20.0),
+        CGSize::new(106.0, 28.0),
+    );
+    draw_accent_button(
+        ctx,
+        lock_btn,
+        "Lock Vault",
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, lock_btn)),
+        SettingsAction::LockVault,
+    );
+    y += 68.0 + GROUP_GAP;
+
+    // Security policy card
+    y = draw_group_caption(ctx, x, y, w, "Secret Guard & Auto-Lock", sf);
+    let card_h = ROW_H * 2.0 + ROW_H_SUB;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+
+    let mut ry = y;
+    draw_info_row(
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H)),
+        "Vault idle auto-lock",
+        &format!("{} seconds", ctrl.settings.vault_idle_secs),
+        sf,
+    );
+    ry += ROW_H;
+    draw_row_divider(ctx, x, ry, w, sf);
+    draw_info_row(
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H)),
+        "Secret clipboard auto-clear",
+        &format!("{} seconds", ctrl.settings.vault_clear_secs),
+        sf,
+    );
+    ry += ROW_H;
+    draw_row_divider(ctx, x, ry, w, sf);
+    draw_row_labels(
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "RAM-only Secret Guard",
+        Some("API keys, JWTs, and private keys stay in zeroized memory and never touch history.db"),
+        20.0,
+        sf,
+    );
+
+    y + card_h + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sync_updates_section(
+    ctx: &CGContext,
+    ctrl: &mut crate::controller::AppController,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+    _is_light: bool,
+    hover_pt: Option<NSPoint>,
+) -> CGFloat {
+    let offer = ctrl.ensure_pairing_offer(54321);
+    let pairing_code = offer.compact_code.clone();
+    let pin = offer.pin.clone();
+
+    y = draw_group_caption(ctx, x, y, w, "LAN Peer Pairing (Noise XX E2E)", sf);
+    let pair_h = 152.0;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, pair_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+
+    // Deterministic QR matrix on white card
+    let qr_origin = CGPoint::new(x + 16.0, y + 16.0);
+    let cell = 6.5;
+    let grid = 15usize;
+    let qr_size = cell * grid as f64 + 16.0;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(qr_origin, CGSize::new(qr_size, qr_size)),
+        9.0,
+        (1.0, 1.0, 1.0, 1.0),
+    );
+    let bytes = pairing_code.as_bytes();
+    for row in 0..grid {
+        for col in 0..grid {
+            let finder = (row < 4 && col < 4)
+                || (row < 4 && col >= grid - 4)
+                || (row >= grid - 4 && col < 4);
+            let idx = (row * grid + col) % bytes.len().max(1);
+            let bit = (bytes[idx] as usize)
+                .wrapping_mul(31)
+                .wrapping_add(row * 7 + col * 13)
+                .is_multiple_of(3);
+            if finder || bit {
+                fill_rect(
+                    ctx,
+                    CGRect::new(
+                        CGPoint::new(
+                            qr_origin.x + 8.0 + col as f64 * cell,
+                            qr_origin.y + 8.0 + row as f64 * cell,
+                        ),
+                        CGSize::new(cell - 0.5, cell - 0.5),
+                    ),
+                    (0.08, 0.09, 0.12, 1.0),
+                );
+            }
+        }
+    }
+
+    let tx = qr_origin.x + qr_size + 18.0;
+    let tw = (x + w - ROW_PAD - tx).max(160.0);
+    draw_text_styled(
+        "Pair another Mac or Windows device",
+        NSRect::new(NSPoint::new(tx, y + 20.0), NSSize::new(tw, 19.0)),
+        14.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        "IP:Port#PIN",
+        NSRect::new(NSPoint::new(tx, y + 48.0), NSSize::new(tw, 15.0)),
+        11.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+    draw_text_styled(
+        &pairing_code,
+        NSRect::new(NSPoint::new(tx, y + 66.0), NSSize::new(tw, 18.0)),
+        13.0,
+        true,
+        true,
+        NSTextAlignment::Left,
+        rgba_ns(sf.blue),
+    );
+    draw_text_styled(
+        &format!("6-digit verification PIN: {pin}"),
+        NSRect::new(NSPoint::new(tx, y + 92.0), NSSize::new(tw, 16.0)),
+        12.0,
+        false,
+        true,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_secondary),
+    );
+    draw_wrapped_text(
+        "Zero cloud servers: deltas sync directly over encrypted LAN sessions.",
+        NSRect::new(NSPoint::new(tx, y + 114.0), NSSize::new(tw, 28.0)),
+        11.0,
+        rgba_ns(sf.text_muted),
+    );
+    y += pair_h + GROUP_GAP;
+
+    // Software Updates card
+    y = draw_group_caption(ctx, x, y, w, "Updates", sf);
+    let upd = CGRect::new(CGPoint::new(x, y), CGSize::new(w, ROW_H_SUB));
+    fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
+    draw_row_labels(
+        upd,
+        "GlazeClip v0.3.0",
+        Some("Ed25519 signed release verification"),
+        124.0,
+        sf,
+    );
+    let btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 96.0, y + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(96.0, 28.0),
+    );
+    draw_accent_button(
+        ctx,
+        btn,
+        "Check now",
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, btn)),
+        SettingsAction::CheckUpdates,
+    );
+
+    y + ROW_H_SUB + 12.0
+}
+
+fn paint_about_section(
+    ctx: &CGContext,
+    x: CGFloat,
+    mut y: CGFloat,
+    w: CGFloat,
+    sf: &SettingsSurfaces,
+) -> CGFloat {
+    let hero = CGRect::new(CGPoint::new(x, y), CGSize::new(w, 94.0));
+    fill_rounded_rect(ctx, hero, GROUP_R, rgba_tuple(sf.group));
+    draw_brand_icon(
+        ctx,
+        CGRect::new(CGPoint::new(x + 18.0, y + 19.0), CGSize::new(56.0, 56.0)),
+    );
+    draw_text_styled(
+        "GlazeClip",
+        NSRect::new(
+            NSPoint::new(x + 88.0, y + 20.0),
+            NSSize::new(w - 108.0, 22.0),
+        ),
+        17.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        "Version 0.3.0 · Oyenza Craft × PastePal Flow",
+        NSRect::new(
+            NSPoint::new(x + 88.0, y + 43.0),
+            NSSize::new(w - 108.0, 16.0),
+        ),
+        12.0,
+        false,
+        true,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_secondary),
+    );
+    draw_text_styled(
+        "Native Liquid Glass clipboard manager and encrypted secret vault.",
+        NSRect::new(
+            NSPoint::new(x + 88.0, y + 62.0),
+            NSSize::new(w - 108.0, 16.0),
+        ),
+        11.5,
+        false,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+    y += 94.0 + GROUP_GAP;
+
+    y = draw_group_caption(ctx, x, y, w, "Technical Details", sf);
+    let rows = [
+        ("UI Engine", "Native AppKit + Core Graphics + Liquid Glass"),
+        ("Search & Storage", "SQLite FTS5 + Content-addressed Blobs"),
+        ("Vault Crypto", "Argon2id + XChaCha20-Poly1305"),
+        ("LAN Sync", "Noise XX End-to-End Encrypted TCP"),
+        ("License", "MIT License"),
+    ];
+    let card_h = rows.len() as f64 * ROW_H;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+    let mut ry = y;
+    for (i, (k, v)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            draw_row_divider(ctx, x, ry, w, sf);
+        }
+        draw_info_row(
+            CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H)),
+            k,
+            v,
+            sf,
+        );
+        ry += ROW_H;
+    }
+
+    y + card_h + 12.0
+}
+
+// -----------------------------------------------------------------------------
+// Oyenza-grade reusable controls (grouped rows, capsule switches, segmented pickers)
+// -----------------------------------------------------------------------------
+
+fn draw_group_caption(
+    ctx: &CGContext,
+    x: CGFloat,
+    y: CGFloat,
+    w: CGFloat,
+    caption: &str,
+    sf: &SettingsSurfaces,
+) -> CGFloat {
+    let _ = ctx;
+    draw_text_styled(
+        caption,
+        NSRect::new(
+            NSPoint::new(x + 2.0, y),
+            NSSize::new(w - 4.0, GROUP_TITLE_H - 4.0),
+        ),
+        11.5,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+    y + GROUP_TITLE_H
+}
+
+fn draw_row_divider(ctx: &CGContext, x: CGFloat, y: CGFloat, w: CGFloat, sf: &SettingsSurfaces) {
+    fill_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x + ROW_PAD, y), CGSize::new(w - ROW_PAD, 1.0)),
+        rgba_tuple(sf.rule),
+    );
+}
+
+fn draw_row_labels(
+    row: CGRect,
+    title: &str,
+    subtitle: Option<&str>,
+    right_reserve: CGFloat,
+    sf: &SettingsSurfaces,
+) {
+    let tw = (row.size.width - ROW_PAD * 2.0 - right_reserve).max(80.0);
+    if let Some(sub) = subtitle {
+        let cy = row.origin.y + row.size.height * 0.5;
+        draw_text_styled(
+            title,
+            NSRect::new(
+                NSPoint::new(row.origin.x + ROW_PAD, cy - 17.5),
+                NSSize::new(tw, 18.0),
+            ),
+            13.0,
+            true,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_primary),
+        );
+        draw_text_styled(
+            sub,
+            NSRect::new(
+                NSPoint::new(row.origin.x + ROW_PAD, cy + 2.0),
+                NSSize::new(tw, 16.0),
+            ),
+            11.5,
+            false,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_muted),
+        );
+    } else {
+        draw_text_styled(
+            title,
+            NSRect::new(
+                NSPoint::new(
+                    row.origin.x + ROW_PAD,
+                    row.origin.y + (row.size.height - 17.0) * 0.5,
+                ),
+                NSSize::new(tw, 18.0),
+            ),
+            13.0,
+            false,
+            false,
+            NSTextAlignment::Left,
+            rgba_ns(sf.text_primary),
+        );
+    }
+}
+
+fn draw_info_row(row: CGRect, label: &str, value: &str, sf: &SettingsSurfaces) {
+    let cy = row.origin.y + (row.size.height - 17.0) * 0.5;
+    draw_text_styled(
+        label,
+        NSRect::new(
+            NSPoint::new(row.origin.x + ROW_PAD, cy),
+            NSSize::new(190.0, 18.0),
+        ),
+        13.0,
+        false,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        value,
+        NSRect::new(
+            NSPoint::new(row.origin.x + 210.0, cy),
+            NSSize::new(row.size.width - 210.0 - ROW_PAD, 18.0),
+        ),
+        12.5,
+        false,
+        true,
+        NSTextAlignment::Right,
+        rgba_ns(sf.text_muted),
+    );
+}
+
+/// Draws a full clickable row with an Apple-style blue capsule switch (`36×20`, white `16×16` knob).
+#[allow(clippy::too_many_arguments)]
+fn draw_switch_row(
+    ctx: &CGContext,
+    row: CGRect,
+    title: &str,
+    subtitle: Option<&str>,
+    on: bool,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+    action: SettingsAction,
+) {
+    if hover_pt.is_some_and(|p| point_in_rect(p, row)) {
+        let wash = if is_light {
+            (0.0, 0.0, 0.0, 0.03)
+        } else {
+            (1.0, 1.0, 1.0, 0.04)
+        };
+        fill_rect(ctx, row, wash);
+    }
+
+    draw_row_labels(row, title, subtitle, SWITCH_W + 16.0, sf);
+
+    let sw = CGRect::new(
+        CGPoint::new(
+            row.origin.x + row.size.width - ROW_PAD - SWITCH_W,
+            row.origin.y + (row.size.height - SWITCH_H) * 0.5,
+        ),
+        CGSize::new(SWITCH_W, SWITCH_H),
+    );
+    let track = if on {
+        rgba_tuple(sf.blue)
+    } else if is_light {
+        (0.0, 0.0, 0.0, 0.16)
+    } else {
+        (1.0, 1.0, 1.0, 0.18)
+    };
+    fill_rounded_rect(ctx, sw, SWITCH_H * 0.5, track);
+
+    let inset = (SWITCH_H - SWITCH_KNOB) * 0.5;
+    let knob_x = if on {
+        sw.origin.x + sw.size.width - inset - SWITCH_KNOB
+    } else {
+        sw.origin.x + inset
+    };
+    let knob = CGRect::new(
+        CGPoint::new(knob_x, sw.origin.y + inset),
+        CGSize::new(SWITCH_KNOB, SWITCH_KNOB),
+    );
+    fill_rounded_rect(ctx, knob, SWITCH_KNOB * 0.5, (1.0, 1.0, 1.0, 1.0));
+
+    register_hit(row, action);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_picker(
+    ctx: &CGContext,
+    rect: CGRect,
+    labels: &[&str],
+    selected: Option<usize>,
+    sf: &SettingsSurfaces,
+    is_light: bool,
+    hover_pt: Option<NSPoint>,
+    make_action: impl Fn(usize) -> SettingsAction,
+) {
+    if labels.is_empty() {
+        return;
+    }
+    let track_bg = if is_light {
+        (0.0, 0.0, 0.0, 0.06)
+    } else {
+        (1.0, 1.0, 1.0, 0.08)
+    };
+    fill_rounded_rect(ctx, rect, rect.size.height * 0.5, track_bg);
+
+    let inset = 2.0;
+    let seg_w = (rect.size.width - inset * 2.0) / labels.len() as f64;
+    let seg_h = rect.size.height - inset * 2.0;
+    for (i, label) in labels.iter().enumerate() {
+        let cell = CGRect::new(
+            CGPoint::new(
+                rect.origin.x + inset + i as f64 * seg_w,
+                rect.origin.y + inset,
+            ),
+            CGSize::new(seg_w, seg_h),
+        );
+        let active = selected == Some(i);
+        let hovered = hover_pt.is_some_and(|p| point_in_rect(p, cell));
+        if active {
+            let pill_bg = if is_light {
+                (1.0, 1.0, 1.0, 0.96)
+            } else {
+                (1.0, 1.0, 1.0, 0.18)
+            };
+            fill_rounded_rect(ctx, cell, seg_h * 0.5, pill_bg);
+        } else if hovered {
+            let hov = if is_light {
+                (0.0, 0.0, 0.0, 0.04)
+            } else {
+                (1.0, 1.0, 1.0, 0.06)
+            };
+            fill_rounded_rect(ctx, cell, seg_h * 0.5, hov);
+        }
+        draw_text_styled(
+            label,
+            NSRect::new(
+                NSPoint::new(cell.origin.x + 2.0, cell.origin.y + (seg_h - 14.0) * 0.5),
+                NSSize::new(cell.size.width - 4.0, 15.0),
+            ),
+            11.5,
+            active,
+            true,
+            NSTextAlignment::Center,
+            if active {
+                rgba_ns(sf.text_primary)
+            } else {
+                rgba_ns(sf.text_secondary)
+            },
+        );
+        register_hit(cell, make_action(i));
+    }
+}
+
+fn draw_accent_button(
+    ctx: &CGContext,
+    rect: CGRect,
+    label: &str,
+    sf: &SettingsSurfaces,
+    hovered: bool,
+    action: SettingsAction,
+) {
+    let mut c = rgba_tuple(sf.blue);
+    if hovered {
+        c.0 = (c.0 + 0.06).min(1.0);
+        c.1 = (c.1 + 0.06).min(1.0);
+        c.2 = (c.2 + 0.06).min(1.0);
+    }
+    fill_rounded_rect(ctx, rect, rect.size.height * 0.5, c);
+    draw_text_styled(
+        label,
+        NSRect::new(
+            NSPoint::new(
+                rect.origin.x + 8.0,
+                rect.origin.y + (rect.size.height - 15.0) * 0.5,
+            ),
+            NSSize::new(rect.size.width - 16.0, 16.0),
+        ),
+        12.0,
+        true,
+        false,
+        NSTextAlignment::Center,
+        NSColor::whiteColor(),
+    );
+    register_hit(rect, action);
+}
+
+fn draw_danger_button(
+    ctx: &CGContext,
+    rect: CGRect,
+    label: &str,
+    hovered: bool,
+    action: SettingsAction,
+) {
+    let bg_a = if hovered { 0.24 } else { 0.15 };
+    fill_rounded_rect(ctx, rect, rect.size.height * 0.5, (0.94, 0.27, 0.27, bg_a));
+    draw_text_styled(
+        label,
+        NSRect::new(
+            NSPoint::new(
+                rect.origin.x + 6.0,
+                rect.origin.y + (rect.size.height - 15.0) * 0.5,
+            ),
+            NSSize::new(rect.size.width - 12.0, 16.0),
+        ),
+        12.0,
+        true,
+        false,
+        NSTextAlignment::Center,
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.30, 0.30, 1.0),
+    );
+    register_hit(rect, action);
+}
+
+// -----------------------------------------------------------------------------
+// Low-level drawing helpers
+// -----------------------------------------------------------------------------
+
 fn register_hit(rect: CGRect, action: SettingsAction) {
     HIT_TARGETS.with(|t| t.borrow_mut().push(HitTarget { rect, action }));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_toggle_row(
-    ctx: &CGContext,
-    x: f64,
-    y: f64,
-    w: f64,
-    title: &str,
-    subtitle: &str,
-    on: bool,
-    palette: &ThemePalette,
-    action: SettingsAction,
-) {
-    let row = CGRect::new(CGPoint::new(x, y), CGSize::new(w, 50.0));
-    let card_bg = palette.card_bg.to_f32_array();
-    let accent = palette.accent.to_f32_array();
-    fill_rounded_rect(
-        ctx,
-        row,
-        10.0,
-        (
-            f64::from(card_bg[0]),
-            f64::from(card_bg[1]),
-            f64::from(card_bg[2]),
-            1.0,
-        ),
-    );
-    draw_text(
-        title,
-        NSRect::new(NSPoint::new(x + 14.0, y + 8.0), NSSize::new(w - 80.0, 18.0)),
-        13.0,
-        true,
-        rgba_to_nscolor(palette.text_primary.to_f32_array()),
-    );
-    draw_text(
-        subtitle,
-        NSRect::new(
-            NSPoint::new(x + 14.0, y + 27.0),
-            NSSize::new(w - 80.0, 16.0),
-        ),
-        11.0,
-        false,
-        rgba_to_nscolor(palette.text_muted.to_f32_array()),
-    );
-
-    // Toggle pill
-    let sw = CGRect::new(
-        CGPoint::new(x + w - 54.0, y + 13.0),
-        CGSize::new(40.0, 24.0),
-    );
-    fill_rounded_rect(
-        ctx,
-        sw,
-        12.0,
-        if on {
-            (
-                f64::from(accent[0]),
-                f64::from(accent[1]),
-                f64::from(accent[2]),
-                1.0,
-            )
-        } else {
-            (0.45, 0.48, 0.55, 0.45)
-        },
-    );
-    let knob_x = if on {
-        sw.origin.x + 18.0
-    } else {
-        sw.origin.x + 2.0
-    };
-    fill_rounded_rect(
-        ctx,
-        CGRect::new(
-            CGPoint::new(knob_x, sw.origin.y + 2.0),
-            CGSize::new(20.0, 20.0),
-        ),
-        10.0,
-        (1.0, 1.0, 1.0, 1.0),
-    );
-    register_hit(row, action);
+fn point_in_rect(pt: NSPoint, rect: CGRect) -> bool {
+    pt.x >= rect.origin.x
+        && pt.x <= rect.origin.x + rect.size.width
+        && pt.y >= rect.origin.y
+        && pt.y <= rect.origin.y + rect.size.height
 }
 
-fn draw_pill_button(
-    ctx: &CGContext,
-    rect: CGRect,
-    label: &str,
-    active: bool,
-    palette: &ThemePalette,
-    action: SettingsAction,
-) {
-    let accent = palette.accent.to_f32_array();
-    let pill = palette.chrome_pill_bg.to_f32_array();
-    let border = palette.panel_border.to_f32_array();
-    fill_rounded_rect(
-        ctx,
-        rect,
-        8.0,
-        if active {
-            (
-                f64::from(accent[0]),
-                f64::from(accent[1]),
-                f64::from(accent[2]),
-                0.24,
-            )
-        } else {
-            (
-                f64::from(pill[0]),
-                f64::from(pill[1]),
-                f64::from(pill[2]),
-                f64::from(pill[3]).max(0.14),
-            )
-        },
-    );
-    stroke_rounded_rect(
-        ctx,
-        rect,
-        8.0,
-        if active {
-            (
-                f64::from(accent[0]),
-                f64::from(accent[1]),
-                f64::from(accent[2]),
-                0.9,
-            )
-        } else {
-            (
-                f64::from(border[0]),
-                f64::from(border[1]),
-                f64::from(border[2]),
-                0.5,
-            )
-        },
-        1.0,
-    );
-    draw_text(
-        label,
-        NSRect::new(
-            NSPoint::new(
-                rect.origin.x + 12.0,
-                rect.origin.y + (rect.size.height - 16.0) * 0.5,
-            ),
-            NSSize::new(rect.size.width - 20.0, 18.0),
-        ),
-        12.5,
-        active,
-        rgba_to_nscolor(palette.text_primary.to_f32_array()),
-    );
-    register_hit(rect, action);
+fn rgba_tuple(c: Rgba) -> (f64, f64, f64, f64) {
+    let a = c.to_f32_array();
+    (
+        f64::from(a[0]),
+        f64::from(a[1]),
+        f64::from(a[2]),
+        f64::from(a[3]),
+    )
+}
+
+fn rgba_ns(c: Rgba) -> Retained<NSColor> {
+    let a = c.to_f32_array();
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(a[0]),
+        f64::from(a[1]),
+        f64::from(a[2]),
+        f64::from(a[3]),
+    )
 }
 
 fn parse_hex_color(hex: &str) -> (f64, f64, f64, f64) {
@@ -1252,28 +2146,53 @@ fn parse_hex_color(hex: &str) -> (f64, f64, f64, f64) {
             );
         }
     }
-    (0.02, 0.71, 0.83, 1.0)
+    (0.04, 0.52, 1.0, 1.0)
 }
 
-fn rgba_to_nscolor(rgba: [f32; 4]) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(
-        f64::from(rgba[0]),
-        f64::from(rgba[1]),
-        f64::from(rgba[2]),
-        f64::from(rgba[3]),
-    )
-}
-
-fn draw_text(text: &str, rect: NSRect, size: f64, bold: bool, color: Retained<NSColor>) {
-    let font = if bold {
+fn draw_text_styled(
+    text: &str,
+    rect: NSRect,
+    size: f64,
+    bold: bool,
+    tabular: bool,
+    alignment: NSTextAlignment,
+    color: Retained<NSColor>,
+) {
+    let font = if tabular {
+        NSFont::monospacedDigitSystemFontOfSize_weight(size, if bold { 0.3 } else { 0.0 })
+    } else if bold {
         NSFont::boldSystemFontOfSize(size)
     } else {
         NSFont::systemFontOfSize(size)
     };
+    let para = NSMutableParagraphStyle::new();
+    para.setAlignment(alignment);
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     let ns_str = NSString::from_str(text);
     unsafe {
-        let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
-        let vals: [&AnyObject; 2] = [&*font, &*color];
+        let keys = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
+        let vals: [&AnyObject; 3] = [&*font, &*color, &*para];
+        let attrs = NSDictionary::from_slices(&keys, &vals);
+        ns_str.drawInRect_withAttributes(rect, Some(&attrs));
+    }
+}
+
+fn draw_wrapped_text(text: &str, rect: NSRect, size: f64, color: Retained<NSColor>) {
+    let font = NSFont::systemFontOfSize(size);
+    let para = NSMutableParagraphStyle::new();
+    para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    let ns_str = NSString::from_str(text);
+    unsafe {
+        let keys = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
+        let vals: [&AnyObject; 3] = [&*font, &*color, &*para];
         let attrs = NSDictionary::from_slices(&keys, &vals);
         ns_str.drawInRect_withAttributes(rect, Some(&attrs));
     }

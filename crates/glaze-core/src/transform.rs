@@ -1,9 +1,55 @@
-//! Paste transform utilities: plain-text XOR resolution and tracking-parameter stripping.
+//! Paste transform utilities: plain-text XOR resolution, tracking-parameter stripping,
+//! and context-menu text transformations.
+
+use serde::{Deserialize, Serialize};
 
 const TRACKING_PARAMS: &[&str] = &[
     "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "yclid", "_hsenc",
     "_hsmi", "mkt_tok",
 ];
+
+/// Text transformations exposed by clip context menus and quick actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransform {
+    StripTrackingUrl,
+    TrimWhitespace,
+    Uppercase,
+    Lowercase,
+}
+
+impl TextTransform {
+    /// All built-in text transformations in menu display order.
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::StripTrackingUrl,
+            Self::TrimWhitespace,
+            Self::Uppercase,
+            Self::Lowercase,
+        ]
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::StripTrackingUrl => "Strip Tracking Params",
+            Self::TrimWhitespace => "Trim Whitespace",
+            Self::Uppercase => "UPPERCASE",
+            Self::Lowercase => "lowercase",
+        }
+    }
+}
+
+/// Applies the requested [`TextTransform`] to `input` and returns the transformed string.
+pub fn apply_text_transform(input: &str, transform: TextTransform) -> String {
+    match transform {
+        TextTransform::StripTrackingUrl => {
+            strip_tracking_url(input).unwrap_or_else(|| input.to_string())
+        }
+        TextTransform::TrimWhitespace => input.trim().to_string(),
+        TextTransform::Uppercase => input.to_uppercase(),
+        TextTransform::Lowercase => input.to_lowercase(),
+    }
+}
 
 /// Resolves whether a paste operation should strip rich formatting.
 ///
@@ -96,5 +142,32 @@ mod tests {
 
         let clean = "https://example.com/oauth?token=123&state=ok";
         assert_eq!(strip_tracking_url(clean), None);
+    }
+
+    #[test]
+    fn apply_text_transforms_all_variants() {
+        assert_eq!(
+            apply_text_transform(
+                "https://glazeclip.dev/dl?utm_source=x&ref=1#top",
+                TextTransform::StripTrackingUrl,
+            ),
+            "https://glazeclip.dev/dl?ref=1#top"
+        );
+        assert_eq!(
+            apply_text_transform("not a url", TextTransform::StripTrackingUrl),
+            "not a url"
+        );
+        assert_eq!(
+            apply_text_transform("  \t hello world \n ", TextTransform::TrimWhitespace),
+            "hello world"
+        );
+        assert_eq!(
+            apply_text_transform("GlazeClip v0.3", TextTransform::Uppercase),
+            "GLAZECLIP V0.3"
+        );
+        assert_eq!(
+            apply_text_transform("GlazeClip v0.3", TextTransform::Lowercase),
+            "glazeclip v0.3"
+        );
     }
 }

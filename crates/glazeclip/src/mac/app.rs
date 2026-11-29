@@ -7,20 +7,20 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use block2::RcBlock;
+use glaze_core::icons::GlazeIcon;
 use glaze_core::theme::{GlazeTheme, PanelEdge};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSGraphicsContext, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSEvent, NSEventMask, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
-use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGContext, CGMutablePath};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
 use crate::controller::AppController;
+use crate::mac::icons::icon_template_nsimage;
 use crate::mac::panel::{
     apply_theme_and_layout, handle_panel_key_event, hide_panel, install_controller,
     install_panel_ui, is_panel_visible, refresh_strip, toggle_panel, with_controller,
@@ -78,9 +78,14 @@ define_class!(
             set_dock_edge(PanelEdge::Right);
         }
 
-        #[unsafe(method(themeLiquidGlaze:))]
-        fn theme_liquid_glaze(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(themeGlass:))]
+        fn theme_glass(&self, _sender: Option<&AnyObject>) {
             set_glaze_theme(GlazeTheme::LiquidGlaze);
+        }
+
+        #[unsafe(method(themePill:))]
+        fn theme_pill(&self, _sender: Option<&AnyObject>) {
+            set_glaze_theme(GlazeTheme::Pill);
         }
 
         #[unsafe(method(themeObsidianCeramic:))]
@@ -141,7 +146,7 @@ define_class!(
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
             with_controller(|ctrl| {
-                ctrl.toast_message = Some("GlazeClip v0.2.0 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.3.0 is up to date".to_string());
             });
             refresh_strip();
         }
@@ -181,51 +186,16 @@ fn sync_pin_menu_state(pinned: bool) {
             } else {
                 NSControlStateValueOff
             });
+            item.setImage(Some(&icon_template_nsimage(
+                if pinned {
+                    GlazeIcon::PinFill
+                } else {
+                    GlazeIcon::Pin
+                },
+                15.0,
+            )));
         }
     });
-}
-
-/// Draws a crisp `18×18 pt` (`@2x` Retina-ready) monochrome vector template `NSImage`
-/// depicting a layered rounded glass clipboard + top clasp + inner lines.
-fn build_menu_bar_template_icon() -> Retained<NSImage> {
-    let size = NSSize::new(18.0, 18.0);
-    let handler = RcBlock::new(|_dst_rect: NSRect| -> Bool {
-        if let Some(ns_ctx) = NSGraphicsContext::currentContext() {
-            let ctx = ns_ctx.CGContext();
-            CGContext::save_g_state(Some(&ctx));
-            CGContext::set_rgb_stroke_color(Some(&ctx), 0.0, 0.0, 0.0, 1.0);
-            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 0.0, 0.0, 1.0);
-            CGContext::set_line_width(Some(&ctx), 1.4);
-
-            // Outer rounded clipboard body
-            let body = CGRect::new(CGPoint::new(3.0, 2.0), CGSize::new(12.0, 13.5));
-            let body_path = rounded_rect_path(body, 2.6);
-            CGContext::add_path(Some(&ctx), Some(&body_path));
-            CGContext::stroke_path(Some(&ctx));
-
-            // Top clasp pill
-            let clasp = CGRect::new(CGPoint::new(6.2, 13.6), CGSize::new(5.6, 2.8));
-            let clasp_path = rounded_rect_path(clasp, 1.3);
-            CGContext::add_path(Some(&ctx), Some(&clasp_path));
-            CGContext::fill_path(Some(&ctx));
-
-            // Inner clipboard content lines
-            let line1 = CGRect::new(CGPoint::new(5.5, 9.8), CGSize::new(7.0, 1.3));
-            let line2 = CGRect::new(CGPoint::new(5.5, 6.8), CGSize::new(5.2, 1.3));
-            let p1 = rounded_rect_path(line1, 0.65);
-            let p2 = rounded_rect_path(line2, 0.65);
-            CGContext::add_path(Some(&ctx), Some(&p1));
-            CGContext::add_path(Some(&ctx), Some(&p2));
-            CGContext::fill_path(Some(&ctx));
-
-            CGContext::restore_g_state(Some(&ctx));
-        }
-        Bool::YES
-    });
-
-    let img = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
-    img.setTemplate(true);
-    img
 }
 
 /// Builds the `NSStatusItem` with vector template icon and rich enabled menu items.
@@ -235,7 +205,7 @@ pub fn build_status_item(
     let status_bar = NSStatusBar::systemStatusBar();
     let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        let icon = build_menu_bar_template_icon();
+        let icon = icon_template_nsimage(GlazeIcon::Paste, 18.0);
         button.setImage(Some(&icon));
         button.setTitle(&NSString::from_str(""));
     }
@@ -243,7 +213,7 @@ pub fn build_status_item(
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GlazeClip"));
     let target = GlazeMenuTarget::new(mtm);
 
-    let add = |title: &str, action: Sel, key: &str| -> Retained<NSMenuItem> {
+    let add = |title: &str, action: Sel, key: &str, icon: GlazeIcon| -> Retained<NSMenuItem> {
         let mi = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -252,14 +222,29 @@ pub fn build_status_item(
                 &NSString::from_str(key),
             )
         };
+        mi.setImage(Some(&icon_template_nsimage(icon, 15.0)));
         unsafe { mi.setTarget(Some(&target)) };
         menu.addItem(&mi);
         mi
     };
 
-    add("Open GlazeClip (⌘⇧V)", sel!(openPanel:), "");
-    let pin_item = add("Keep Panel Pinned (⌘P)", sel!(toggleKeepPinned:), "");
+    add(
+        "Open GlazeClip (⌘⇧V)",
+        sel!(openPanel:),
+        "",
+        GlazeIcon::Clock,
+    );
     let is_pinned = with_controller(|c| c.settings.panel_pinned).unwrap_or(false);
+    let pin_item = add(
+        "Keep Panel Pinned (⌘P)",
+        sel!(toggleKeepPinned:),
+        "",
+        if is_pinned {
+            GlazeIcon::PinFill
+        } else {
+            GlazeIcon::Pin
+        },
+    );
     pin_item.setState(if is_pinned {
         NSControlStateValueOn
     } else {
@@ -268,27 +253,53 @@ pub fn build_status_item(
     PIN_ITEM.with(|slot| *slot.borrow_mut() = Some(pin_item));
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("Dock Bottom", sel!(dockBottom:), "");
-    add("Dock Left", sel!(dockLeft:), "");
-    add("Dock Top", sel!(dockTop:), "");
-    add("Dock Right", sel!(dockRight:), "");
+    add("Dock Bottom", sel!(dockBottom:), "", GlazeIcon::Dock);
+    add("Dock Left", sel!(dockLeft:), "", GlazeIcon::MoveArrows);
+    add("Dock Top", sel!(dockTop:), "", GlazeIcon::MoveArrows);
+    add("Dock Right", sel!(dockRight:), "", GlazeIcon::MoveArrows);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("Theme: Liquid Glaze", sel!(themeLiquidGlaze:), "");
-    add("Theme: Obsidian Ceramic", sel!(themeObsidianCeramic:), "");
-    add("Theme: Alabaster Studio", sel!(themeAlabasterStudio:), "");
-    add("Theme: Tokyo Dusk", sel!(themeTokyoDusk:), "");
+    add("Theme: Glass", sel!(themeGlass:), "", GlazeIcon::Eye);
+    add("Theme: Pill", sel!(themePill:), "", GlazeIcon::WindowFrame);
+    add(
+        "Theme: Obsidian Ceramic",
+        sel!(themeObsidianCeramic:),
+        "",
+        GlazeIcon::Palette,
+    );
+    add(
+        "Theme: Alabaster Studio",
+        sel!(themeAlabasterStudio:),
+        "",
+        GlazeIcon::Palette,
+    );
+    add(
+        "Theme: Tokyo Dusk",
+        sel!(themeTokyoDusk:),
+        "",
+        GlazeIcon::Palette,
+    );
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("Settings… (⌘,)", sel!(openSettings:), ",");
-    let pause_item = add("Pause Recording", sel!(togglePause:), "");
+    add(
+        "Advanced settings… (⌘,)",
+        sel!(openSettings:),
+        ",",
+        GlazeIcon::Gear,
+    );
+    let pause_item = add("Pause Recording", sel!(togglePause:), "", GlazeIcon::Shield);
     PAUSE_ITEM.with(|slot| *slot.borrow_mut() = Some(pause_item));
-    add("Lock Vault", sel!(lockVault:), "");
-    add("Sync Now", sel!(syncNow:), "");
-    add("Check for Updates…", sel!(checkUpdates:), "");
+    add("Lock Vault", sel!(lockVault:), "", GlazeIcon::Lock);
+    add("Sync Now", sel!(syncNow:), "", GlazeIcon::Sync);
+    add(
+        "Check for Updates…",
+        sel!(checkUpdates:),
+        "",
+        GlazeIcon::Download,
+    );
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("Quit GlazeClip (⌘Q)", sel!(quitApp:), "q");
+    add("Quit GlazeClip (⌘Q)", sel!(quitApp:), "q", GlazeIcon::Info);
 
     item.setMenu(Some(&menu));
     (item, target)
@@ -467,56 +478,4 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
 
     app.run();
     Ok(())
-}
-
-fn rounded_rect_path(rect: CGRect, radius: CGFloat) -> CFRetained<CGMutablePath> {
-    let r = radius
-        .min(rect.size.width * 0.5)
-        .min(rect.size.height * 0.5);
-    let path = CGMutablePath::new();
-    let min_x = rect.origin.x;
-    let max_x = rect.origin.x + rect.size.width;
-    let min_y = rect.origin.y;
-    let max_y = rect.origin.y + rect.size.height;
-    unsafe {
-        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), min_x + r, min_y);
-        CGMutablePath::add_arc_to_point(
-            Some(&path),
-            std::ptr::null(),
-            max_x,
-            min_y,
-            max_x,
-            max_y,
-            r,
-        );
-        CGMutablePath::add_arc_to_point(
-            Some(&path),
-            std::ptr::null(),
-            max_x,
-            max_y,
-            min_x,
-            max_y,
-            r,
-        );
-        CGMutablePath::add_arc_to_point(
-            Some(&path),
-            std::ptr::null(),
-            min_x,
-            max_y,
-            min_x,
-            min_y,
-            r,
-        );
-        CGMutablePath::add_arc_to_point(
-            Some(&path),
-            std::ptr::null(),
-            min_x,
-            min_y,
-            max_x,
-            min_y,
-            r,
-        );
-    }
-    CGMutablePath::close_subpath(Some(&path));
-    path
 }

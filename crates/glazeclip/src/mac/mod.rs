@@ -3,6 +3,7 @@
 pub mod app;
 pub mod glass;
 pub mod http;
+pub mod icons;
 pub mod keychain;
 pub mod panel;
 pub mod settings_window;

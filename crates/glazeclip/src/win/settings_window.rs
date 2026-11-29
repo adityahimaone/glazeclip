@@ -1,18 +1,29 @@
-//! Native Win32 + Direct2D Settings window (`760x520`) for GlazeClip v0.2.
-//! Allocated on open (`Ctrl+,`, `⚙️` button, or tray menu `Settings…`) and destroyed
-//! on close (`0` idle RAM), persisting changes live via `AppController`.
+//! Native Win32 + Direct2D Oyenza-style `Advanced settings` window (`840×580`) for GlazeClip v0.3.
+//!
+//! Allocated on open (`Ctrl+,`, borderless toolbar gear, or tray menu `Settings…`) and
+//! destroyed on close (`0` idle RAM), persisting changes live via `AppController`.
+//! Uses `SettingsSurfaces::for_appearance`, a `220px` sidebar with colored `22×22` vector
+//! icon tiles + `About` pinned at bottom, General hero card + Apple-style capsule toggle
+//! switches, and Appearance 3-column mini-wallpaper Theme Preview Cards. Zero emojis.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use glaze_core::icons::GlazeIcon;
+use glaze_core::model::Rgba;
 use glaze_core::theme::{
-    AccentPreset, ColorMode, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity,
+    AccentPreset, ColorMode, CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, SettingsSurfaces,
+    ShelfDensity, ThemePalette,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -20,16 +31,18 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, IsWindow, PostMessageW, RegisterClassW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    SW_SHOWNORMAL, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::controller::AppController;
 use crate::settings::SettingsSection;
+use crate::win::icons::{create_directional_rounded_rect, create_round_stroke_style, draw_icon};
 use crate::win::panel::{apply_dwm_glass, WM_GLAZE_SETTINGS_CHANGED};
 use crate::win::render::{
     create_hwnd_render_target, create_solid_brush, create_text_format, draw_text, rgba_to_d2d,
@@ -37,12 +50,15 @@ use crate::win::render::{
 };
 use crate::win::tray::set_launch_at_login;
 
-/// Fixed dimensions for the native Settings window.
-pub const SETTINGS_WIDTH: i32 = 760;
-pub const SETTINGS_HEIGHT: i32 = 520;
-const SIDEBAR_WIDTH: f32 = 188.0;
+/// Fixed Oyenza `Advanced settings` dimensions (`840×580`).
+pub const SETTINGS_WIDTH: i32 = 840;
+pub const SETTINGS_HEIGHT: i32 = 580;
+const SIDEBAR_WIDTH: f32 = 220.0;
 
-#[derive(Debug, Clone)]
+/// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SettingsAction {
     SelectSection(SettingsSection),
     ToggleLaunchAtLogin,
@@ -68,11 +84,15 @@ enum SettingsAction {
 struct SettingsRenderer {
     d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
+    stroke_style: Option<ID2D1StrokeStyle>,
     target: Option<ID2D1HwndRenderTarget>,
     font_heading: IDWriteTextFormat,
+    font_hero: IDWriteTextFormat,
     font_label: IDWriteTextFormat,
     font_body: IDWriteTextFormat,
+    font_sub: IDWriteTextFormat,
     font_badge: IDWriteTextFormat,
+    hover_pos: Option<(f32, f32)>,
     hits: Vec<HitRect<SettingsAction>>,
 }
 
@@ -86,12 +106,19 @@ impl SettingsRenderer {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory(settings) failed: {e}"))?
         };
+        let stroke_style = create_round_stroke_style(&d2d_factory);
 
         let font_heading = create_text_format(
             &dwrite_factory,
             w!("Segoe UI Variable"),
             DWRITE_FONT_WEIGHT_BOLD,
-            16.0,
+            19.0,
+        )?;
+        let font_hero = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            15.0,
         )?;
         let font_label = create_text_format(
             &dwrite_factory,
@@ -105,6 +132,12 @@ impl SettingsRenderer {
             DWRITE_FONT_WEIGHT_NORMAL,
             12.0,
         )?;
+        let font_sub = create_text_format(
+            &dwrite_factory,
+            w!("Segoe UI Variable"),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            10.5,
+        )?;
         let font_badge = create_text_format(
             &dwrite_factory,
             w!("Segoe UI Variable"),
@@ -115,13 +148,30 @@ impl SettingsRenderer {
         Ok(Self {
             d2d_factory,
             _dwrite_factory: dwrite_factory,
+            stroke_style,
             target: None,
             font_heading,
+            font_hero,
             font_label,
             font_body,
+            font_sub,
             font_badge,
+            hover_pos: None,
             hits: Vec::new(),
         })
+    }
+
+    fn set_hover_pos(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let prev = self.hover_pos.and_then(|(x, y)| self.hit_test(x, y));
+        self.hover_pos = pos;
+        let next = pos.and_then(|(x, y)| self.hit_test(x, y));
+        prev != next
+    }
+
+    fn is_hovered(&self, rect: D2D_RECT_F) -> bool {
+        self.hover_pos
+            .map(|(x, y)| x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom)
+            .unwrap_or(false)
     }
 
     fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<(), String> {
@@ -165,7 +215,8 @@ impl SettingsRenderer {
 
         let w = width as f32;
         let h = height as f32;
-        let palette = ctrl.palette(system_dark);
+        let active_palette = ctrl.palette(system_dark);
+        let surfaces = SettingsSurfaces::for_appearance(active_palette.is_light);
 
         let target = match self.target.as_ref() {
             Some(t) => t.clone(),
@@ -174,46 +225,72 @@ impl SettingsRenderer {
 
         unsafe {
             target.BeginDraw();
-            let clear = rgba_to_d2d(palette.panel_bg, Some(1.0));
+            let clear = rgba_to_d2d(surfaces.ground, Some(1.0));
             target.Clear(Some(&clear));
 
-            let Ok(sidebar_bg) = create_solid_brush(&target, &rgba_to_d2d(palette.card_bg, None))
+            let Ok(sidebar_bg) = create_solid_brush(&target, &rgba_to_d2d(surfaces.sidebar, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
-            let Ok(border_brush) =
-                create_solid_brush(&target, &rgba_to_d2d(palette.panel_border, None))
+            let Ok(group_bg) = create_solid_brush(&target, &rgba_to_d2d(surfaces.group, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
-            let Ok(pill_idle) =
-                create_solid_brush(&target, &rgba_to_d2d(palette.chrome_pill_bg, None))
+            let Ok(hover_bg) = create_solid_brush(&target, &rgba_to_d2d(surfaces.hover, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
-            let Ok(pill_active) =
-                create_solid_brush(&target, &rgba_to_d2d(palette.accent, Some(0.28)))
+            let Ok(rule_brush) = create_solid_brush(&target, &rgba_to_d2d(surfaces.rule, None))
+            else {
+                let _ = target.EndDraw(None, None);
+                return Ok(());
+            };
+            let Ok(edge_brush) = create_solid_brush(&target, &rgba_to_d2d(surfaces.edge, None))
+            else {
+                let _ = target.EndDraw(None, None);
+                return Ok(());
+            };
+            let Ok(blue_brush) = create_solid_brush(&target, &rgba_to_d2d(surfaces.blue, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
             let Ok(fg_primary) =
-                create_solid_brush(&target, &rgba_to_d2d(palette.text_primary, None))
+                create_solid_brush(&target, &rgba_to_d2d(surfaces.text_primary, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
             let Ok(fg_secondary) =
-                create_solid_brush(&target, &rgba_to_d2d(palette.text_secondary, None))
+                create_solid_brush(&target, &rgba_to_d2d(surfaces.text_secondary, None))
             else {
                 let _ = target.EndDraw(None, None);
                 return Ok(());
             };
+            let Ok(fg_muted) = create_solid_brush(&target, &rgba_to_d2d(surfaces.text_muted, None))
+            else {
+                let _ = target.EndDraw(None, None);
+                return Ok(());
+            };
+            let Ok(white_brush) = create_solid_brush(
+                &target,
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            ) else {
+                let _ = target.EndDraw(None, None);
+                return Ok(());
+            };
 
-            // Sidebar background & divider
+            // -----------------------------------------------------------------
+            // 1. 220px Oyenza Sidebar with 22x22 colored vector tiles + About pinned bottom
+            // -----------------------------------------------------------------
             target.FillRectangle(
                 &D2D_RECT_F {
                     left: 0.0,
@@ -230,533 +307,222 @@ impl SettingsRenderer {
                     right: SIDEBAR_WIDTH + 1.0,
                     bottom: h,
                 },
-                &border_brush,
+                &rule_brush,
             );
 
             draw_text(
                 &target,
-                "GlazeClip Settings",
+                "Advanced settings",
                 &self.font_label,
                 D2D_RECT_F {
                     left: 16.0,
                     top: 16.0,
-                    right: SIDEBAR_WIDTH - 12.0,
-                    bottom: 40.0,
+                    right: SIDEBAR_WIDTH - 14.0,
+                    bottom: 38.0,
                 },
-                &fg_primary,
+                &fg_secondary,
             );
 
-            let mut sy = 50.0;
-            for &section in SettingsSection::all() {
-                let active = ctrl.active_settings_section == section;
+            let mut sy = 48.0;
+            for &section in SettingsSection::sidebar_main() {
                 let rect = D2D_RECT_F {
                     left: 12.0,
                     top: sy,
                     right: SIDEBAR_WIDTH - 12.0,
                     bottom: sy + 34.0,
                 };
-                if active {
-                    target.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect,
-                            radiusX: palette.inner_radius,
-                            radiusY: palette.inner_radius,
-                        },
-                        &pill_active,
-                    );
-                }
-                draw_text(
+                self.draw_sidebar_item(
                     &target,
-                    section.display_name(),
-                    &self.font_label,
-                    D2D_RECT_F {
-                        left: rect.left + 10.0,
-                        top: rect.top + 8.0,
-                        right: rect.right - 8.0,
-                        bottom: rect.bottom,
-                    },
-                    if active { &fg_primary } else { &fg_secondary },
+                    rect,
+                    section,
+                    ctrl.active_settings_section == section,
+                    &blue_brush,
+                    &hover_bg,
+                    &fg_primary,
+                    &white_brush,
                 );
                 self.hits.push(HitRect {
                     rect,
                     target: SettingsAction::SelectSection(section),
                 });
-                sy += 40.0;
+                sy += 38.0;
             }
 
-            // Content pane
-            let content_left = SIDEBAR_WIDTH + 24.0;
-            let content_right = (w - 24.0).max(content_left + 120.0);
+            // Hairline divider + About pinned at bottom of sidebar.
+            let about_top = (h - 48.0).max(sy + 18.0);
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 14.0,
+                    top: about_top - 10.0,
+                    right: SIDEBAR_WIDTH - 14.0,
+                    bottom: about_top - 9.0,
+                },
+                &rule_brush,
+            );
+            let about_rect = D2D_RECT_F {
+                left: 12.0,
+                top: about_top,
+                right: SIDEBAR_WIDTH - 12.0,
+                bottom: about_top + 34.0,
+            };
+            self.draw_sidebar_item(
+                &target,
+                about_rect,
+                SettingsSection::About,
+                ctrl.active_settings_section == SettingsSection::About,
+                &blue_brush,
+                &hover_bg,
+                &fg_primary,
+                &white_brush,
+            );
+            self.hits.push(HitRect {
+                rect: about_rect,
+                target: SettingsAction::SelectSection(SettingsSection::About),
+            });
+
+            // -----------------------------------------------------------------
+            // 2. Right Content Pane
+            // -----------------------------------------------------------------
+            let content_left = SIDEBAR_WIDTH + 28.0;
+            let content_right = (w - 28.0).max(content_left + 200.0);
             let section = ctrl.active_settings_section;
+
             draw_text(
                 &target,
                 section.display_name(),
                 &self.font_heading,
                 D2D_RECT_F {
                     left: content_left,
-                    top: 18.0,
+                    top: 20.0,
                     right: content_right,
-                    bottom: 46.0,
+                    bottom: 48.0,
                 },
                 &fg_primary,
             );
 
-            let mut cy = 60.0;
-            let mut add_pill =
-                |x: f32, y: f32, pw: f32, label: &str, active: bool, action: SettingsAction| {
-                    let rect = D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + pw,
-                        bottom: y + 30.0,
-                    };
-                    target.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect,
-                            radiusX: palette.inner_radius,
-                            radiusY: palette.inner_radius,
-                        },
-                        if active { &pill_active } else { &pill_idle },
-                    );
-                    draw_text(
-                        &target,
-                        label,
-                        &self.font_badge,
-                        D2D_RECT_F {
-                            left: rect.left + 10.0,
-                            top: rect.top + 7.0,
-                            right: rect.right - 6.0,
-                            bottom: rect.bottom,
-                        },
-                        if active { &fg_primary } else { &fg_secondary },
-                    );
-                    self.hits.push(HitRect {
-                        rect,
-                        target: action,
-                    });
-                };
-
             match section {
                 SettingsSection::General => {
-                    let toggle_label = |name: &str, on: bool| {
-                        format!("{}: {}", name, if on { "ON" } else { "OFF" })
-                    };
-                    add_pill(
-                        content_left,
-                        cy,
-                        260.0,
-                        &toggle_label("Launch at Login", ctrl.settings.launch_at_login),
-                        ctrl.settings.launch_at_login,
-                        SettingsAction::ToggleLaunchAtLogin,
-                    );
-                    cy += 40.0;
-                    add_pill(
-                        content_left,
-                        cy,
-                        260.0,
-                        &toggle_label("Always Paste Plain Text", ctrl.settings.always_plain_text),
-                        ctrl.settings.always_plain_text,
-                        SettingsAction::ToggleAlwaysPlainText,
-                    );
-                    cy += 40.0;
-                    add_pill(
-                        content_left,
-                        cy,
-                        260.0,
-                        &toggle_label(
-                            "Auto-Strip Tracking URLs",
-                            ctrl.settings.auto_strip_tracking_url,
-                        ),
-                        ctrl.settings.auto_strip_tracking_url,
-                        SettingsAction::ToggleAutoStripUrl,
-                    );
-                    cy += 48.0;
-
-                    draw_text(
+                    self.draw_general_section(
                         &target,
-                        "Max History Clips",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut hx = content_left;
-                    for &limit in &[250usize, 500, 1000, 2500] {
-                        add_pill(
-                            hx,
-                            cy,
-                            72.0,
-                            &limit.to_string(),
-                            ctrl.settings.max_history_clips == limit,
-                            SettingsAction::SetMaxHistory(limit),
-                        );
-                        hx += 80.0;
-                    }
-                    cy += 48.0;
-                    add_pill(
                         content_left,
-                        cy,
-                        210.0,
-                        "Clear Unpinned History",
-                        false,
-                        SettingsAction::ClearUnpinnedHistory,
+                        content_right,
+                        ctrl,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
+                        &fg_primary,
+                        &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
                 }
                 SettingsSection::Appearance => {
-                    draw_text(
+                    self.draw_appearance_section(
                         &target,
-                        "Theme",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
+                        content_left,
+                        content_right,
+                        ctrl,
+                        system_dark,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
+                        &fg_primary,
                         &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
-                    cy += 26.0;
-                    let mut tx = content_left;
-                    for &theme in GlazeTheme::all() {
-                        let pw = 122.0;
-                        if tx + pw > content_right {
-                            tx = content_left;
-                            cy += 38.0;
-                        }
-                        add_pill(
-                            tx,
-                            cy,
-                            pw,
-                            theme.display_name(),
-                            ctrl.settings.theme == theme,
-                            SettingsAction::SetTheme(theme),
-                        );
-                        tx += pw + 8.0;
-                    }
-                    cy += 46.0;
-
-                    draw_text(
-                        &target,
-                        "Color Mode",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut mx = content_left;
-                    for mode in [ColorMode::System, ColorMode::Dark, ColorMode::Light] {
-                        add_pill(
-                            mx,
-                            cy,
-                            92.0,
-                            mode.display_name(),
-                            ctrl.settings.color_mode == mode,
-                            SettingsAction::SetColorMode(mode),
-                        );
-                        mx += 100.0;
-                    }
-                    cy += 46.0;
-
-                    draw_text(
-                        &target,
-                        "Accent Color",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut ax = content_left;
-                    for &accent in AccentPreset::all() {
-                        let pw = 80.0;
-                        if ax + pw > content_right {
-                            ax = content_left;
-                            cy += 38.0;
-                        }
-                        add_pill(
-                            ax,
-                            cy,
-                            pw,
-                            accent.display_name(),
-                            ctrl.settings.accent == accent,
-                            SettingsAction::SetAccent(accent),
-                        );
-                        ax += pw + 8.0;
-                    }
                 }
                 SettingsSection::PanelDock => {
-                    draw_text(
+                    self.draw_panel_dock_section(
                         &target,
-                        "Dock Edge",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut ex = content_left;
-                    for &edge in PanelEdge::all() {
-                        add_pill(
-                            ex,
-                            cy,
-                            90.0,
-                            edge.display_name(),
-                            ctrl.settings.panel_edge == edge,
-                            SettingsAction::SetPanelEdge(edge),
-                        );
-                        ex += 98.0;
-                    }
-                    cy += 46.0;
-
-                    draw_text(
-                        &target,
-                        "Frame Mode",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut fx = content_left;
-                    for mode in [PanelFrameMode::FloatingDeck, PanelFrameMode::FlushDocked] {
-                        add_pill(
-                            fx,
-                            cy,
-                            140.0,
-                            mode.display_name(),
-                            ctrl.settings.frame_mode == mode,
-                            SettingsAction::SetFrameMode(mode),
-                        );
-                        fx += 148.0;
-                    }
-                    cy += 46.0;
-
-                    draw_text(
-                        &target,
-                        "Shelf Density",
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 22.0,
-                        },
-                        &fg_secondary,
-                    );
-                    cy += 26.0;
-                    let mut dx = content_left;
-                    for density in [
-                        ShelfDensity::Compact,
-                        ShelfDensity::Comfortable,
-                        ShelfDensity::Spacious,
-                    ] {
-                        add_pill(
-                            dx,
-                            cy,
-                            112.0,
-                            density.display_name(),
-                            ctrl.settings.density == density,
-                            SettingsAction::SetDensity(density),
-                        );
-                        dx += 120.0;
-                    }
-                    cy += 46.0;
-
-                    let pin_label = format!(
-                        "Keep Panel Pinned: {}",
-                        if ctrl.settings.panel_pinned {
-                            "ON"
-                        } else {
-                            "OFF"
-                        }
-                    );
-                    add_pill(
                         content_left,
-                        cy,
-                        220.0,
-                        &pin_label,
-                        ctrl.settings.panel_pinned,
-                        SettingsAction::TogglePanelPinned,
+                        content_right,
+                        ctrl,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
+                        &fg_primary,
+                        &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
                 }
                 SettingsSection::Pinboards => {
-                    add_pill(
+                    self.draw_pinboards_section(
+                        &target,
                         content_left,
-                        cy,
-                        160.0,
-                        "+ New Pinboard",
-                        true,
-                        SettingsAction::CreateQuickPinboard,
+                        content_right,
+                        ctrl,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
+                        &fg_primary,
+                        &fg_secondary,
+                        &white_brush,
                     );
-                    cy += 44.0;
-                    if ctrl.collections.is_empty() {
-                        draw_text(
-                            &target,
-                            "No pinboards yet. Click '+ New Pinboard' to create one.",
-                            &self.font_body,
-                            D2D_RECT_F {
-                                left: content_left,
-                                top: cy,
-                                right: content_right,
-                                bottom: cy + 28.0,
-                            },
-                            &fg_secondary,
-                        );
-                    } else {
-                        for col in ctrl.collections.iter().take(8) {
-                            draw_text(
-                                &target,
-                                &col.collection.name,
-                                &self.font_label,
-                                D2D_RECT_F {
-                                    left: content_left,
-                                    top: cy + 5.0,
-                                    right: content_right - 90.0,
-                                    bottom: cy + 28.0,
-                                },
-                                &fg_primary,
-                            );
-                            add_pill(
-                                content_right - 84.0,
-                                cy,
-                                80.0,
-                                "Delete",
-                                false,
-                                SettingsAction::DeletePinboard(col.collection.id.clone()),
-                            );
-                            cy += 38.0;
-                        }
-                    }
                 }
                 SettingsSection::PrivacyVault => {
-                    let pause_label = format!(
-                        "Pause Clipboard Recording: {}",
-                        if ctrl.policy.paused { "ON" } else { "OFF" }
-                    );
-                    add_pill(
-                        content_left,
-                        cy,
-                        260.0,
-                        &pause_label,
-                        ctrl.policy.paused,
-                        SettingsAction::TogglePauseRecording,
-                    );
-                    cy += 44.0;
-
-                    let vault_status = if ctrl.vault_session.is_locked() {
-                        "Vault Status: Locked"
-                    } else {
-                        "Vault Status: Unlocked"
-                    };
-                    draw_text(
+                    self.draw_privacy_vault_section(
                         &target,
-                        vault_status,
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 24.0,
-                        },
+                        content_left,
+                        content_right,
+                        ctrl,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
                         &fg_primary,
-                    );
-                    cy += 30.0;
-                    add_pill(
-                        content_left,
-                        cy,
-                        150.0,
-                        "Lock Vault Now",
-                        false,
-                        SettingsAction::LockVaultNow,
-                    );
-                    cy += 46.0;
-                    let policy_info = format!(
-                        "Vault Idle Auto-Lock: {}s\nClipboard Secret Auto-Clear: {}s",
-                        ctrl.settings.vault_idle_secs, ctrl.settings.vault_clear_secs
-                    );
-                    draw_text(
-                        &target,
-                        &policy_info,
-                        &self.font_body,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 56.0,
-                        },
                         &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
                 }
                 SettingsSection::SyncUpdates => {
-                    let device_info = format!("Device ID: {}", ctrl.device_id);
-                    draw_text(
+                    self.draw_sync_updates_section(
                         &target,
-                        &device_info,
-                        &self.font_label,
-                        D2D_RECT_F {
-                            left: content_left,
-                            top: cy,
-                            right: content_right,
-                            bottom: cy + 24.0,
-                        },
+                        content_left,
+                        content_right,
+                        ctrl,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &rule_brush,
+                        &edge_brush,
+                        &blue_brush,
                         &fg_primary,
+                        &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
-                    cy += 32.0;
-
-                    if let Some(ref offer) = ctrl.active_pairing_offer {
-                        let code_line = format!("Active Pairing Code: {}", offer.compact_code);
-                        draw_text(
-                            &target,
-                            &code_line,
-                            &self.font_body,
-                            D2D_RECT_F {
-                                left: content_left,
-                                top: cy,
-                                right: content_right,
-                                bottom: cy + 24.0,
-                            },
-                            &fg_secondary,
-                        );
-                        cy += 30.0;
-                    }
-                    add_pill(
+                }
+                SettingsSection::About => {
+                    self.draw_about_section(
+                        &target,
                         content_left,
-                        cy,
-                        200.0,
-                        "Generate Pairing Code",
-                        false,
-                        SettingsAction::GeneratePairingOffer,
-                    );
-                    cy += 44.0;
-                    add_pill(
-                        content_left,
-                        cy,
-                        200.0,
-                        "Check for Updates",
-                        false,
-                        SettingsAction::CheckForUpdates,
+                        content_right,
+                        &surfaces,
+                        &group_bg,
+                        &hover_bg,
+                        &edge_brush,
+                        &blue_brush,
+                        &fg_primary,
+                        &fg_secondary,
+                        &fg_muted,
+                        &white_brush,
                     );
                 }
             }
@@ -769,6 +535,1729 @@ impl SettingsRenderer {
 
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_sidebar_item(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        section: SettingsSection,
+        active: bool,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let hovered = self.is_hovered(rect);
+        if active || hovered {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                if active { blue_brush } else { hover_bg },
+            );
+        }
+
+        // Colored 22x22 rounded-square vector icon tile
+        let tile_top = rect.top + ((rect.bottom - rect.top) - 22.0) * 0.5;
+        let tile_rect = D2D_RECT_F {
+            left: rect.left + 8.0,
+            top: tile_top,
+            right: rect.left + 30.0,
+            bottom: tile_top + 22.0,
+        };
+        if let Ok(tile_brush) =
+            create_solid_brush(target, &rgba_to_d2d(section.badge_color(), Some(1.0)))
+        {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: tile_rect,
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &tile_brush,
+            );
+        }
+
+        let icon_rect = D2D_RECT_F {
+            left: tile_rect.left + 4.5,
+            top: tile_rect.top + 4.5,
+            right: tile_rect.right - 4.5,
+            bottom: tile_rect.bottom - 4.5,
+        };
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            section.icon(),
+            icon_rect,
+            white_brush,
+            self.stroke_style.as_ref(),
+        );
+
+        draw_text(
+            target,
+            section.display_name(),
+            &self.font_label,
+            D2D_RECT_F {
+                left: tile_rect.right + 10.0,
+                top: rect.top + 8.5,
+                right: rect.right - 8.0,
+                bottom: rect.bottom,
+            },
+            if active { white_brush } else { fg_primary },
+        );
+    }
+
+    unsafe fn draw_group_card(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        target.FillRoundedRectangle(&rr, group_bg);
+        target.DrawRoundedRectangle(&rr, edge_brush, 1.0, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_capsule_switch(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        right_x: f32,
+        center_y: f32,
+        on: bool,
+        surfaces: &SettingsSurfaces,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        action: SettingsAction,
+    ) {
+        let track_w = 40.0;
+        let track_h = 22.0;
+        let rect = D2D_RECT_F {
+            left: right_x - track_w,
+            top: center_y - track_h * 0.5,
+            right: right_x,
+            bottom: center_y + track_h * 0.5,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: track_h * 0.5,
+            radiusY: track_h * 0.5,
+        };
+        if on {
+            target.FillRoundedRectangle(&rr, blue_brush);
+        } else if let Ok(off_brush) =
+            create_solid_brush(target, &rgba_to_d2d(surfaces.text_muted, Some(0.36)))
+        {
+            target.FillRoundedRectangle(&rr, &off_brush);
+        }
+
+        let thumb_cx = if on {
+            rect.right - 11.0
+        } else {
+            rect.left + 11.0
+        };
+        target.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: thumb_cx,
+                    y: center_y,
+                },
+                radiusX: 8.5,
+                radiusY: 8.5,
+            },
+            white_brush,
+        );
+
+        self.hits.push(HitRect {
+            rect,
+            target: action,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_action_button(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        label: &str,
+        primary: bool,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        surfaces: &SettingsSurfaces,
+        action: SettingsAction,
+    ) {
+        let hovered = self.is_hovered(rect);
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        if primary {
+            target.FillRoundedRectangle(&rr, blue_brush);
+        } else {
+            let fill = if hovered {
+                create_solid_brush(target, &rgba_to_d2d(surfaces.press, None)).ok()
+            } else {
+                None
+            };
+            target.FillRoundedRectangle(&rr, fill.as_ref().unwrap_or(hover_bg));
+            target.DrawRoundedRectangle(&rr, edge_brush, 1.0, None);
+        }
+        draw_text(
+            target,
+            label,
+            &self.font_badge,
+            D2D_RECT_F {
+                left: rect.left + 12.0,
+                top: rect.top + 6.5,
+                right: rect.right - 8.0,
+                bottom: rect.bottom,
+            },
+            if primary { white_brush } else { fg_primary },
+        );
+        self.hits.push(HitRect {
+            rect,
+            target: action,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_segmented_picker(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        items: &[(&str, bool, SettingsAction)],
+        surfaces: &SettingsSurfaces,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if let Ok(track_bg) = create_solid_brush(target, &rgba_to_d2d(surfaces.ground, Some(0.85)))
+        {
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: 7.5,
+                radiusY: 7.5,
+            };
+            target.FillRoundedRectangle(&track_rr, &track_bg);
+            target.DrawRoundedRectangle(&track_rr, edge_brush, 1.0, None);
+        }
+
+        let inner_pad = 2.5;
+        let seg_w = ((rect.right - rect.left) - inner_pad * 2.0) / (items.len() as f32);
+        for (i, (label, active, action)) in items.iter().enumerate() {
+            let seg_rect = D2D_RECT_F {
+                left: rect.left + inner_pad + (i as f32) * seg_w,
+                top: rect.top + inner_pad,
+                right: rect.left + inner_pad + ((i + 1) as f32) * seg_w,
+                bottom: rect.bottom - inner_pad,
+            };
+            if *active {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: seg_rect,
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    },
+                    blue_brush,
+                );
+            } else if self.is_hovered(seg_rect) {
+                if let Ok(hov) = create_solid_brush(target, &rgba_to_d2d(surfaces.hover, None)) {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: seg_rect,
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        },
+                        &hov,
+                    );
+                }
+            }
+
+            draw_text(
+                target,
+                label,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: seg_rect.left + 8.0,
+                    top: seg_rect.top + 4.5,
+                    right: seg_rect.right - 4.0,
+                    bottom: seg_rect.bottom,
+                },
+                if *active { white_brush } else { fg_secondary },
+            );
+
+            self.hits.push(HitRect {
+                rect: seg_rect,
+                target: action.clone(),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_general_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        // 1. Oyenza Hero Card: GlazeClip v0.3.0 + Check now
+        let hero_rect = D2D_RECT_F {
+            left,
+            top: 62.0,
+            right,
+            bottom: 136.0,
+        };
+        self.draw_group_card(target, hero_rect, group_bg, edge_brush);
+
+        let badge_rect = D2D_RECT_F {
+            left: hero_rect.left + 16.0,
+            top: hero_rect.top + 15.0,
+            right: hero_rect.left + 60.0,
+            bottom: hero_rect.top + 59.0,
+        };
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: badge_rect,
+                radiusX: 11.0,
+                radiusY: 11.0,
+            },
+            blue_brush,
+        );
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            GlazeIcon::Sparkles,
+            D2D_RECT_F {
+                left: badge_rect.left + 10.0,
+                top: badge_rect.top + 10.0,
+                right: badge_rect.right - 10.0,
+                bottom: badge_rect.bottom - 10.0,
+            },
+            white_brush,
+            self.stroke_style.as_ref(),
+        );
+
+        draw_text(
+            target,
+            "GlazeClip v0.3.0",
+            &self.font_hero,
+            D2D_RECT_F {
+                left: badge_rect.right + 14.0,
+                top: hero_rect.top + 16.0,
+                right: hero_rect.right - 124.0,
+                bottom: hero_rect.top + 38.0,
+            },
+            fg_primary,
+        );
+        let hero_sub = ctrl
+            .toast_message
+            .as_deref()
+            .unwrap_or("Oyenza Craft × PastePal Flow · Signed updates ready");
+        draw_text(
+            target,
+            hero_sub,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: badge_rect.right + 14.0,
+                top: hero_rect.top + 40.0,
+                right: hero_rect.right - 124.0,
+                bottom: hero_rect.bottom - 10.0,
+            },
+            fg_secondary,
+        );
+
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: hero_rect.right - 110.0,
+                top: hero_rect.top + 23.0,
+                right: hero_rect.right - 16.0,
+                bottom: hero_rect.top + 51.0,
+            },
+            "Check now",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::CheckForUpdates,
+        );
+
+        // 2. Grouped Toggles Card (Apple-style capsule toggle switches)
+        let card2_top = 154.0;
+        let row_h = 52.0;
+        let card2_rect = D2D_RECT_F {
+            left,
+            top: card2_top,
+            right,
+            bottom: card2_top + row_h * 3.0,
+        };
+        self.draw_group_card(target, card2_rect, group_bg, edge_brush);
+
+        let toggles: [(&str, &str, bool, SettingsAction); 3] = [
+            (
+                "Launch at Login",
+                "Start GlazeClip automatically when Windows signs in",
+                ctrl.settings.launch_at_login,
+                SettingsAction::ToggleLaunchAtLogin,
+            ),
+            (
+                "Always Paste Plain Text",
+                "Strip rich formatting on paste (hold Shift to invert)",
+                ctrl.settings.always_plain_text,
+                SettingsAction::ToggleAlwaysPlainText,
+            ),
+            (
+                "Auto-Strip Tracking URLs",
+                "Remove utm_* and click-tracking query params on capture",
+                ctrl.settings.auto_strip_tracking_url,
+                SettingsAction::ToggleAutoStripUrl,
+            ),
+        ];
+
+        for (idx, (title, subtitle, state, action)) in toggles.into_iter().enumerate() {
+            let ry = card2_top + (idx as f32) * row_h;
+            if idx > 0 {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: left + 16.0,
+                        top: ry,
+                        right: right - 16.0,
+                        bottom: ry + 1.0,
+                    },
+                    rule_brush,
+                );
+            }
+            draw_text(
+                target,
+                title,
+                &self.font_label,
+                D2D_RECT_F {
+                    left: left + 16.0,
+                    top: ry + 9.0,
+                    right: right - 72.0,
+                    bottom: ry + 27.0,
+                },
+                fg_primary,
+            );
+            draw_text(
+                target,
+                subtitle,
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: left + 16.0,
+                    top: ry + 28.0,
+                    right: right - 72.0,
+                    bottom: ry + row_h - 4.0,
+                },
+                fg_muted,
+            );
+            self.draw_capsule_switch(
+                target,
+                right - 16.0,
+                ry + row_h * 0.5,
+                state,
+                surfaces,
+                blue_brush,
+                white_brush,
+                action,
+            );
+        }
+
+        // 3. History Retention & Cleanup Grouped Card
+        let card3_top = card2_rect.bottom + 18.0;
+        let card3_rect = D2D_RECT_F {
+            left,
+            top: card3_top,
+            right,
+            bottom: card3_top + 104.0,
+        };
+        self.draw_group_card(target, card3_rect, group_bg, edge_brush);
+
+        draw_text(
+            target,
+            "Max History Clips",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: card3_top + 17.0,
+                right: left + 220.0,
+                bottom: card3_top + 38.0,
+            },
+            fg_primary,
+        );
+        let limit_items = [
+            (
+                "250",
+                ctrl.settings.max_history_clips == 250,
+                SettingsAction::SetMaxHistory(250),
+            ),
+            (
+                "500",
+                ctrl.settings.max_history_clips == 500,
+                SettingsAction::SetMaxHistory(500),
+            ),
+            (
+                "1000",
+                ctrl.settings.max_history_clips == 1000,
+                SettingsAction::SetMaxHistory(1000),
+            ),
+            (
+                "2500",
+                ctrl.settings.max_history_clips == 2500,
+                SettingsAction::SetMaxHistory(2500),
+            ),
+        ];
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: (right - 252.0).max(left + 180.0),
+                top: card3_top + 11.0,
+                right: right - 16.0,
+                bottom: card3_top + 41.0,
+            },
+            &limit_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        let r2_y = card3_top + 52.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r2_y,
+                right: right - 16.0,
+                bottom: r2_y + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Clear Unpinned History",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r2_y + 16.0,
+                right: right - 170.0,
+                bottom: r2_y + 38.0,
+            },
+            fg_primary,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 140.0,
+                top: r2_y + 12.0,
+                right: right - 16.0,
+                bottom: r2_y + 40.0,
+            },
+            "Clear now",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::ClearUnpinnedHistory,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_appearance_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        system_dark: bool,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        draw_text(
+            target,
+            "Theme",
+            &self.font_label,
+            D2D_RECT_F {
+                left,
+                top: 56.0,
+                right,
+                bottom: 76.0,
+            },
+            fg_secondary,
+        );
+
+        // 3-column mini-wallpaper Theme Preview Cards for all 5 themes
+        let cols = 3usize;
+        let col_gap = 12.0;
+        let row_gap = 12.0;
+        let card_w = ((right - left) - col_gap * ((cols - 1) as f32)) / (cols as f32);
+        let card_h = 132.0;
+        let grid_top = 80.0;
+
+        for (idx, &theme) in GlazeTheme::all().iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x = left + (col as f32) * (card_w + col_gap);
+            let y = grid_top + (row as f32) * (card_h + row_gap);
+            let card_rect = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + card_w,
+                bottom: y + card_h,
+            };
+            let selected = ctrl.settings.theme == theme;
+            let hovered = self.is_hovered(card_rect);
+
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: card_rect,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            target.FillRoundedRectangle(
+                &card_rr,
+                if hovered && !selected {
+                    hover_bg
+                } else {
+                    group_bg
+                },
+            );
+            target.DrawRoundedRectangle(
+                &card_rr,
+                if selected { blue_brush } else { edge_brush },
+                if selected { 2.0 } else { 1.0 },
+                None,
+            );
+
+            // Mini desktop wallpaper preview (#3B4A7A)
+            let wall_rect = D2D_RECT_F {
+                left: card_rect.left + 8.0,
+                top: card_rect.top + 8.0,
+                right: card_rect.right - 8.0,
+                bottom: card_rect.top + 80.0,
+            };
+            if let Ok(wall_brush) =
+                create_solid_brush(target, &rgba_to_d2d(surfaces.wallpaper, Some(1.0)))
+            {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: wall_rect,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    &wall_brush,
+                );
+            }
+
+            // Subtle ambient highlight patch inside mini-wallpaper
+            if let Ok(glow_brush) =
+                create_solid_brush(target, &rgba_to_d2d(Rgba::new(148, 178, 248, 48), None))
+            {
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: wall_rect.right - 26.0,
+                            y: wall_rect.top + 18.0,
+                        },
+                        radiusX: 28.0,
+                        radiusY: 18.0,
+                    },
+                    &glow_brush,
+                );
+            }
+
+            // Miniature GlazeClip panel in that theme's exact palette & geometry
+            let preview_frame = if theme == GlazeTheme::Pill {
+                PanelFrameMode::FloatingDeck
+            } else {
+                PanelFrameMode::FlushDocked
+            };
+            let preview_pal = ThemePalette::resolve_for_edge(
+                theme,
+                ctrl.settings.color_mode,
+                ctrl.settings.accent,
+                system_dark,
+                ctrl.reduce_transparency,
+                PanelEdge::Bottom,
+                preview_frame,
+            );
+
+            let is_pill = theme == GlazeTheme::Pill;
+            let mini_panel_rect = if is_pill {
+                D2D_RECT_F {
+                    left: wall_rect.left + 8.0,
+                    top: wall_rect.bottom - 36.0,
+                    right: wall_rect.right - 8.0,
+                    bottom: wall_rect.bottom - 6.0,
+                }
+            } else {
+                D2D_RECT_F {
+                    left: wall_rect.left,
+                    top: wall_rect.bottom - 34.0,
+                    right: wall_rect.right,
+                    bottom: wall_rect.bottom,
+                }
+            };
+            let mini_corners = if is_pill {
+                CornerMask::all()
+            } else {
+                PanelEdge::Bottom.docked_corners()
+            };
+            let mini_radius = if is_pill { 7.5 } else { 6.5 };
+
+            if let Ok(panel_geo) = create_directional_rounded_rect(
+                &self.d2d_factory,
+                mini_panel_rect,
+                mini_radius,
+                mini_corners,
+            ) {
+                if let Ok(pbg) =
+                    create_solid_brush(target, &rgba_to_d2d(preview_pal.panel_bg, None))
+                {
+                    target.FillGeometry(&panel_geo, &pbg, None);
+                }
+                if let Ok(pbr) =
+                    create_solid_brush(target, &rgba_to_d2d(preview_pal.panel_border, None))
+                {
+                    target.DrawGeometry(&panel_geo, &pbr, 1.0, None);
+                }
+            }
+
+            // Three miniature clip cards inside the miniature panel
+            let mini_pad = 5.0;
+            let mini_gap = 4.0;
+            let mini_w =
+                ((mini_panel_rect.right - mini_panel_rect.left) - mini_pad * 2.0 - mini_gap * 2.0)
+                    / 3.0;
+            if mini_w > 8.0 {
+                let cbg = create_solid_brush(target, &rgba_to_d2d(preview_pal.card_bg, None)).ok();
+                let cbr =
+                    create_solid_brush(target, &rgba_to_d2d(preview_pal.card_border, None)).ok();
+                let acc =
+                    create_solid_brush(target, &rgba_to_d2d(preview_pal.accent, Some(0.95))).ok();
+                for c_idx in 0..3 {
+                    let cx = mini_panel_rect.left + mini_pad + (c_idx as f32) * (mini_w + mini_gap);
+                    let crect = D2D_RECT_F {
+                        left: cx,
+                        top: mini_panel_rect.top + 6.0,
+                        right: cx + mini_w,
+                        bottom: mini_panel_rect.bottom - 5.0,
+                    };
+                    let crr = D2D1_ROUNDED_RECT {
+                        rect: crect,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    };
+                    if let Some(ref b) = cbg {
+                        target.FillRoundedRectangle(&crr, b);
+                    }
+                    if c_idx == 0 {
+                        if let Some(ref a) = acc {
+                            target.DrawRoundedRectangle(&crr, a, 1.1, None);
+                        }
+                    } else if let Some(ref b) = cbr {
+                        target.DrawRoundedRectangle(&crr, b, 0.8, None);
+                    }
+                }
+            }
+
+            // Selected checkmark badge on top-right of mini-wallpaper
+            if selected {
+                let badge_cx = wall_rect.right - 11.0;
+                let badge_cy = wall_rect.top + 11.0;
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: badge_cx,
+                            y: badge_cy,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    blue_brush,
+                );
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    GlazeIcon::Check,
+                    D2D_RECT_F {
+                        left: badge_cx - 5.0,
+                        top: badge_cy - 5.0,
+                        right: badge_cx + 5.0,
+                        bottom: badge_cy + 5.0,
+                    },
+                    white_brush,
+                    self.stroke_style.as_ref(),
+                );
+            }
+
+            // Theme title & subtitle
+            draw_text(
+                target,
+                theme.display_name(),
+                &self.font_label,
+                D2D_RECT_F {
+                    left: card_rect.left + 10.0,
+                    top: wall_rect.bottom + 7.0,
+                    right: card_rect.right - 8.0,
+                    bottom: wall_rect.bottom + 24.0,
+                },
+                fg_primary,
+            );
+            draw_text(
+                target,
+                theme.subtitle(),
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: card_rect.left + 10.0,
+                    top: wall_rect.bottom + 25.0,
+                    right: card_rect.right - 8.0,
+                    bottom: card_rect.bottom - 4.0,
+                },
+                fg_muted,
+            );
+
+            self.hits.push(HitRect {
+                rect: card_rect,
+                target: SettingsAction::SetTheme(theme),
+            });
+        }
+
+        // Color Mode & Accent Color grouped card below the 2-row theme grid
+        let lower_top = grid_top + 2.0 * (card_h + row_gap) + 8.0;
+        let lower_rect = D2D_RECT_F {
+            left,
+            top: lower_top,
+            right,
+            bottom: lower_top + 108.0,
+        };
+        self.draw_group_card(target, lower_rect, group_bg, edge_brush);
+
+        draw_text(
+            target,
+            "Color Mode",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: lower_top + 17.0,
+                right: left + 180.0,
+                bottom: lower_top + 38.0,
+            },
+            fg_primary,
+        );
+        let mode_items = [
+            (
+                "System",
+                ctrl.settings.color_mode == ColorMode::System,
+                SettingsAction::SetColorMode(ColorMode::System),
+            ),
+            (
+                "Dark",
+                ctrl.settings.color_mode == ColorMode::Dark,
+                SettingsAction::SetColorMode(ColorMode::Dark),
+            ),
+            (
+                "Light",
+                ctrl.settings.color_mode == ColorMode::Light,
+                SettingsAction::SetColorMode(ColorMode::Light),
+            ),
+        ];
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: (right - 228.0).max(left + 160.0),
+                top: lower_top + 11.0,
+                right: right - 16.0,
+                bottom: lower_top + 41.0,
+            },
+            &mode_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        let accent_row_y = lower_top + 54.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: accent_row_y,
+                right: right - 16.0,
+                bottom: accent_row_y + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Accent Color",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: accent_row_y + 18.0,
+                right: left + 180.0,
+                bottom: accent_row_y + 38.0,
+            },
+            fg_primary,
+        );
+
+        // 7 Accent swatch circles aligned to the right edge
+        let accents = AccentPreset::all();
+        let swatch_d = 20.0;
+        let swatch_gap = 10.0;
+        let total_w = (accents.len() as f32) * swatch_d + ((accents.len() - 1) as f32) * swatch_gap;
+        let start_x = (right - 16.0 - total_w).max(left + 140.0);
+        let center_y = accent_row_y + 27.0;
+
+        for (i, &accent) in accents.iter().enumerate() {
+            let cx = start_x + (i as f32) * (swatch_d + swatch_gap) + swatch_d * 0.5;
+            let active = ctrl.settings.accent == accent;
+            if let Ok(sw_brush) = create_solid_brush(target, &rgba_to_d2d(accent.rgba(), Some(1.0)))
+            {
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: center_y },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &sw_brush,
+                );
+            }
+            if active {
+                target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: center_y },
+                        radiusX: 12.5,
+                        radiusY: 12.5,
+                    },
+                    blue_brush,
+                    1.6,
+                    None,
+                );
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: center_y },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    },
+                    white_brush,
+                );
+            }
+            self.hits.push(HitRect {
+                rect: D2D_RECT_F {
+                    left: cx - 12.0,
+                    top: center_y - 12.0,
+                    right: cx + 12.0,
+                    bottom: center_y + 12.0,
+                },
+                target: SettingsAction::SetAccent(accent),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_panel_dock_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        _hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let card_top = 62.0;
+        let row_h = 54.0;
+        let card_rect = D2D_RECT_F {
+            left,
+            top: card_top,
+            right,
+            bottom: card_top + row_h * 4.0,
+        };
+        self.draw_group_card(target, card_rect, group_bg, edge_brush);
+
+        // Row 1: Dock Edge
+        draw_text(
+            target,
+            "Screen Edge",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: card_top + 18.0,
+                right: left + 180.0,
+                bottom: card_top + 38.0,
+            },
+            fg_primary,
+        );
+        let edge_items = [
+            (
+                "Bottom",
+                ctrl.settings.panel_edge == PanelEdge::Bottom,
+                SettingsAction::SetPanelEdge(PanelEdge::Bottom),
+            ),
+            (
+                "Left",
+                ctrl.settings.panel_edge == PanelEdge::Left,
+                SettingsAction::SetPanelEdge(PanelEdge::Left),
+            ),
+            (
+                "Top",
+                ctrl.settings.panel_edge == PanelEdge::Top,
+                SettingsAction::SetPanelEdge(PanelEdge::Top),
+            ),
+            (
+                "Right",
+                ctrl.settings.panel_edge == PanelEdge::Right,
+                SettingsAction::SetPanelEdge(PanelEdge::Right),
+            ),
+        ];
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: (right - 292.0).max(left + 160.0),
+                top: card_top + 12.0,
+                right: right - 16.0,
+                bottom: card_top + 42.0,
+            },
+            &edge_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        // Row 2: Frame Style
+        let r2 = card_top + row_h;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r2,
+                right: right - 16.0,
+                bottom: r2 + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Frame Mode",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r2 + 18.0,
+                right: left + 180.0,
+                bottom: r2 + 38.0,
+            },
+            fg_primary,
+        );
+        let frame_items = [
+            (
+                "Flush Docked",
+                ctrl.settings.frame_mode == PanelFrameMode::FlushDocked,
+                SettingsAction::SetFrameMode(PanelFrameMode::FlushDocked),
+            ),
+            (
+                "Floating Deck",
+                ctrl.settings.frame_mode == PanelFrameMode::FloatingDeck,
+                SettingsAction::SetFrameMode(PanelFrameMode::FloatingDeck),
+            ),
+        ];
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: (right - 252.0).max(left + 160.0),
+                top: r2 + 12.0,
+                right: right - 16.0,
+                bottom: r2 + 42.0,
+            },
+            &frame_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        // Row 3: Shelf Density
+        let r3 = card_top + row_h * 2.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r3,
+                right: right - 16.0,
+                bottom: r3 + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Shelf Density",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r3 + 18.0,
+                right: left + 180.0,
+                bottom: r3 + 38.0,
+            },
+            fg_primary,
+        );
+        let density_items = [
+            (
+                "Compact",
+                ctrl.settings.density == ShelfDensity::Compact,
+                SettingsAction::SetDensity(ShelfDensity::Compact),
+            ),
+            (
+                "Comfortable",
+                ctrl.settings.density == ShelfDensity::Comfortable,
+                SettingsAction::SetDensity(ShelfDensity::Comfortable),
+            ),
+            (
+                "Spacious",
+                ctrl.settings.density == ShelfDensity::Spacious,
+                SettingsAction::SetDensity(ShelfDensity::Spacious),
+            ),
+        ];
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: (right - 292.0).max(left + 160.0),
+                top: r3 + 12.0,
+                right: right - 16.0,
+                bottom: r3 + 42.0,
+            },
+            &density_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        // Row 4: Keep Panel Pinned
+        let r4 = card_top + row_h * 3.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r4,
+                right: right - 16.0,
+                bottom: r4 + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Keep Panel Pinned",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r4 + 10.0,
+                right: right - 72.0,
+                bottom: r4 + 28.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Stay visible after pasting or clicking outside the shelf (Ctrl+P)",
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r4 + 29.0,
+                right: right - 72.0,
+                bottom: r4 + row_h - 4.0,
+            },
+            fg_muted,
+        );
+        self.draw_capsule_switch(
+            target,
+            right - 16.0,
+            r4 + row_h * 0.5,
+            ctrl.settings.panel_pinned,
+            surfaces,
+            blue_brush,
+            white_brush,
+            SettingsAction::TogglePanelPinned,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_pinboards_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left,
+                top: 62.0,
+                right: left + 148.0,
+                bottom: 92.0,
+            },
+            "New Pinboard",
+            true,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::CreateQuickPinboard,
+        );
+
+        let card_top = 108.0;
+        let visible_count = ctrl.collections.len().min(8);
+        let card_h = if visible_count == 0 {
+            64.0
+        } else {
+            (visible_count as f32) * 46.0
+        };
+        let card_rect = D2D_RECT_F {
+            left,
+            top: card_top,
+            right,
+            bottom: card_top + card_h,
+        };
+        self.draw_group_card(target, card_rect, group_bg, edge_brush);
+
+        if visible_count == 0 {
+            draw_text(
+                target,
+                "No pinboards yet. Click 'New Pinboard' to organize clips into collections.",
+                &self.font_body,
+                D2D_RECT_F {
+                    left: left + 16.0,
+                    top: card_top + 22.0,
+                    right: right - 16.0,
+                    bottom: card_rect.bottom - 12.0,
+                },
+                fg_secondary,
+            );
+            return;
+        }
+
+        for (idx, col) in ctrl.collections.iter().take(8).enumerate() {
+            let ry = card_top + (idx as f32) * 46.0;
+            if idx > 0 {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: left + 16.0,
+                        top: ry,
+                        right: right - 16.0,
+                        bottom: ry + 1.0,
+                    },
+                    rule_brush,
+                );
+            }
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Folder,
+                D2D_RECT_F {
+                    left: left + 16.0,
+                    top: ry + 15.0,
+                    right: left + 32.0,
+                    bottom: ry + 31.0,
+                },
+                fg_secondary,
+                self.stroke_style.as_ref(),
+            );
+            draw_text(
+                target,
+                &col.collection.name,
+                &self.font_label,
+                D2D_RECT_F {
+                    left: left + 40.0,
+                    top: ry + 14.0,
+                    right: right - 104.0,
+                    bottom: ry + 36.0,
+                },
+                fg_primary,
+            );
+            self.draw_action_button(
+                target,
+                D2D_RECT_F {
+                    left: right - 92.0,
+                    top: ry + 9.0,
+                    right: right - 16.0,
+                    bottom: ry + 37.0,
+                },
+                "Delete",
+                false,
+                hover_bg,
+                edge_brush,
+                blue_brush,
+                fg_primary,
+                white_brush,
+                surfaces,
+                SettingsAction::DeletePinboard(col.collection.id.clone()),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_privacy_vault_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let card_top = 62.0;
+        let card_rect = D2D_RECT_F {
+            left,
+            top: card_top,
+            right,
+            bottom: card_top + 168.0,
+        };
+        self.draw_group_card(target, card_rect, group_bg, edge_brush);
+
+        // Row 1: Pause Clipboard Recording
+        draw_text(
+            target,
+            "Pause Clipboard Recording",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: card_top + 10.0,
+                right: right - 72.0,
+                bottom: card_top + 28.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Temporarily stop capturing new clipboard items",
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: card_top + 29.0,
+                right: right - 72.0,
+                bottom: card_top + 48.0,
+            },
+            fg_muted,
+        );
+        self.draw_capsule_switch(
+            target,
+            right - 16.0,
+            card_top + 27.0,
+            ctrl.policy.paused,
+            surfaces,
+            blue_brush,
+            white_brush,
+            SettingsAction::TogglePauseRecording,
+        );
+
+        // Row 2: Vault status + Lock Vault Now
+        let r2 = card_top + 54.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r2,
+                right: right - 16.0,
+                bottom: r2 + 1.0,
+            },
+            rule_brush,
+        );
+        let is_locked = ctrl.vault_session.is_locked();
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            if is_locked {
+                GlazeIcon::Lock
+            } else {
+                GlazeIcon::Unlock
+            },
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r2 + 18.0,
+                right: left + 34.0,
+                bottom: r2 + 36.0,
+            },
+            fg_secondary,
+            self.stroke_style.as_ref(),
+        );
+        draw_text(
+            target,
+            if is_locked {
+                "Encrypted Vault: Locked"
+            } else {
+                "Encrypted Vault: Unlocked"
+            },
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 42.0,
+                top: r2 + 18.0,
+                right: right - 156.0,
+                bottom: r2 + 38.0,
+            },
+            fg_primary,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 144.0,
+                top: r2 + 13.0,
+                right: right - 16.0,
+                bottom: r2 + 41.0,
+            },
+            "Lock Vault Now",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::LockVaultNow,
+        );
+
+        // Row 3: Auto-lock & Secret Guard policy summary
+        let r3 = card_top + 108.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r3,
+                right: right - 16.0,
+                bottom: r3 + 1.0,
+            },
+            rule_brush,
+        );
+        let policy_text = format!(
+            "XChaCha20-Poly1305 + Argon2id · Idle Auto-Lock: {}s · Secret Clipboard Auto-Clear: {}s",
+            ctrl.settings.vault_idle_secs, ctrl.settings.vault_clear_secs
+        );
+        draw_text(
+            target,
+            &policy_text,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r3 + 20.0,
+                right: right - 16.0,
+                bottom: card_rect.bottom - 10.0,
+            },
+            fg_secondary,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_sync_updates_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        ctrl: &AppController,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        rule_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let card_top = 62.0;
+        let card_rect = D2D_RECT_F {
+            left,
+            top: card_top,
+            right,
+            bottom: card_top + 162.0,
+        };
+        self.draw_group_card(target, card_rect, group_bg, edge_brush);
+
+        draw_text(
+            target,
+            &format!("Device ID: {}", ctrl.device_id),
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: card_top + 16.0,
+                right: right - 16.0,
+                bottom: card_top + 38.0,
+            },
+            fg_primary,
+        );
+
+        let r2 = card_top + 52.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r2,
+                right: right - 16.0,
+                bottom: r2 + 1.0,
+            },
+            rule_brush,
+        );
+        let pairing_sub = match &ctrl.active_pairing_offer {
+            Some(offer) => format!("Active Pairing Code: {}", offer.compact_code),
+            None => "LAN & Tailscale P2P Noise-framed encrypted sync".to_string(),
+        };
+        draw_text(
+            target,
+            "Peer Pairing",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r2 + 9.0,
+                right: right - 186.0,
+                bottom: r2 + 27.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            &pairing_sub,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r2 + 28.0,
+                right: right - 186.0,
+                bottom: r2 + 48.0,
+            },
+            fg_muted,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 174.0,
+                top: r2 + 13.0,
+                right: right - 16.0,
+                bottom: r2 + 41.0,
+            },
+            "Generate Pairing Code",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::GeneratePairingOffer,
+        );
+
+        let r3 = card_top + 106.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r3,
+                right: right - 16.0,
+                bottom: r3 + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Signed Updates",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r3 + 16.0,
+                right: right - 174.0,
+                bottom: r3 + 38.0,
+            },
+            fg_primary,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 160.0,
+                top: r3 + 13.0,
+                right: right - 16.0,
+                bottom: r3 + 41.0,
+            },
+            "Check for Updates",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::CheckForUpdates,
+        );
+        let _ = fg_secondary;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_about_section(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        left: f32,
+        right: f32,
+        surfaces: &SettingsSurfaces,
+        group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        edge_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        blue_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_primary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_secondary: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let card_rect = D2D_RECT_F {
+            left,
+            top: 62.0,
+            right,
+            bottom: 290.0,
+        };
+        self.draw_group_card(target, card_rect, group_bg, edge_brush);
+
+        let badge = D2D_RECT_F {
+            left: left + 20.0,
+            top: card_rect.top + 20.0,
+            right: left + 76.0,
+            bottom: card_rect.top + 76.0,
+        };
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: badge,
+                radiusX: 14.0,
+                radiusY: 14.0,
+            },
+            blue_brush,
+        );
+        draw_icon(
+            &self.d2d_factory,
+            target,
+            GlazeIcon::Sparkles,
+            D2D_RECT_F {
+                left: badge.left + 13.0,
+                top: badge.top + 13.0,
+                right: badge.right - 13.0,
+                bottom: badge.bottom - 13.0,
+            },
+            white_brush,
+            self.stroke_style.as_ref(),
+        );
+
+        draw_text(
+            target,
+            "GlazeClip v0.3.0",
+            &self.font_heading,
+            D2D_RECT_F {
+                left: badge.right + 16.0,
+                top: card_rect.top + 22.0,
+                right: right - 20.0,
+                bottom: card_rect.top + 48.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Oyenza Craft × PastePal Flow",
+            &self.font_label,
+            D2D_RECT_F {
+                left: badge.right + 16.0,
+                top: card_rect.top + 50.0,
+                right: right - 20.0,
+                bottom: card_rect.top + 72.0,
+            },
+            fg_secondary,
+        );
+        draw_text(
+            target,
+            "100% Native Rust · Win32 + Direct2D + DirectWrite · SQLite FTS5\nZero-telemetry · RAM-only Secret Guard · XChaCha20-Poly1305 Vault · P2P Noise Sync",
+            &self.font_body,
+            D2D_RECT_F {
+                left: left + 20.0,
+                top: badge.bottom + 20.0,
+                right: right - 20.0,
+                bottom: badge.bottom + 76.0,
+            },
+            fg_muted,
+        );
+
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: left + 20.0,
+                top: card_rect.bottom - 48.0,
+                right: left + 168.0,
+                bottom: card_rect.bottom - 20.0,
+            },
+            "Check for Updates",
+            true,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::CheckForUpdates,
+        );
+    }
 }
 
 struct SettingsWindowContext {
@@ -776,10 +2265,11 @@ struct SettingsWindowContext {
     panel_hwnd: HWND,
     host_slot: Arc<Mutex<Option<isize>>>,
     renderer: Mutex<SettingsRenderer>,
+    mouse_tracking: AtomicBool,
     system_dark: bool,
 }
 
-/// Zero-idle-RAM manager for the native Win32 + Direct2D Settings window.
+/// Zero-idle-RAM manager for the native Win32 + Direct2D `Advanced settings` window.
 /// Allocates the window and Direct2D resources on `open()` and destroys them on close.
 pub struct SettingsWindowHost {
     hwnd_slot: Arc<Mutex<Option<isize>>>,
@@ -792,14 +2282,13 @@ impl SettingsWindowHost {
         }
     }
 
-    /// Opens the Settings window (or focuses it if already open).
+    /// Opens the `Advanced settings` window (`840×580`), or focuses it if already open.
     pub fn open(
         &self,
         controller: Arc<Mutex<AppController>>,
         panel_hwnd: HWND,
         system_dark: bool,
     ) -> Result<(), String> {
-        // If already open, bring to foreground.
         if let Ok(slot) = self.hwnd_slot.lock() {
             if let Some(raw) = *slot {
                 let existing = HWND(raw as *mut std::ffi::c_void);
@@ -814,11 +2303,17 @@ impl SettingsWindowHost {
         }
 
         let renderer = SettingsRenderer::new()?;
+        let is_light = controller
+            .lock()
+            .map(|c| c.palette(system_dark).is_light)
+            .unwrap_or(!system_dark);
+
         let ctx = Box::new(SettingsWindowContext {
             controller: Arc::clone(&controller),
             panel_hwnd,
             host_slot: Arc::clone(&self.hwnd_slot),
             renderer: Mutex::new(renderer),
+            mouse_tracking: AtomicBool::new(false),
             system_dark,
         });
         let ctx_ptr = Box::into_raw(ctx);
@@ -844,7 +2339,7 @@ impl SettingsWindowHost {
             let hwnd = match CreateWindowExW(
                 Default::default(),
                 class_name,
-                w!("GlazeClip Settings"),
+                w!("Advanced settings"),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                 x,
                 y,
@@ -868,7 +2363,7 @@ impl SettingsWindowHost {
             if let Ok(mut ctrl) = controller.lock() {
                 ctrl.settings_open = true;
             }
-            let _ = apply_dwm_glass(hwnd, system_dark, true);
+            let _ = apply_dwm_glass(hwnd, !is_light, true);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
@@ -909,13 +2404,53 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            if !ctx.mouse_tracking.swap(true, Ordering::Relaxed) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let changed = ctx
+                .renderer
+                .lock()
+                .map(|mut r| r.set_hover_pos(Some((x, y))))
+                .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            ctx.mouse_tracking.store(false, Ordering::Relaxed);
+            let changed = ctx
+                .renderer
+                .lock()
+                .map(|mut r| r.set_hover_pos(None))
+                .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let action = ctx.renderer.lock().ok().and_then(|r| r.hit_test(x, y));
             if let Some(action) = action {
-                if let Ok(mut ctrl) = ctx.controller.lock() {
+                let is_light = if let Ok(mut ctrl) = ctx.controller.lock() {
                     apply_settings_action(&mut ctrl, action);
+                    Some(ctrl.palette(ctx.system_dark).is_light)
+                } else {
+                    None
+                };
+                if let Some(light) = is_light {
+                    let _ = apply_dwm_glass(hwnd, !light, true);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 let _ = PostMessageW(

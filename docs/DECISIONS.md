@@ -1,6 +1,6 @@
 # GlazeClip Architectural Decision Records (ADRs)
 
-This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`) and v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`). All ADRs are accepted and binding across all crates in the workspace.
+This document records the settled architectural decisions for GlazeClip MVP v0.1 (`ADR-001`–`ADR-011`), v0.2 "Obsidian & Prism" (`ADR-012`–`ADR-018`), and v0.3 "Oyenza Craft × PastePal Flow" (`ADR-019`–`ADR-024`). All ADRs are accepted and binding across all crates in the workspace.
 
 ---
 
@@ -250,3 +250,113 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - Update `.github/workflows/release.yml` so the `v0.2.0` Universal `.dmg` release pipeline copies `crates/glazeclip/assets/AppIcon.icns` into `dist/GlazeClip.app/Contents/Resources/AppIcon.icns` before `codesign` and `hdiutil`.
 - **Consequences:**
   - One-command local `.app` bundling for development/testing and complete icon-bearing Universal `.dmg` artifacts on tagged GitHub Releases.
+
+---
+
+## ADR-019: Oyenza-Grade `Advanced settings` Visual Architecture
+
+- **Status:** accepted (2026-11-29)
+- **Context:** v0.2 introduced a zero-idle native Settings window (ADR-016), but standard form controls and generic gray panes lack the calm hierarchy, visual scannability, and native macOS polish expected of a craft desktop utility.
+- **Decision:** Elevate the native Settings window (`Advanced settings`) to an Oyenza-grade visual architecture backed by shared `SettingsSurfaces` tokens in `glaze-core::theme`:
+  - **Window Geometry:** Fixed ergonomic `840×580` pt split-pane layout (navigation sidebar + scrollable grouped detail canvas), preserving ADR-016's zero-idle lazy allocation/free lifecycle and SQLite `settings_kv` persistence.
+  - **Exact Surface Hierarchy (`SettingsSurfaces`):**
+    - **Dark:** ground `#1C1C1E`, sidebar `#242426`, grouped surface `#2C2C2E`, hover `#333336`, press `#3A3A3D`, hairline rule `white 8%`, edge `white 10%`, preview wallpaper `#3B4A7A`, accent blue `#0A84FF`.
+    - **Light:** ground `#F2F2F7`, sidebar `#E6E6EB`, grouped surface `#FFFFFF`, hover `#F7F7F9`, press `#EDEDF1`, hairline rule `black 8%`, edge `black 10%`, preview wallpaper `#3B4A7A`, accent blue `#007AFF`.
+  - **Sidebar Navigation:** Each section row displays a `22×22` pt rounded-square colored icon tile containing a crisp monochrome white `GlazeIcon` glyph, with **`About`** pinned cleanly to the bottom of the sidebar.
+  - **Native Craft Controls:** Apple-style capsule toggle switches, 3-column mini-wallpaper theme preview cards (showing flush vs floating geometry over `#3B4A7A`), and crisp segmented pickers for edge, density, and appearance choices.
+- **Consequences:**
+  - Settings feel indistinguishable from a flagship native Apple/Oyenza utility in both Light and Dark appearances with zero WebView overhead.
+  - macOS AppKit and Windows Direct2D/Win32 share identical surface and spacing tokens from `glaze-core::theme`.
+
+---
+
+## ADR-020: Zero-Emoji Vector Icon System & Borderless Chrome Toolbar Controls
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Mixing Unicode emojis (`⚙️`, `📌`, `🔍`, etc.) into native desktop UI produces inconsistent cross-OS baselines, low-contrast muddy tints, and an unmistakable generic AI-generated look. Wrapping every top-bar icon inside heavy bordered boxes adds visual clutter and steals horizontal breathing room from Pinboard tabs.
+- **Decision:** Replace all UI emojis and boxed toolbar icon buttons with a pure-Rust vector icon pipeline and borderless chrome controls:
+  - **Pure-Rust SVG Path Engine (`glaze-core::svgpath`):** Parse standard SVG `d` strings (`M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `A/a`, `Z/z`) into normalized `Move`/`Line`/`Cubic`/`Close` commands (`SvgPath`) consumable directly by Core Graphics (`CGPath`) and Direct2D (`ID2D1PathGeometry`).
+  - **24×24 Vector Icon Catalog (`glaze-core::icons::GlazeIcon`):** Define crisp, monochrome `24×24` vector icons modeled after MIT Oyenza Studio for every chrome button, settings sidebar tile, card content type, and context-menu row — **zero Unicode emojis anywhere in the UI**.
+  - **Borderless Chrome Toolbar Controls:** Toolbar controls (`Search`, `Filter`, `Pin`, `Edge`, `Frame`, `Settings`) render as pure monochrome glyphs with **no outline or box frames**, revealing only a subtle translucent hover/active wash on pointer interaction or active state.
+- **Consequences:**
+  - Razor-sharp, Retina/HiDPI-ready vector icons across macOS and Windows with zero external icon font or PNG asset bloat.
+  - The top chrome bar reads as calm, intentional native software rather than a cluttered web toolbar.
+
+---
+
+## ADR-021: Flush Screen-Edge Docking with Directional Corner Rounding & Oyenza Glass / Pill Themes
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Floating every docked panel off the screen edge wastes edge Fitts's Law targets and looks detached when users prefer a docked shelf, whereas rounding all four corners on a flush-docked panel creates awkward dark corner wedges against the screen bezel. Furthermore, macOS `NSWindow` defaults clamp frames inside `visibleFrame` and `NSGlassEffectView` applies uniform corner curvature unless handled explicitly.
+- **Decision:** Introduce directional corner rounding (`CornerMask`) for flush screen-edge docking alongside first-class Oyenza **Glass** and **Pill** themes in `glaze-core::theme`:
+  - **Directional `CornerMask` (`PanelEdge::docked_corners()`):**
+    - `Bottom` → top-left & top-right rounded only (`16 px`), flush (`0 px` margin) to the bottom screen pixel.
+    - `Top` → bottom-left & bottom-right rounded only, flush to the top screen edge.
+    - `Left` → top-right & bottom-right rounded only, flush to the left screen edge.
+    - `Right` → top-left & bottom-left rounded only, flush to the right screen edge.
+  - **macOS Flush Mechanics:** Override `constrainFrameRect:toScreen:` as a pass-through so the `NSPanel` reaches pixel `0` at any screen edge, and apply the **`NSGlassEffectView` edge-oversize trick** (extending the glass view past the docked edge inside a clipped container) so flat docked edges remain razor-flush without inner corner gaps.
+  - **5 Signature Themes (`GlazeTheme`):**
+    1. **Glass** *(default; `GlazeTheme::LiquidGlaze` retained as internal/serde migration alias)* — Oyenza frosted glass docked flush to the screen edge (`FlushDocked` default, `0 px` margin, directional `CornerMask`).
+    2. **Pill** (`GlazeTheme::Pill`) — Oyenza floating pill positioned `12 px` off the screen edge with all 4 corners rounded (`CornerMask::all()`, `18 px` radius), soft shadow, and fine specular rim.
+    3. **Obsidian Ceramic** (`GlazeTheme::ObsidianCeramic`) — deep matte ceramic dark surface with crisp hairline specular borders.
+    4. **Alabaster Studio** (`GlazeTheme::AlabasterStudio`) — warm, high-legibility studio light surface.
+    5. **Tokyo Dusk** (`GlazeTheme::TokyoDusk`) — twilight indigo-slate palette with luminous accents.
+- **Consequences:**
+  - Out-of-the-box `Glass` feels seamlessly fused to the display bezel on all four edges, while switching to `Pill` immediately yields a floating 4-corner pill without manual frame-mode tweaking.
+  - Existing v0.2 saved `liquid_glaze` preferences migrate cleanly to `Glass`.
+
+---
+
+## ADR-022: PastePal 1:1 Keyboard & Auto-Scroll Flow
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Power users expect single-chord paste of recent clips (`⌘1`–`⌘9`), dedicated keyboard shortcuts for switching tabs without colliding with quick-paste numbers, reliable viewport tracking when arrowing through long strips, and instant search focus.
+- **Decision:** Adopt a PastePal 1:1 keyboard navigation and auto-scroll contract in `AppController` and native panel event handlers:
+  - **Instant Clip Paste (`⌘1`–`⌘9` / `Ctrl+1`–`9`):** Immediately copies and Direct Auto-Pastes the 1st through 9th newest visible clips; cards 1–9 display crisp blue `⌘1`..`⌘9` shortcut badges.
+  - **Instant Plain-Text Paste (`⇧⌘1`–`⇧⌘9` / `Ctrl+Shift+1`–`9`):** Immediately copies and pastes clips 1–9 as plain text.
+  - **Tab Switching (`Tab` / `⇧Tab` or `⌘[` / `⌘]`):** Cycles forward and backward across History, Favorites, Vault, and Pinboards/Collections without conflicting with `⌘1`–`⌘9`.
+  - **Arrow Navigation with Auto-Scroll-Into-View:** `←`/`→` (horizontal `Bottom`/`Top` deck) and `↑`/`↓` (vertical `Left`/`Right` deck) advance selection and smoothly keep the selected card fully within the visible viewport.
+  - **Instant Search & Home Jump:** `⌘F` (`Ctrl+F`) focuses the search input immediately; `Home` or `⌘←` (`Ctrl+Home`) jumps selection and scroll offset back to the newest clip.
+- **Consequences:**
+  - Muscle memory from PastePal transfers 1:1 to GlazeClip, cutting multi-clip retrieval down to a single key chord.
+  - Selected cards can never drift off-screen during rapid keyboard navigation.
+
+---
+
+## ADR-023: Dual-Trigger Card Action Menu
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Right-click-only context menus hide secondary actions (plain-text copy, transforms, collection assignment, Vault promotion) from trackpad and keyboard users, while permanent per-card toolbars clutter compact cards.
+- **Decision:** Provide a unified native card action menu reachable via **two triggers**:
+  1. **Two-finger right-click** anywhere on a clip card.
+  2. **Bottom-right gear icon** (`GlazeIcon::Gear`) revealed cleanly on the currently selected or hovered card.
+  Every row renders a monochrome vector template icon (`GlazeIcon` with `setTemplate(true)` on macOS / tinted vector path on Windows) paired with its keyboard equivalent:
+  - `Copy ⌘C`
+  - `Copy as Plain Text ⇧⌘C`
+  - `Paste ↵`
+  - `Paste as Plain Text ⇧↵`
+  - `Add to collection ▸`
+  - `View Space`
+  - `View as Plain Text ⇧Space`
+  - `Pin / Lock ⌘L`
+  - `Transform ▸` (`Strip Tracking URL`, `Trim Whitespace`, `UPPERCASE`, `lowercase` via `glaze-core::transform::TextTransform`)
+  - `Save to Vault`
+  - `Delete ⌫`
+- **Consequences:**
+  - Full clip power actions remain one click or right-click away without adding permanent visual noise to unselected cards.
+  - All transforms stay explicit, pure-Rust, and deterministic across platforms.
+
+---
+
+## ADR-024: Anti-Slop Responsive & Visual Discipline
+
+- **Status:** accepted (2026-11-29)
+- **Context:** Rapid feature additions across multiple themes, orientations, and settings panes can easily introduce AI-slop artifacts — emojis in chrome, double-bordered icon boxes, clipped controls in narrow Left/Right docked modes, low-contrast text over glass, or cramped click targets.
+- **Decision:** Enforce an explicit Anti-Slop responsive and visual contract across `glaze-core`, `crates/glazeclip/src/mac/`, and `crates/glazeclip/src/win/`:
+  - **Zero Emojis:** No Unicode emojis in chrome, cards, settings sidebar tiles, or menus; use `GlazeIcon` vector geometry exclusively (ADR-020).
+  - **Zero Boxed Toolbar Icon Frames:** Top chrome icon controls render borderless glyphs with subtle hover wash only (ADR-020).
+  - **Adaptive Horizontal / Vertical Reflow:** Following `antislop-layoutmobile` discipline, `Bottom`/`Top` horizontal strips and `Left`/`Right` vertical stacks reflow header rows, tab strips, and card metrics cleanly with zero overflow, clipping, or overlapping labels across all 3 `ShelfDensity` tiers.
+  - **WCAG 4.5:1 Contrast Floor:** Every text/background pair across all 5 `GlazeTheme` presets, Light/Dark modes, and `SettingsSurfaces` meets at least WCAG 2.2 AA `4.5:1` contrast (with `Reduce Transparency` solid fallbacks preserved).
+  - **Generous Hit Areas:** Interactive toolbar icons, sidebar rows, switches, card action triggers, and menu rows maintain comfortable, non-cramped pointer targets with consistent concentric spacing.
+- **Consequences:**
+  - Every orientation, density, and theme ships with coherent visual craft and accessible ergonomics rather than brittle single-layout assumptions.
