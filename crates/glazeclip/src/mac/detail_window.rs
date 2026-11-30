@@ -7,7 +7,11 @@
 //! to preserve 0% idle CPU and minimal RAM.
 
 use std::cell::RefCell;
+use std::ptr::NonNull;
+use std::sync::mpsc;
+use std::thread;
 
+use block2::RcBlock;
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::{ClipKind, Rgba};
 use glaze_core::theme::{format_byte_size, SettingsSurfaces, ThemePalette};
@@ -28,12 +32,13 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGMutablePath};
 use objc2_foundation::{
     NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSTimer,
 };
 
 use crate::controller::AppController;
 use crate::mac::glass::system_is_dark;
 use crate::mac::icons::draw_icon;
-use crate::mac::keychain::MacSecretStore;
+use crate::mac::keychain::{authenticate_device_owner, biometry_label, MacSecretStore};
 use crate::mac::panel::{
     cached_app_icon, cached_thumbnail, refresh_strip, schedule_auto_hide_after_copy,
     trigger_copy_feedback, with_controller,
@@ -49,8 +54,11 @@ const EDIT_H: CGFloat = 360.0;
 const RENAME_W: CGFloat = 360.0;
 const RENAME_H: CGFloat = 148.0;
 
-const VAULT_W: CGFloat = 404.0;
-const VAULT_H: CGFloat = 224.0;
+const VAULT_W: CGFloat = 436.0;
+const VAULT_H: CGFloat = 232.0;
+
+const RECOVERY_W: CGFloat = 460.0;
+const RECOVERY_H: CGFloat = 216.0;
 
 #[derive(Clone)]
 struct DetailSnapshot {
@@ -112,14 +120,23 @@ struct VaultUnlockHandle {
     error_message: Option<String>,
 }
 
+struct RecoveryPasskeyHandle {
+    window: Retained<NSWindow>,
+    passkey: zeroize::Zeroizing<String>,
+    _delegate: Retained<AuxWindowDelegate>,
+    _target: Retained<AuxActionTarget>,
+}
+
 thread_local! {
     static DETAIL_WIN: RefCell<Option<DetailWindowHandle>> = const { RefCell::new(None) };
     static EDIT_WIN: RefCell<Option<EditWindowHandle>> = const { RefCell::new(None) };
     static RENAME_WIN: RefCell<Option<RenameWindowHandle>> = const { RefCell::new(None) };
     static VAULT_WIN: RefCell<Option<VaultUnlockHandle>> = const { RefCell::new(None) };
+    static RECOVERY_WIN: RefCell<Option<RecoveryPasskeyHandle>> = const { RefCell::new(None) };
+    static BIO_POLL_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
 }
 
-/// Returns `true` if Detail, Edit, Pinboard Rename, or Vault Unlock floating windows are open.
+/// Returns `true` if Detail, Edit, Pinboard Rename, Vault Unlock, or Recovery Passkey windows are open.
 pub fn is_auxiliary_window_open() -> bool {
     let d = DETAIL_WIN.with(|s| {
         s.borrow()
@@ -141,7 +158,12 @@ pub fn is_auxiliary_window_open() -> bool {
             .as_ref()
             .is_some_and(|h| h.window.isVisible() || h.window.isKeyWindow())
     });
-    d || e || r || v
+    let rec = RECOVERY_WIN.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|h| h.window.isVisible() || h.window.isKeyWindow())
+    });
+    d || e || r || v || rec
 }
 
 /// Closes Detail and Edit windows (used on Esc cascade or panel hide).
@@ -149,6 +171,14 @@ pub fn close_detail_and_edit_windows() {
     close_detail_window();
     close_edit_window();
     close_vault_unlock_window();
+    close_recovery_passkey_window();
+}
+
+pub fn close_recovery_passkey_window() {
+    let win = RECOVERY_WIN.with(|s| s.borrow_mut().take().map(|h| h.window));
+    if let Some(w) = win {
+        w.orderOut(None);
+    }
 }
 
 pub fn close_vault_unlock_window() {
@@ -829,21 +859,22 @@ pub fn open_unlock_vault_window() {
     input.setPlaceholderString(Some(&NSString::from_str(if is_setup {
         "Choose a strong master passphrase…"
     } else {
-        "Enter master passphrase…"
+        "Master passphrase or glaze-pk-… recovery passkey"
     })));
     root.addSubview(&input);
 
-    // Optional macOS Keychain remember toggle
+    // Optional Touch ID + macOS Keychain enrollment checkbox
+    let bio_label = biometry_label();
     let remember_checkbox = unsafe {
         NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("Remember master key in macOS Keychain"),
+            &NSString::from_str(&format!("Enable {bio_label} + macOS Keychain unlock")),
             None,
             None,
             mtm,
         )
     };
     remember_checkbox.setFrame(NSRect::new(
-        NSPoint::new(18.0, 136.0),
+        NSPoint::new(18.0, 140.0),
         NSSize::new(VAULT_W - 36.0, 20.0),
     ));
     remember_checkbox.setState(NSControlStateValueOn);
@@ -852,10 +883,11 @@ pub fn open_unlock_vault_window() {
     let btn_y = VAULT_H - 44.0;
     let has_keychain = !is_setup && MacSecretStore::new().has_keychain_entry();
     if has_keychain {
+        let bio_btn_title = format!("Unlock with {bio_label}");
         let quick_btn = make_button(
             mtm,
-            "Quick Unlock",
-            NSRect::new(NSPoint::new(18.0, btn_y), NSSize::new(112.0, 28.0)),
+            &bio_btn_title,
+            NSRect::new(NSPoint::new(18.0, btn_y), NSSize::new(152.0, 28.0)),
             &target,
             sel!(auxQuickUnlockVault:),
         );
@@ -931,7 +963,7 @@ fn commit_vault_unlock() {
     }
 
     let result = with_controller(|ctrl| {
-        ctrl.unlock_vault_returning_key(passphrase.as_bytes(), Argon2Params::default())
+        ctrl.unlock_vault_with_secret_input(&passphrase, Argon2Params::default())
     });
 
     match result {
@@ -943,7 +975,10 @@ fn commit_vault_unlock() {
                 let _ = store.clear_master_key();
             }
             close_vault_unlock_window();
-            trigger_copy_feedback(None, Some("Vault unlocked"));
+            let toast = with_controller(|c| c.toast_message.clone())
+                .flatten()
+                .unwrap_or_else(|| "Vault unlocked".to_string());
+            trigger_copy_feedback(None, Some(&toast));
             refresh_strip();
             refresh_settings_window();
         }
@@ -956,24 +991,180 @@ fn commit_vault_unlock() {
     }
 }
 
-fn commit_quick_unlock_vault() {
-    let store = MacSecretStore::new();
-    match store.unseal_master_key("Unlock GlazeClip Vault") {
-        Ok(raw_key) => {
-            let res = with_controller(|ctrl| ctrl.unlock_vault_with_raw_key(raw_key));
-            match res {
-                Some(Ok(())) => {
-                    close_vault_unlock_window();
-                    trigger_copy_feedback(None, Some("Vault unlocked via Keychain"));
-                    refresh_strip();
-                    refresh_settings_window();
+/// Triggers native macOS `LocalAuthentication` (`Touch ID` / `Apple Watch` / login passcode)
+/// on a background thread (never freezing AppKit) and unseals the Keychain master key on success.
+pub fn trigger_biometric_vault_unlock() {
+    let already_pending = BIO_POLL_TIMER.with(|t| t.borrow().is_some());
+    if already_pending {
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<zeroize::Zeroizing<[u8; 32]>, String>>();
+    let _ = thread::Builder::new()
+        .name("glaze-local-auth".to_string())
+        .spawn(move || {
+            let res =
+                authenticate_device_owner("unlock your GlazeClip encrypted Vault").and_then(|()| {
+                    let store = MacSecretStore::new();
+                    store
+                        .unseal_master_key("Unlock GlazeClip Vault")
+                        .map_err(|e| format!("Keychain unlock failed: {e}"))
+                });
+            let _ = tx.send(res);
+        });
+
+    let bio_name = biometry_label();
+    let block = RcBlock::new(move |timer: NonNull<NSTimer>| match rx.try_recv() {
+        Ok(outcome) => {
+            unsafe { timer.as_ref().invalidate() };
+            BIO_POLL_TIMER.with(|slot| *slot.borrow_mut() = None);
+            match outcome {
+                Ok(raw_key) => {
+                    let res = with_controller(|ctrl| ctrl.unlock_vault_with_raw_key(raw_key));
+                    match res {
+                        Some(Ok(())) => {
+                            close_vault_unlock_window();
+                            trigger_copy_feedback(
+                                None,
+                                Some(&format!("Vault unlocked with {bio_name}")),
+                            );
+                            refresh_strip();
+                            refresh_settings_window();
+                        }
+                        Some(Err(e)) => set_vault_unlock_error(&e),
+                        None => close_vault_unlock_window(),
+                    }
                 }
-                Some(Err(e)) => set_vault_unlock_error(&e),
-                None => close_vault_unlock_window(),
+                Err(e) => set_vault_unlock_error(&e),
             }
         }
-        Err(e) => set_vault_unlock_error(&format!("Keychain unlock failed: {e}")),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            unsafe { timer.as_ref().invalidate() };
+            BIO_POLL_TIMER.with(|slot| *slot.borrow_mut() = None);
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+    });
+
+    let timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.04, true, &block) };
+    BIO_POLL_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+}
+
+fn commit_quick_unlock_vault() {
+    trigger_biometric_vault_unlock();
+}
+
+/// Opens a sleek one-time floating sheet displaying a newly generated offline Recovery Passkey
+/// (`glaze-pk-…`) so the user can copy it into Apple Passwords / 1Password (ADR-040).
+pub fn open_recovery_passkey_window(passkey: zeroize::Zeroizing<String>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    close_recovery_passkey_window();
+
+    let sys_dark = system_is_dark(mtm);
+    let palette = with_controller(|c| c.palette(sys_dark)).unwrap_or_else(|| {
+        ThemePalette::resolve_for_edge(
+            glaze_core::theme::GlazeTheme::LiquidGlaze,
+            glaze_core::theme::ColorMode::System,
+            glaze_core::theme::AccentPreset::Cyan,
+            sys_dark,
+            false,
+            glaze_core::theme::PanelEdge::Bottom,
+            glaze_core::theme::PanelFrameMode::FlushDocked,
+        )
+    });
+    let sf = SettingsSurfaces::for_appearance(palette.is_light);
+
+    let frame = centered_frame(mtm, RECOVERY_W, RECOVERY_H);
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::FullSizeContentView;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str("Offline Recovery Passkey"));
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(true);
+    window.setLevel(30);
+    unsafe {
+        window.setReleasedWhenClosed(false);
     }
+    apply_appearance(&window, &palette);
+
+    let root_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(RECOVERY_W, RECOVERY_H));
+    let root = RecoveryPasskeyContainerView::new(mtm, root_rect);
+    let target = AuxActionTarget::new(mtm);
+
+    // Selectable read-only monospaced field displaying the glaze-pk-... passkey
+    let field = NSTextField::initWithFrame(
+        NSTextField::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(26.0, 84.0),
+            NSSize::new(RECOVERY_W - 52.0, 56.0),
+        ),
+    );
+    field.setEditable(false);
+    field.setSelectable(true);
+    field.setBezeled(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setFocusRingType(NSFocusRingType::None);
+    field.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.2)));
+    field.setTextColor(Some(&rgba_ns(sf.text_primary)));
+    field.setStringValue(&NSString::from_str(passkey.as_str()));
+    root.addSubview(&field);
+
+    let btn_y = RECOVERY_H - 44.0;
+    let copy_btn = make_primary_button(
+        mtm,
+        "Copy Passkey",
+        NSRect::new(
+            NSPoint::new(RECOVERY_W - 18.0 - 116.0, btn_y),
+            NSSize::new(116.0, 28.0),
+        ),
+        &target,
+        sel!(auxCopyRecoveryPasskey:),
+        sf.blue,
+    );
+    root.addSubview(&copy_btn);
+
+    let done_btn = make_cancel_button(
+        mtm,
+        "Done",
+        NSRect::new(
+            NSPoint::new(RECOVERY_W - 18.0 - 116.0 - 8.0 - 72.0, btn_y),
+            NSSize::new(72.0, 28.0),
+        ),
+        &target,
+        sel!(auxCloseRecoveryPasskey:),
+    );
+    root.addSubview(&done_btn);
+
+    window.setContentView(Some(&root));
+    let delegate = AuxWindowDelegate::new(mtm);
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    RECOVERY_WIN.with(|slot| {
+        *slot.borrow_mut() = Some(RecoveryPasskeyHandle {
+            window: window.clone(),
+            passkey,
+            _delegate: delegate,
+            _target: target,
+        });
+    });
+
+    window.makeKeyAndOrderFront(None);
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
 }
 
 fn set_vault_unlock_error(msg: &str) {
@@ -1079,6 +1270,15 @@ define_class!(
                     *slot.borrow_mut() = None;
                 }
             });
+
+            RECOVERY_WIN.with(|slot| {
+                let matches = slot.borrow().as_ref().is_some_and(|h| {
+                    obj_ptr.is_some_and(|p| p == Retained::as_ptr(&h.window).cast())
+                });
+                if matches {
+                    *slot.borrow_mut() = None;
+                }
+            });
         }
     }
 );
@@ -1164,6 +1364,34 @@ define_class!(
         #[unsafe(method(auxCancelVaultUnlock:))]
         fn aux_cancel_vault_unlock(&self, _sender: Option<&AnyObject>) {
             close_vault_unlock_window();
+        }
+
+        #[unsafe(method(auxCopyRecoveryPasskey:))]
+        fn aux_copy_recovery_passkey(&self, _sender: Option<&AnyObject>) {
+            let pk = RECOVERY_WIN.with(|s| s.borrow().as_ref().map(|h| h.passkey.clone()));
+            if let Some(passkey) = pk {
+                let backend = glaze_clipboard::native_backend();
+                let hash = glaze_core::hash::sha256_hex(passkey.as_bytes());
+                let ok = with_controller(|ctrl| {
+                    ctrl.policy.self_record.mark_self_write(Some(hash));
+                    let wrote = backend
+                        .write_payload(Some(passkey.as_str()), None, None, None, &[], true, true)
+                        .is_ok();
+                    if wrote {
+                        ctrl.schedule_vault_clipboard_clear(passkey.as_str());
+                    }
+                    wrote
+                })
+                .unwrap_or(false);
+                if ok {
+                    trigger_copy_feedback(None, Some("Recovery Passkey copied (clears in 20s)"));
+                }
+            }
+        }
+
+        #[unsafe(method(auxCloseRecoveryPasskey:))]
+        fn aux_close_recovery_passkey(&self, _sender: Option<&AnyObject>) {
+            close_recovery_passkey_window();
         }
     }
 );
@@ -1657,6 +1885,85 @@ define_class!(
 );
 
 impl VaultUnlockContainerView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let v: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] };
+        v.setWantsLayer(true);
+        v
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlazeRecoveryPasskeyContainerView"]
+    struct RecoveryPasskeyContainerView;
+
+    impl RecoveryPasskeyContainerView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let ctx = ns_ctx.CGContext();
+            let bounds = self.bounds();
+            let sys_dark = system_is_dark(mtm);
+            let is_light = with_controller(|c| c.palette(sys_dark).is_light).unwrap_or(!sys_dark);
+            let sf = SettingsSurfaces::for_appearance(is_light);
+
+            fill_rect(
+                &ctx,
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(bounds.size.width, bounds.size.height),
+                ),
+                rgba_tuple(sf.ground),
+            );
+
+            draw_text(
+                "Offline Recovery Passkey",
+                NSRect::new(
+                    NSPoint::new(80.0, 10.0),
+                    NSSize::new(bounds.size.width - 160.0, 18.0),
+                ),
+                13.5,
+                true,
+                false,
+                NSTextAlignment::Center,
+                rgba_ns(sf.text_primary),
+            );
+
+            draw_text(
+                "Save this 256-bit passkey in Apple Passwords or 1Password. It is shown only once.",
+                NSRect::new(
+                    NSPoint::new(18.0, 44.0),
+                    NSSize::new(bounds.size.width - 36.0, 28.0),
+                ),
+                11.5,
+                false,
+                false,
+                NSTextAlignment::Left,
+                rgba_ns(sf.text_secondary),
+            );
+
+            let box_r = CGRect::new(
+                CGPoint::new(18.0, 76.0),
+                CGSize::new(bounds.size.width - 36.0, 72.0),
+            );
+            fill_rounded_rect(&ctx, box_r, 10.0, rgba_tuple(sf.group));
+            stroke_rounded_rect(&ctx, box_r, 10.0, rgba_tuple(sf.blue), 1.3);
+        }
+    }
+);
+
+impl RecoveryPasskeyContainerView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let v: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] };
         v.setWantsLayer(true);

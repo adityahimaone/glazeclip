@@ -6,6 +6,7 @@
 pub mod error;
 pub mod kdf;
 pub mod password;
+pub mod recovery;
 pub mod secret_store;
 pub mod session;
 pub mod vault;
@@ -15,6 +16,11 @@ pub use kdf::{
     create_canary, derive_master_key, generate_salt, verify_canary, Argon2Params, Canary, MasterKey,
 };
 pub use password::{PasswordGenerator, PasswordPolicy, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN};
+pub use recovery::{
+    format_recovery_passkey, generate_recovery_passkey, is_recovery_passkey,
+    parse_recovery_passkey, unwrap_master_key_with_passkey, wrap_master_key_with_passkey,
+    RecoveryPasskeyWrap, RECOVERY_PASSKEY_PREFIX,
+};
 pub use secret_store::{MemorySecretStore, OsSecretStore};
 pub use session::{VaultSession, DEFAULT_IDLE_TIMEOUT};
 pub use vault::{

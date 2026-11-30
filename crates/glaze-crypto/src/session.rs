@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use crate::{
     error::CryptoError,
     kdf::MasterKey,
+    recovery::{generate_recovery_passkey, wrap_master_key_with_passkey, RecoveryPasskeyWrap},
     vault::{
         decrypt_vault_item, encrypt_vault_item, EncryptedVaultRecord, VaultItemMeta,
         VaultItemPayload,
@@ -134,6 +135,24 @@ impl VaultSession {
             SessionState::Unlocked { key, last_activity } => {
                 *last_activity = now;
                 decrypt_vault_item(key, record)
+            }
+        }
+    }
+
+    /// Generates a fresh offline Recovery Passkey (`glaze-pk-…`) and AEAD-wraps the active
+    /// Vault `MasterKey` under it. Returns `(recovery_passkey_string, encrypted_wrap)`.
+    pub fn generate_recovery_passkey_wrap(
+        &mut self,
+        now: Instant,
+    ) -> Result<(zeroize::Zeroizing<String>, RecoveryPasskeyWrap), CryptoError> {
+        self.check_idle(now);
+        match &mut self.state {
+            SessionState::Locked => Err(CryptoError::VaultLocked),
+            SessionState::Unlocked { key, last_activity } => {
+                *last_activity = now;
+                let passkey = generate_recovery_passkey()?;
+                let wrap = wrap_master_key_with_passkey(key, &passkey)?;
+                Ok((passkey, wrap))
             }
         }
     }

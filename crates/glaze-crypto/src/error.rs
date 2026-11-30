@@ -21,6 +21,8 @@ pub enum CryptoError {
     InvalidPasswordPolicy(String),
     /// OS secret store error (keychain / DPAPI / biometric).
     SecretStore(String),
+    /// Invalid user-supplied cryptographic input (e.g., malformed recovery passkey).
+    InvalidInput(String),
 }
 
 impl fmt::Display for CryptoError {
@@ -35,6 +37,7 @@ impl fmt::Display for CryptoError {
             Self::VaultLocked => write!(f, "vault is locked"),
             Self::InvalidPasswordPolicy(msg) => write!(f, "invalid password policy: {msg}"),
             Self::SecretStore(msg) => write!(f, "secret store error: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }
 }

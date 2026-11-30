@@ -20,8 +20,9 @@ use glaze_core::transform::{
     apply_text_transform, resolve_plain_text, strip_tracking_url, TextTransform,
 };
 use glaze_crypto::{
-    create_canary, derive_master_key, generate_salt, verify_canary, Argon2Params, Canary,
-    EncryptedVaultRecord, MasterKey, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
+    create_canary, derive_master_key, generate_salt, is_recovery_passkey,
+    unwrap_master_key_with_passkey, verify_canary, Argon2Params, Canary, EncryptedVaultRecord,
+    MasterKey, RecoveryPasskeyWrap, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
 };
 use glaze_storage::{
     BlobManager, HistoryStore, StoredClip, StoredCollection, VaultItemRecord, VaultStore,
@@ -878,6 +879,78 @@ impl AppController {
     pub fn unlock_vault(&mut self, password: &[u8], params: Argon2Params) -> Result<(), String> {
         self.unlock_vault_returning_key(password, params)
             .map(|_| ())
+    }
+
+    /// Returns `true` if an offline Recovery Passkey wrap (`glaze-pk-…`) is stored in `vault.db`.
+    pub fn has_recovery_passkey(&self) -> bool {
+        self.vault
+            .get_meta("recovery_passkey_wrap")
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Generates a new offline Recovery Passkey (`glaze-pk-…`) while the Vault is unlocked,
+    /// AEAD-wraps the active `MasterKey` under it, persists the wrap in `vault.db`, and returns
+    /// the one-time Recovery Passkey string so the user can store it in Apple Passwords / 1Password.
+    pub fn generate_and_store_recovery_passkey(&mut self) -> Result<Zeroizing<String>, String> {
+        let (passkey, wrap) = self
+            .vault_session
+            .generate_recovery_passkey_wrap(Instant::now())
+            .map_err(|e| format!("failed to generate recovery passkey: {e}"))?;
+        let json = serde_json::to_vec(&wrap)
+            .map_err(|e| format!("failed to serialize recovery wrap: {e}"))?;
+        self.vault
+            .set_meta("recovery_passkey_wrap", &json)
+            .map_err(|e| format!("failed to persist recovery passkey wrap: {e}"))?;
+        self.toast_message = Some("Recovery Passkey generated".to_string());
+        Ok(passkey)
+    }
+
+    /// Unlocks the Vault using either a `glaze-pk-…` Recovery Passkey (auto-detected) or the
+    /// user's Master Passphrase, returning a zeroizing copy of the 32-byte `MasterKey`.
+    pub fn unlock_vault_with_secret_input(
+        &mut self,
+        input: &str,
+        params: Argon2Params,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        if is_recovery_passkey(input) {
+            return self.unlock_vault_with_recovery_passkey(input);
+        }
+        self.unlock_vault_returning_key(input.as_bytes(), params)
+    }
+
+    /// Unlocks the Vault directly using an offline `glaze-pk-…` Recovery Passkey.
+    pub fn unlock_vault_with_recovery_passkey(
+        &mut self,
+        passkey: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        let wrap_bytes = self
+            .vault
+            .get_meta("recovery_passkey_wrap")
+            .map_err(|e| format!("vault get_meta recovery_passkey_wrap failed: {e}"))?
+            .ok_or_else(|| {
+                "No Recovery Passkey has been generated for this Vault yet".to_string()
+            })?;
+        let wrap: RecoveryPasskeyWrap = serde_json::from_slice(&wrap_bytes)
+            .map_err(|e| format!("corrupt recovery passkey wrap: {e}"))?;
+        let key = unwrap_master_key_with_passkey(&wrap, passkey)
+            .map_err(|_| "Invalid Recovery Passkey".to_string())?;
+
+        let canary_json = self
+            .vault
+            .get_meta("canary")
+            .map_err(|e| format!("vault get_meta canary failed: {e}"))?
+            .ok_or_else(|| "Vault has not been initialized yet".to_string())?;
+        let canary: Canary = serde_json::from_slice(&canary_json)
+            .map_err(|e| format!("corrupt vault canary: {e}"))?;
+        verify_canary(&key, &canary).map_err(|_| "Invalid Recovery Passkey".to_string())?;
+
+        let exported = Zeroizing::new(*key.as_bytes());
+        self.vault_session.unlock(key, Instant::now());
+        self.toast_message = Some("Vault unlocked via Recovery Passkey".to_string());
+        self.refresh_visible_clips()?;
+        Ok(exported)
     }
 
     /// Unlocks an already-initialized Vault directly using a 32-byte Keychain-sealed master key.

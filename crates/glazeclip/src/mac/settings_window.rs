@@ -94,6 +94,9 @@ enum SettingsAction {
     MovePinboard(String, i32),
     DeletePinboard(String),
     UnlockVault,
+    BiometricUnlockVault,
+    GenerateRecoveryPasskey,
+    ClearKeychainPasskey,
     LockVault,
     CheckUpdates,
 }
@@ -468,6 +471,8 @@ impl GlazeSettingsView {
         let mut needs_strip_refresh = false;
         let mut open_rename: Option<(String, String)> = None;
         let mut open_vault_unlock = false;
+        let mut trigger_bio_unlock = false;
+        let mut generated_recovery: Option<zeroize::Zeroizing<String>> = None;
         with_controller(|ctrl| match action {
             SettingsAction::SelectSection(sec) => {
                 if ctrl.active_settings_section != sec {
@@ -572,18 +577,46 @@ impl GlazeSettingsView {
             SettingsAction::UnlockVault => {
                 open_vault_unlock = true;
             }
+            SettingsAction::BiometricUnlockVault => {
+                trigger_bio_unlock = true;
+            }
+            SettingsAction::GenerateRecoveryPasskey => {
+                if ctrl.vault_session.is_locked() {
+                    open_vault_unlock = true;
+                } else {
+                    match ctrl.generate_and_store_recovery_passkey() {
+                        Ok(pk) => generated_recovery = Some(pk),
+                        Err(e) => {
+                            ctrl.toast_message = Some(e);
+                            needs_strip_refresh = true;
+                        }
+                    }
+                }
+            }
+            SettingsAction::ClearKeychainPasskey => {
+                use glaze_crypto::OsSecretStore;
+                let _ = crate::mac::keychain::MacSecretStore::new().clear_master_key();
+                ctrl.toast_message = Some("Cleared Touch ID / Keychain key".to_string());
+                needs_strip_refresh = true;
+            }
             SettingsAction::LockVault => {
                 ctrl.lock_vault();
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.4 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.5 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
 
         if open_vault_unlock {
             crate::mac::detail_window::open_unlock_vault_window();
+        }
+        if trigger_bio_unlock {
+            crate::mac::detail_window::trigger_biometric_vault_unlock();
+        }
+        if let Some(pk) = generated_recovery {
+            crate::mac::detail_window::open_recovery_passkey_window(pk);
         }
         if let Some((id, name)) = open_rename {
             open_rename_pinboard_window(id, name);
@@ -862,7 +895,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.4",
+        "Version 0.4.5",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -1801,6 +1834,98 @@ fn paint_privacy_vault_section(
     );
     y += 68.0 + GROUP_GAP;
 
+    // Passkey & Biometric Unlock card (ADR-040)
+    y = draw_group_caption(ctx, x, y, w, "Passkey & Biometric Unlock", sf);
+    let pk_h = ROW_H_SUB * 2.0;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, pk_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+    let bio_label = crate::mac::keychain::biometry_label();
+    let has_kc = crate::mac::keychain::MacSecretStore::new().has_keychain_entry();
+    let has_rec = ctrl.has_recovery_passkey();
+
+    let row1 = CGRect::new(CGPoint::new(x, y), CGSize::new(w, ROW_H_SUB));
+    draw_row_labels(
+        row1,
+        &format!("{bio_label} / System Passcode"),
+        Some(if has_kc {
+            "Enrolled in macOS Keychain — one-tap biometric unlock ready"
+        } else {
+            "Unlock Vault once with Keychain enabled to enroll biometric passkey"
+        }),
+        148.0,
+        sf,
+    );
+    let bio_btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 134.0, y + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(134.0, 28.0),
+    );
+    if has_kc && locked {
+        draw_accent_button(
+            ctx,
+            bio_btn,
+            &format!("Use {bio_label}"),
+            sf,
+            hover_pt.is_some_and(|p| point_in_rect(p, bio_btn)),
+            SettingsAction::BiometricUnlockVault,
+        );
+    } else if has_kc {
+        draw_accent_button(
+            ctx,
+            bio_btn,
+            "Clear Keychain",
+            sf,
+            hover_pt.is_some_and(|p| point_in_rect(p, bio_btn)),
+            SettingsAction::ClearKeychainPasskey,
+        );
+    } else {
+        draw_accent_button(
+            ctx,
+            bio_btn,
+            "Enroll Now",
+            sf,
+            hover_pt.is_some_and(|p| point_in_rect(p, bio_btn)),
+            SettingsAction::UnlockVault,
+        );
+    }
+
+    let row2_y = y + ROW_H_SUB;
+    draw_row_divider(ctx, x, row2_y, w, sf);
+    let row2 = CGRect::new(CGPoint::new(x, row2_y), CGSize::new(w, ROW_H_SUB));
+    draw_row_labels(
+        row2,
+        "Offline Recovery Passkey",
+        Some(if has_rec {
+            "Active (glaze-pk-…) — enter directly in Unlock Vault as passphrase backup"
+        } else {
+            "Generate a 256-bit glaze-pk-… key to save in Apple Passwords / 1Password"
+        }),
+        148.0,
+        sf,
+    );
+    let rec_btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 134.0, row2_y + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(134.0, 28.0),
+    );
+    draw_accent_button(
+        ctx,
+        rec_btn,
+        if locked {
+            "Unlock First"
+        } else if has_rec {
+            "Rotate Passkey"
+        } else {
+            "Generate Passkey"
+        },
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, rec_btn)),
+        SettingsAction::GenerateRecoveryPasskey,
+    );
+    y += pk_h + GROUP_GAP;
+
     // Security policy card
     y = draw_group_caption(ctx, x, y, w, "Secret Guard & Auto-Lock", sf);
     let card_h = ROW_H * 2.0 + ROW_H_SUB;
@@ -1953,7 +2078,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.4.4",
+        "GlazeClip v0.4.5",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -2000,7 +2125,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.4 · Crystal Media & Zero-Waste Dock",
+        "Version 0.4.5 · Crystal Media & Zero-Waste Dock",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),

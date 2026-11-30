@@ -558,3 +558,15 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - **Optional macOS Keychain Quick-Unlock:** Upgrade `MacSecretStore` to seal/unseal the 32-byte master key in the user's macOS Login Keychain (`com.glazeclip.app.vault`) when the user opts in (`"Remember in macOS Keychain"`), enabling one-click **Quick Unlock** on subsequent sessions, plus interactive decrypted Vault cards in the Vault tab with 20-second clipboard auto-clear.
 - **Consequences:**
   - The encrypted Vault (Argon2id + XChaCha20-Poly1305) is now 100% usable directly from the dock, menu bar, and Settings with zero dead controls.
+
+---
+
+## ADR-040: Touch ID / LocalAuthentication Biometric Unlock & Offline Recovery Passkey (`glaze-pk-…`)
+
+- **Status:** accepted (2026-11-30)
+- **Context:** Apple WebAuthn Passkeys (`ASAuthorizationPlatformPublicKeyCredentialProvider`) require a paid Developer Team ID, Associated Domains entitlement, and an online HTTPS server hosting `apple-app-site-association`, which breaks offline and ad-hoc signed local-first apps. Users still want a frictionless, passkey-grade alternative to typing their master passphrase every time, plus a cryptographic fallback if they forget their passphrase.
+- **Decision:** Provide two complementary offline-native Vault unlock alternatives built on zero-bloat OS primitives and pure-Rust AEAD crypto:
+  - **Native Touch ID / Apple Watch / System Passcode (`LocalAuthentication.framework`):** Link Apple's `LocalAuthentication` framework in `crates/glazeclip/build.rs` and invoke `LAContext` (`LAPolicyDeviceOwnerAuthentication`, policy `2`) before unsealing the 32-byte Vault Master Key from macOS Keychain (`MacSecretStore`). Expose dynamic biometry labeling (`Touch ID`, `Face ID`, `Optic ID`, or `System Passcode`) directly in `UnlockVaultWindow` and `Advanced settings → Privacy & Vault`.
+  - **Offline Recovery Passkey (`glaze-pk-…`):** Implement `glaze_crypto::recovery` generating a 256-bit OS-random Recovery Passkey formatted in readable 4-character hex groups (`glaze-pk-XXXX-…`). Use the 256-bit Recovery Passkey as an XChaCha20-Poly1305 Key-Encryption Key (KEK) with a random 24-byte nonce and fixed AAD (`glazeclip-recovery-wrap-v1`) to wrap the Vault `MasterKey` and persist only the encrypted wrap in `vault.db` (`recovery_passkey_wrap`). Entering a `glaze-pk-…` key directly in `UnlockVaultWindow` auto-detects the prefix, AEAD-unwraps the `MasterKey`, verifies the Vault canary, and unlocks the session in `< 1 ms`.
+- **Consequences:**
+  - Zero cloud servers, zero domain entitlements, zero extra Rust crates, works identically on ad-hoc signed and Developer-ID signed builds, and gives users both one-tap Touch ID convenience and a 1Password/Apple Passwords–storable cryptographic recovery passkey.

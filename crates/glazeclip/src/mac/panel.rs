@@ -107,6 +107,7 @@ enum ChromeAction {
     OpenSettings,
     SaveSecretToVault,
     UnlockVault,
+    BiometricUnlockVault,
     LockVault,
     CopyVaultItem(usize),
     OpenCardMenu(usize, CGRect),
@@ -2967,6 +2968,9 @@ impl CardStripView {
             ChromeAction::UnlockVault => {
                 open_unlock_vault_window();
             }
+            ChromeAction::BiometricUnlockVault => {
+                crate::mac::detail_window::trigger_biometric_vault_unlock();
+            }
             ChromeAction::LockVault => {
                 with_controller(|ctrl| ctrl.lock_vault());
                 trigger_copy_feedback(None, Some("Vault locked"));
@@ -3384,32 +3388,97 @@ impl CardStripView {
                         NSTextAlignment::Center,
                         rgba_to_nscolor(palette.text_muted.to_f32_array()),
                     );
-                    let btn_rect =
-                        CGRect::new(CGPoint::new(cx - 68.0, cy + 36.0), CGSize::new(136.0, 30.0));
-                    fill_rounded_rect(
-                        &cg_ctx,
-                        btn_rect,
-                        15.0,
-                        (
-                            f64::from(blue_c[0]),
-                            f64::from(blue_c[1]),
-                            f64::from(blue_c[2]),
-                            1.0,
-                        ),
-                    );
-                    draw_text_styled(
-                        "Unlock Vault",
-                        NSRect::new(
-                            NSPoint::new(btn_rect.origin.x, btn_rect.origin.y + 6.5),
-                            NSSize::new(btn_rect.size.width, 18.0),
-                        ),
-                        12.5,
-                        true,
-                        false,
-                        NSTextAlignment::Center,
-                        NSColor::whiteColor(),
-                    );
-                    register_hit(btn_rect, ChromeAction::UnlockVault);
+                    let has_kc = crate::mac::keychain::MacSecretStore::new().has_keychain_entry();
+                    if has_kc {
+                        let bio = crate::mac::keychain::biometry_label();
+                        let bio_rect = CGRect::new(
+                            CGPoint::new(cx - 144.0, cy + 36.0),
+                            CGSize::new(152.0, 30.0),
+                        );
+                        fill_rounded_rect(
+                            &cg_ctx,
+                            bio_rect,
+                            15.0,
+                            (
+                                f64::from(blue_c[0]),
+                                f64::from(blue_c[1]),
+                                f64::from(blue_c[2]),
+                                1.0,
+                            ),
+                        );
+                        draw_text_styled(
+                            &format!("Unlock with {bio}"),
+                            NSRect::new(
+                                NSPoint::new(bio_rect.origin.x, bio_rect.origin.y + 6.5),
+                                NSSize::new(bio_rect.size.width, 18.0),
+                            ),
+                            12.0,
+                            true,
+                            false,
+                            NSTextAlignment::Center,
+                            NSColor::whiteColor(),
+                        );
+                        register_hit(bio_rect, ChromeAction::BiometricUnlockVault);
+
+                        let pass_rect = CGRect::new(
+                            CGPoint::new(cx + 16.0, cy + 36.0),
+                            CGSize::new(128.0, 30.0),
+                        );
+                        let card_bg = palette.card_bg.to_f32_array();
+                        fill_rounded_rect(
+                            &cg_ctx,
+                            pass_rect,
+                            15.0,
+                            (
+                                f64::from(card_bg[0]),
+                                f64::from(card_bg[1]),
+                                f64::from(card_bg[2]),
+                                0.92,
+                            ),
+                        );
+                        draw_text_styled(
+                            "Use Passphrase",
+                            NSRect::new(
+                                NSPoint::new(pass_rect.origin.x, pass_rect.origin.y + 6.5),
+                                NSSize::new(pass_rect.size.width, 18.0),
+                            ),
+                            12.0,
+                            true,
+                            false,
+                            NSTextAlignment::Center,
+                            rgba_to_nscolor(palette.text_primary.to_f32_array()),
+                        );
+                        register_hit(pass_rect, ChromeAction::UnlockVault);
+                    } else {
+                        let btn_rect = CGRect::new(
+                            CGPoint::new(cx - 68.0, cy + 36.0),
+                            CGSize::new(136.0, 30.0),
+                        );
+                        fill_rounded_rect(
+                            &cg_ctx,
+                            btn_rect,
+                            15.0,
+                            (
+                                f64::from(blue_c[0]),
+                                f64::from(blue_c[1]),
+                                f64::from(blue_c[2]),
+                                1.0,
+                            ),
+                        );
+                        draw_text_styled(
+                            "Unlock Vault",
+                            NSRect::new(
+                                NSPoint::new(btn_rect.origin.x, btn_rect.origin.y + 6.5),
+                                NSSize::new(btn_rect.size.width, 18.0),
+                            ),
+                            12.5,
+                            true,
+                            false,
+                            NSTextAlignment::Center,
+                            NSColor::whiteColor(),
+                        );
+                        register_hit(btn_rect, ChromeAction::UnlockVault);
+                    }
                     return;
                 }
 

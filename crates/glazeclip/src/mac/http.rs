@@ -13,7 +13,7 @@ use objc2_foundation::{
 
 /// Browser-compatible `User-Agent` so GitHub, YouTube, Notion, X, and Cloudflare sites
 /// serve OpenGraph `<head>` metadata reliably.
-pub const MAC_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 GlazeClip/0.4.4";
+pub const MAC_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 GlazeClip/0.4.5";
 
 /// Browser-compatible `Accept` header covering HTML pages, OpenGraph images, and favicons.
 pub const MAC_ACCEPT_HEADER: &str =

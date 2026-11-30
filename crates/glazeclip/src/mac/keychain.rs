@@ -4,9 +4,15 @@
 
 use std::ffi::c_void;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
+use block2::RcBlock;
 use glaze_crypto::{CryptoError, OsSecretStore};
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2_foundation::{NSError, NSString};
 use zeroize::Zeroizing;
 
 #[link(name = "Security", kind = "framework")]
@@ -16,6 +22,93 @@ extern "C" {
 
 const KEYCHAIN_SERVICE: &str = "com.glazeclip.app.vault";
 const KEYCHAIN_ACCOUNT: &str = "master_key";
+
+/// `LAPolicyDeviceOwnerAuthentication` = 2 (Touch ID / Face ID / Apple Watch + Mac login passcode fallback).
+const LA_POLICY_DEVICE_OWNER_AUTH: isize = 2;
+/// `LAPolicyDeviceOwnerAuthenticationWithBiometrics` = 1.
+const LA_POLICY_BIOMETRICS: isize = 1;
+
+/// Returns a human-friendly label for the active macOS LocalAuthentication hardware
+/// (`"Touch ID"`, `"Face ID"`, `"Optic ID"`, or `"Passcode"`).
+pub fn biometry_label() -> &'static str {
+    let Some(cls) = AnyClass::get(c"LAContext") else {
+        return "Passcode";
+    };
+    unsafe {
+        let ctx: Option<Retained<AnyObject>> = msg_send![cls, new];
+        let Some(ctx) = ctx else {
+            return "Passcode";
+        };
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let can_bio: Bool = msg_send![
+            &*ctx,
+            canEvaluatePolicy: LA_POLICY_BIOMETRICS,
+            error: &mut err
+        ];
+        if can_bio.as_bool() {
+            let bio_type: isize = msg_send![&*ctx, biometryType];
+            match bio_type {
+                1 => "Touch ID",
+                2 => "Face ID",
+                4 => "Optic ID",
+                _ => "Biometrics",
+            }
+        } else {
+            "Passcode"
+        }
+    }
+}
+
+/// Evaluates macOS native `LocalAuthentication` (`Touch ID` / `Apple Watch` / macOS login password).
+///
+/// Blocks cleanly on a channel for the OS authentication sheet result (never spins CPU) and
+/// returns `Ok(())` ONLY if macOS verifies the device owner.
+pub fn authenticate_device_owner(reason: &str) -> Result<(), String> {
+    let cls = AnyClass::get(c"LAContext")
+        .ok_or_else(|| "LocalAuthentication framework unavailable".to_string())?;
+    unsafe {
+        let ctx: Option<Retained<AnyObject>> = msg_send![cls, new];
+        let ctx = ctx.ok_or_else(|| "failed to allocate LAContext".to_string())?;
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let can_eval: Bool = msg_send![
+            &*ctx,
+            canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH,
+            error: &mut err
+        ];
+        if !can_eval.as_bool() {
+            let detail = err
+                .as_ref()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| "Device owner authentication unavailable".to_string());
+            return Err(detail);
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let reply = RcBlock::new(move |success: Bool, eval_err: *mut NSError| {
+            let outcome = if success.as_bool() {
+                Ok(())
+            } else {
+                let detail = eval_err
+                    .as_ref()
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "Authentication cancelled".to_string());
+                Err(detail)
+            };
+            let _ = tx.send(outcome);
+        });
+
+        let ns_reason = NSString::from_str(reason);
+        let _: () = msg_send![
+            &*ctx,
+            evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH,
+            localizedReason: &*ns_reason,
+            reply: &*reply
+        ];
+
+        rx.recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "Authentication timed out".to_string())?
+    }
+}
 
 /// macOS Keychain-backed secret store for sealing the 32-byte Vault Master Key.
 pub struct MacSecretStore {
