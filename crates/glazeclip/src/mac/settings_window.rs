@@ -97,6 +97,7 @@ enum SettingsAction {
     BiometricUnlockVault,
     GenerateRecoveryPasskey,
     ClearKeychainPasskey,
+    ToggleMaskVaultSecrets,
     LockVault,
     CheckUpdates,
 }
@@ -599,12 +600,16 @@ impl GlazeSettingsView {
                 ctrl.toast_message = Some("Cleared Touch ID / Keychain key".to_string());
                 needs_strip_refresh = true;
             }
+            SettingsAction::ToggleMaskVaultSecrets => {
+                ctrl.set_mask_vault_secrets(!ctrl.settings.mask_vault_secrets);
+                needs_strip_refresh = true;
+            }
             SettingsAction::LockVault => {
                 ctrl.lock_vault();
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.5 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.6 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
@@ -895,7 +900,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.5",
+        "Version 0.4.6",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -1758,7 +1763,7 @@ fn paint_privacy_vault_section(
     mut y: CGFloat,
     w: CGFloat,
     sf: &SettingsSurfaces,
-    _is_light: bool,
+    is_light: bool,
     hover_pt: Option<NSPoint>,
 ) -> CGFloat {
     let locked = ctrl.vault_session.is_locked();
@@ -1928,7 +1933,7 @@ fn paint_privacy_vault_section(
 
     // Security policy card
     y = draw_group_caption(ctx, x, y, w, "Secret Guard & Auto-Lock", sf);
-    let card_h = ROW_H * 2.0 + ROW_H_SUB;
+    let card_h = ROW_H_SUB + ROW_H * 2.0 + ROW_H_SUB;
     fill_rounded_rect(
         ctx,
         CGRect::new(CGPoint::new(x, y), CGSize::new(w, card_h)),
@@ -1937,6 +1942,20 @@ fn paint_privacy_vault_section(
     );
 
     let mut ry = y;
+    draw_switch_row(
+        ctx,
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "mask_vault_secrets",
+        "Mask Vault secrets by default",
+        Some("Hide unlocked secrets behind •••• until revealed via Eye icon (auto-remasks on lock/hide)"),
+        ctrl.settings.mask_vault_secrets,
+        sf,
+        is_light,
+        hover_pt,
+        SettingsAction::ToggleMaskVaultSecrets,
+    );
+    ry += ROW_H_SUB;
+    draw_row_divider(ctx, x, ry, w, sf);
     draw_info_row(
         CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H)),
         "Vault idle auto-lock",
@@ -2078,7 +2097,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.4.5",
+        "GlazeClip v0.4.6",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -2125,7 +2144,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.5 · Crystal Media & Zero-Waste Dock",
+        "Version 0.4.6 · Vault Masking & One-Click Lock",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),

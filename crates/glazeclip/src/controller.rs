@@ -1,5 +1,6 @@
 //! Shared pure-Rust application controller for GlazeClip (macOS & Windows).
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -100,6 +101,13 @@ pub struct AppController {
     pub detail_clip_id: Option<String>,
     pub edit_clip_id: Option<String>,
     pub pending_link_jobs: Vec<LinkFetchJob>,
+    /// Session-wide Vault secret reveal flag (initialized from `!settings.mask_vault_secrets`,
+    /// auto-reset on lock or dock hide per ADR-041).
+    pub vault_reveal_all: bool,
+    /// Per-card Vault reveal XOR overrides (flipping an individual card via its Eye icon).
+    vault_toggled_ids: HashSet<String>,
+    /// RAM-only zeroized cache of decrypted Smart Safe Previews (<= 2 lines, <= 36 chars).
+    vault_preview_cache: HashMap<String, Zeroizing<String>>,
     next_seq: u64,
 }
 
@@ -128,6 +136,7 @@ impl AppController {
         let always_plain_text = settings.always_plain_text;
         let auto_strip_tracking_url = settings.auto_strip_tracking_url;
         let launch_at_login = settings.launch_at_login;
+        let vault_reveal_all = !settings.mask_vault_secrets;
 
         let device_id = format!("glaze-{}", std::process::id());
         let device_identity = DeviceIdentity::generate(&device_id)
@@ -170,6 +179,9 @@ impl AppController {
             detail_clip_id: None,
             edit_clip_id: None,
             pending_link_jobs: Vec::new(),
+            vault_reveal_all,
+            vault_toggled_ids: HashSet::new(),
+            vault_preview_cache: HashMap::new(),
             next_seq: 1,
         };
         controller.refresh_visible_clips()?;
@@ -870,6 +882,7 @@ impl AppController {
 
         let exported = Zeroizing::new(*key.as_bytes());
         self.vault_session.unlock(key, Instant::now());
+        self.clear_vault_reveal_state();
         self.toast_message = Some("Vault unlocked".to_string());
         self.refresh_visible_clips()?;
         Ok(exported)
@@ -948,6 +961,7 @@ impl AppController {
 
         let exported = Zeroizing::new(*key.as_bytes());
         self.vault_session.unlock(key, Instant::now());
+        self.clear_vault_reveal_state();
         self.toast_message = Some("Vault unlocked via Recovery Passkey".to_string());
         self.refresh_visible_clips()?;
         Ok(exported)
@@ -966,6 +980,7 @@ impl AppController {
         verify_canary(&key, &canary)
             .map_err(|_| "Stored Keychain key did not match".to_string())?;
         self.vault_session.unlock(key, Instant::now());
+        self.clear_vault_reveal_state();
         self.toast_message = Some("Vault unlocked".to_string());
         self.refresh_visible_clips()?;
         Ok(())
@@ -1021,7 +1036,119 @@ impl AppController {
 
     pub fn lock_vault(&mut self) {
         self.vault_session.lock_now();
+        self.clear_vault_reveal_state();
         self.toast_message = Some("Vault locked".to_string());
+    }
+
+    /// Updates and persists the "Mask Vault secrets by default" setting (ADR-041).
+    pub fn set_mask_vault_secrets(&mut self, mask: bool) {
+        self.settings.mask_vault_secrets = mask;
+        self.vault_reveal_all = !mask;
+        self.vault_toggled_ids.clear();
+        if mask {
+            self.vault_preview_cache.clear();
+        }
+        let _ = self.save_settings();
+    }
+
+    /// Returns `true` when the given Vault item's Smart Safe Preview should be shown (ADR-041).
+    ///
+    /// Uses XOR semantics (`vault_reveal_all ^ vault_toggled_ids.contains(id)`) so the per-card
+    /// Eye icon can flip any single card regardless of whether the default is Masked or Unmasked.
+    pub fn is_vault_item_revealed(&self, item_id: &str) -> bool {
+        self.vault_session.is_unlocked()
+            && (self.vault_reveal_all ^ self.vault_toggled_ids.contains(item_id))
+    }
+
+    /// Toggles the session-wide Reveal / Mask state for the unlocked Vault tab.
+    pub fn toggle_vault_reveal_all(&mut self) -> bool {
+        if self.vault_session.is_locked() {
+            return false;
+        }
+        self.vault_reveal_all = !self.vault_reveal_all;
+        self.vault_toggled_ids.clear();
+        if !self.vault_reveal_all {
+            self.vault_preview_cache.clear();
+        }
+        self.vault_reveal_all
+    }
+
+    /// Toggles reveal state for a single Vault card via its Eye icon (XOR override).
+    pub fn toggle_vault_item_reveal(&mut self, item_id: &str) -> bool {
+        if self.vault_session.is_locked() {
+            return false;
+        }
+        if !self.vault_toggled_ids.remove(item_id) {
+            self.vault_toggled_ids.insert(item_id.to_string());
+        }
+        let revealed = self.is_vault_item_revealed(item_id);
+        if !revealed {
+            self.vault_preview_cache.remove(item_id);
+        }
+        revealed
+    }
+
+    /// Resets transient reveal overrides and zeroizes all RAM-cached decrypted previews.
+    /// Called on Vault lock, Vault idle expiration, and dock hide.
+    pub fn clear_vault_reveal_state(&mut self) {
+        self.vault_reveal_all = !self.settings.mask_vault_secrets;
+        self.vault_toggled_ids.clear();
+        self.vault_preview_cache.clear();
+    }
+
+    /// Returns a bounded Smart Safe Preview (`<= 2` lines, `<= 36` chars) for an unlocked and
+    /// currently revealed Vault item, decrypting on demand into a RAM-only `Zeroizing<String>`.
+    /// Never logs or persists decrypted text to disk.
+    pub fn vault_item_safe_preview(&mut self, idx: usize) -> Option<String> {
+        if self.vault_session.is_locked() {
+            return None;
+        }
+        let rec = self.vault_items.get(idx)?.clone();
+        if !self.is_vault_item_revealed(&rec.id) {
+            return None;
+        }
+        if let Some(cached) = self.vault_preview_cache.get(&rec.id) {
+            return Some(cached.as_str().to_string());
+        }
+        if rec.nonce.len() != 24 {
+            return None;
+        }
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&rec.nonce);
+        let kind = match rec.kind.as_str() {
+            "login" => VaultItemKind::Login,
+            "api_key" => VaultItemKind::ApiKey,
+            _ => VaultItemKind::SecureNote,
+        };
+        let enc = EncryptedVaultRecord {
+            meta: VaultItemMeta {
+                id: rec.id.clone(),
+                kind,
+                created_at: rec.created_at,
+            },
+            nonce,
+            ciphertext: rec.encrypted_payload,
+        };
+        let payload = self.vault_session.decrypt_item(Instant::now(), &enc).ok()?;
+        let preview = match &payload {
+            VaultItemPayload::Login {
+                username, password, ..
+            } => {
+                if username.trim().is_empty() {
+                    format_safe_vault_preview(password.as_str())
+                } else {
+                    let combined =
+                        Zeroizing::new(format!("{}\n{}", username.trim(), password.as_str()));
+                    format_safe_vault_preview(combined.as_str())
+                }
+            }
+            VaultItemPayload::ApiKey { key, .. } => format_safe_vault_preview(key.as_str()),
+            VaultItemPayload::SecureNote { body } => format_safe_vault_preview(body.as_str()),
+        };
+        let out = preview.clone();
+        self.vault_preview_cache
+            .insert(rec.id, Zeroizing::new(preview));
+        Some(out)
     }
 
     /// Saves the active Secret Guard ephemeral secret into the encrypted Vault ("Simpan ke Vault").
@@ -1141,6 +1268,11 @@ impl AppController {
             }
         }
         self.vault_session.check_idle(now);
+        if self.vault_session.is_locked()
+            && (!self.vault_preview_cache.is_empty() || !self.vault_toggled_ids.is_empty())
+        {
+            self.clear_vault_reveal_state();
+        }
 
         if let Some(b) = backend {
             if self.vault_auto_clear.is_active() {
@@ -1660,6 +1792,50 @@ impl AppController {
             .as_ref()
             .expect("active_pairing_offer initialized")
     }
+}
+
+/// Formats a decrypted Vault secret into a Smart Safe Preview (ADR-041):
+/// at most 2 non-empty lines and at most 36 characters total, truncated cleanly with `…`.
+pub fn format_safe_vault_preview(raw: &str) -> String {
+    const MAX_LINES: usize = 2;
+    const MAX_CHARS: usize = 36;
+
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let non_empty: Vec<&str> = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = non_empty.len() > MAX_LINES;
+
+    for (line_idx, line) in non_empty.iter().take(MAX_LINES).enumerate() {
+        if line_idx > 0 {
+            if used_chars >= MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+        }
+        for ch in line.chars() {
+            if used_chars >= MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            used_chars += 1;
+        }
+    }
+
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2226,6 +2402,107 @@ mod tests {
         assert!(reopened.settings.always_show_shortcuts);
         assert!(!reopened.settings.fetch_link_previews);
         assert!(!reopened.settings.haptics_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v046_vault_masking_safe_preview_xor_toggle_and_zeroize_on_lock() {
+        let dir = temp_dir("v046_vault_masking");
+        let now = Instant::now();
+        {
+            let mut ctrl = AppController::open(&dir).unwrap();
+            // Default is masked (shoulder-surfing safe)
+            assert!(ctrl.settings.mask_vault_secrets);
+            assert!(!ctrl.vault_reveal_all);
+
+            // Unlock Vault & save two secrets (short + long multi-line)
+            ctrl.unlock_vault(b"master-pass-046", Argon2Params::fast_for_tests())
+                .unwrap();
+
+            ctrl.ingest_clipboard_payload(
+                &RawClipboardPayload {
+                    plain_text: Some(
+                        "line1_secret_token_alpha_beta_gamma\nline2_extra_value\nline3_hidden"
+                            .to_string(),
+                    ),
+                    source_app: Some("Notes".to_string()),
+                    ..RawClipboardPayload::default()
+                },
+                now,
+            )
+            .unwrap();
+            let id_long = ctrl.save_clip_to_vault(0).unwrap().unwrap();
+
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ctrl.ingest_clipboard_payload(
+                &RawClipboardPayload {
+                    plain_text: Some("short-token-42".to_string()),
+                    source_app: Some("Notes".to_string()),
+                    ..RawClipboardPayload::default()
+                },
+                Instant::now(),
+            )
+            .unwrap();
+            let id_short = ctrl.save_clip_to_vault(0).unwrap().unwrap();
+
+            ctrl.set_tab(ActiveTab::Vault).unwrap();
+            assert_eq!(ctrl.vault_items.len(), 2);
+
+            let idx_short = ctrl
+                .vault_items
+                .iter()
+                .position(|i| i.id == id_short)
+                .unwrap();
+            let idx_long = ctrl
+                .vault_items
+                .iter()
+                .position(|i| i.id == id_long)
+                .unwrap();
+
+            // Initially masked: safe preview returns None
+            assert!(!ctrl.is_vault_item_revealed(&id_short));
+            assert_eq!(ctrl.vault_item_safe_preview(idx_short), None);
+
+            // Per-card Eye toggle reveals ONLY the clicked card
+            assert!(ctrl.toggle_vault_item_reveal(&id_short));
+            assert!(ctrl.is_vault_item_revealed(&id_short));
+            assert!(!ctrl.is_vault_item_revealed(&id_long));
+            assert_eq!(
+                ctrl.vault_item_safe_preview(idx_short).as_deref(),
+                Some("short-token-42")
+            );
+            assert_eq!(ctrl.vault_item_safe_preview(idx_long), None);
+
+            // Global chrome Reveal toggle reveals all, and Smart Safe Preview caps at 36 chars + "…"
+            assert!(ctrl.toggle_vault_reveal_all());
+            assert!(ctrl.is_vault_item_revealed(&id_short));
+            assert!(ctrl.is_vault_item_revealed(&id_long));
+            let long_preview = ctrl.vault_item_safe_preview(idx_long).unwrap();
+            assert!(long_preview.ends_with('…'));
+            assert!(long_preview.chars().count() <= 38); // <= 36 chars + optional newline + ellipsis
+            assert!(!long_preview.contains("line3_hidden"));
+
+            // Per-card Eye XOR override hides a single card while global reveal is active
+            assert!(!ctrl.toggle_vault_item_reveal(&id_short));
+            assert!(!ctrl.is_vault_item_revealed(&id_short));
+            assert!(ctrl.is_vault_item_revealed(&id_long));
+
+            // Locking Vault immediately clears reveal overrides and zeroizes preview cache
+            ctrl.lock_vault();
+            assert!(!ctrl.is_vault_item_revealed(&id_long));
+            assert!(ctrl.vault_preview_cache.is_empty());
+            assert!(ctrl.vault_toggled_ids.is_empty());
+
+            // Changing default setting to unmasked persists across restart
+            ctrl.set_mask_vault_secrets(false);
+            assert!(!ctrl.settings.mask_vault_secrets);
+            assert!(ctrl.vault_reveal_all);
+        }
+
+        let reopened = AppController::open(&dir).unwrap();
+        assert!(!reopened.settings.mask_vault_secrets);
+        assert!(reopened.vault_reveal_all);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

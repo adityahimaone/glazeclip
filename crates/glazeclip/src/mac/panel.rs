@@ -109,6 +109,8 @@ enum ChromeAction {
     UnlockVault,
     BiometricUnlockVault,
     LockVault,
+    ToggleVaultRevealAll,
+    ToggleVaultItemReveal(String),
     CopyVaultItem(usize),
     OpenCardMenu(usize, CGRect),
     SelectAndPasteCard(usize),
@@ -322,7 +324,7 @@ pub fn trigger_copy_feedback(card_idx: Option<usize>, label: Option<&str>) {
 }
 
 /// Schedules an automatic dock dismissal shortly after a copy action (unless **Keep Pinned `⌘P`**
-/// is active), giving the user a crisp `240ms` flash of the inside-card `[✓] Copied` celebration
+/// is active), giving the user a crisp `240ms` flash of the inside-card `[check] Copied` celebration
 /// before gliding the dock shut without needing manual dismissal.
 pub fn schedule_auto_hide_after_copy() {
     let should_hide = with_controller(|c| c.should_hide_after_paste()).unwrap_or(false);
@@ -988,10 +990,15 @@ fn sync_scroll_bounds() -> (f32, f32) {
         return (0.0, 0.0);
     };
     let info = with_controller(|ctrl| {
+        let count = if ctrl.active_tab == ActiveTab::Vault {
+            ctrl.vault_items.len()
+        } else {
+            ctrl.visible_clips.len()
+        };
         (
             ctrl.settings.panel_edge.is_horizontal(),
             ctrl.settings.density,
-            ctrl.visible_clips.len(),
+            count,
             ctrl.ephemeral_secret.is_some(),
         )
     });
@@ -1081,6 +1088,7 @@ pub fn hide_panel() {
         ctrl.quick_look_open = false;
         ctrl.detail_clip_id = None;
         ctrl.edit_clip_id = None;
+        ctrl.clear_vault_reveal_state();
         was_ql
     })
     .unwrap_or(false);
@@ -1504,6 +1512,24 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
                 _ => {}
             }
             refresh_strip();
+            true
+        }
+        // ⌘⇧L (37 + Cmd + Shift) -> Immediately lock Vault from anywhere in the dock (ADR-041)
+        37 if cmd && shift => {
+            let did_lock = with_controller(|ctrl| {
+                if ctrl.vault_session.is_unlocked() {
+                    ctrl.lock_vault();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if did_lock {
+                trigger_copy_feedback(None, Some("Vault locked"));
+                refresh_strip();
+                refresh_settings_window();
+            }
             true
         }
         // ⌘L (37) -> Toggle pin / lock on selected clip
@@ -2895,13 +2921,24 @@ impl CardStripView {
                         }
                     }
                 }
-                let open_vault_unlock = with_controller(|ctrl| {
+                let (open_vault_unlock, locked_vault_now) = with_controller(|ctrl| {
                     let is_vault = tab == ActiveTab::Vault;
+                    if is_vault
+                        && ctrl.active_tab == ActiveTab::Vault
+                        && ctrl.vault_session.is_unlocked()
+                    {
+                        ctrl.lock_vault();
+                        return (false, true);
+                    }
                     let _ = ctrl.set_tab(tab);
-                    is_vault && ctrl.vault_session.is_locked()
+                    (is_vault && ctrl.vault_session.is_locked(), false)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false));
                 scroll_strip_to_start();
+                if locked_vault_now {
+                    trigger_copy_feedback(None, Some("Vault locked"));
+                    refresh_settings_window();
+                }
                 self.setNeedsDisplay(true);
                 if open_vault_unlock {
                     open_unlock_vault_window();
@@ -2976,6 +3013,26 @@ impl CardStripView {
                 trigger_copy_feedback(None, Some("Vault locked"));
                 self.setNeedsDisplay(true);
                 refresh_settings_window();
+            }
+            ChromeAction::ToggleVaultRevealAll => {
+                let toast = with_controller(|ctrl| {
+                    let revealed = ctrl.toggle_vault_reveal_all();
+                    if revealed {
+                        "Secrets revealed"
+                    } else {
+                        "Secrets masked"
+                    }
+                });
+                if let Some(msg) = toast {
+                    trigger_copy_feedback(None, Some(msg));
+                }
+                self.setNeedsDisplay(true);
+            }
+            ChromeAction::ToggleVaultItemReveal(item_id) => {
+                with_controller(|ctrl| {
+                    ctrl.toggle_vault_item_reveal(&item_id);
+                });
+                self.setNeedsDisplay(true);
             }
             ChromeAction::CopyVaultItem(idx) => {
                 let backend = glaze_clipboard::native_backend();
@@ -3527,7 +3584,8 @@ impl CardStripView {
                     return;
                 }
 
-                // Render unlocked Vault secret cards (masked preview, click/⌘C decrypts + 20s auto-clear)
+                // Render unlocked Vault secret cards (masked by default or Smart Safe Preview
+                // via per-card Eye / chrome Reveal toggle; click or ⌘C copies with 20s auto-clear)
                 let now_ms = AppController::now_ms();
                 let (cw, ch_raw) = density.horizontal_card_size();
                 let cw = f64::from(cw);
@@ -3537,7 +3595,18 @@ impl CardStripView {
                 let blue_c = palette.accent.to_f32_array();
                 let card_bg = palette.card_bg.to_f32_array();
                 let border_c = palette.card_border.to_f32_array();
-                for (idx, item) in ctrl.vault_items.iter().enumerate() {
+                let vault_count = ctrl.vault_items.len();
+                for idx in 0..vault_count {
+                    let (item_id, item_label, item_updated_at) = {
+                        let item = &ctrl.vault_items[idx];
+                        (item.id.clone(), item.label.clone(), item.updated_at)
+                    };
+                    let revealed = ctrl.is_vault_item_revealed(&item_id);
+                    let safe_preview = if revealed {
+                        ctrl.vault_item_safe_preview(idx)
+                    } else {
+                        None
+                    };
                     let card_rect = CGRect::new(CGPoint::new(x, content_top), CGSize::new(cw, ch));
                     let selected = idx == ctrl.selected_index;
                     fill_rounded_rect(
@@ -3574,7 +3643,11 @@ impl CardStripView {
                     );
                     draw_icon(
                         &cg_ctx,
-                        GlazeIcon::Lock,
+                        if revealed {
+                            GlazeIcon::Unlock
+                        } else {
+                            GlazeIcon::Lock
+                        },
                         CGRect::new(
                             CGPoint::new(x + 12.0, content_top + 12.0),
                             CGSize::new(16.0, 16.0),
@@ -3587,7 +3660,7 @@ impl CardStripView {
                         ),
                     );
                     draw_text_styled(
-                        &format_card_relative_time(item.updated_at, now_ms),
+                        &format_card_relative_time(item_updated_at, now_ms),
                         NSRect::new(
                             NSPoint::new(x + cw - 88.0, content_top + 12.0),
                             NSSize::new(76.0, 15.0),
@@ -3599,9 +3672,9 @@ impl CardStripView {
                         rgba_to_nscolor(palette.text_muted.to_f32_array()),
                     );
                     draw_text_styled(
-                        &item.label,
+                        &item_label,
                         NSRect::new(
-                            NSPoint::new(x + 12.0, content_top + 42.0),
+                            NSPoint::new(x + 12.0, content_top + 38.0),
                             NSSize::new(cw - 24.0, 20.0),
                         ),
                         13.0,
@@ -3610,23 +3683,38 @@ impl CardStripView {
                         NSTextAlignment::Left,
                         rgba_to_nscolor(palette.text_primary.to_f32_array()),
                     );
+                    if let Some(preview_text) = safe_preview.as_deref().filter(|s| !s.is_empty()) {
+                        draw_text_styled(
+                            preview_text,
+                            NSRect::new(
+                                NSPoint::new(x + 12.0, content_top + 62.0),
+                                NSSize::new(cw - 24.0, (ch - 96.0).max(34.0)),
+                            ),
+                            12.0,
+                            false,
+                            true,
+                            NSTextAlignment::Left,
+                            rgba_to_nscolor(palette.text_primary.to_f32_array()),
+                        );
+                    } else {
+                        draw_text_styled(
+                            "••••••••••••",
+                            NSRect::new(
+                                NSPoint::new(x + 12.0, content_top + 68.0),
+                                NSSize::new(cw - 24.0, 20.0),
+                            ),
+                            14.0,
+                            false,
+                            true,
+                            NSTextAlignment::Left,
+                            rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                        );
+                    }
                     draw_text_styled(
-                        "••••••••••••",
+                        "Click or ⌘C to copy (20s clear)",
                         NSRect::new(
-                            NSPoint::new(x + 12.0, content_top + 68.0),
-                            NSSize::new(cw - 24.0, 20.0),
-                        ),
-                        14.0,
-                        false,
-                        true,
-                        NSTextAlignment::Left,
-                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
-                    );
-                    draw_text_styled(
-                        "Encrypted · Click or ⌘C to copy (20s clear)",
-                        NSRect::new(
-                            NSPoint::new(x + 12.0, content_top + ch - 26.0),
-                            NSSize::new(cw - 24.0, 15.0),
+                            NSPoint::new(x + 12.0, content_top + ch - 25.0),
+                            NSSize::new((cw - 48.0).max(60.0), 15.0),
                         ),
                         10.0,
                         false,
@@ -3634,7 +3722,57 @@ impl CardStripView {
                         NSTextAlignment::Left,
                         rgba_to_nscolor(palette.text_muted.to_f32_array()),
                     );
+                    // Card click copies the secret; register Eye button AFTER so Eye wins hit-test
                     register_hit(card_rect, ChromeAction::CopyVaultItem(idx));
+
+                    let eye_rect = CGRect::new(
+                        CGPoint::new(x + cw - 34.0, content_top + ch - 31.0),
+                        CGSize::new(26.0, 24.0),
+                    );
+                    let eye_hovered = hover_pt.is_some_and(|pt| point_in_rect(pt, eye_rect));
+                    if revealed {
+                        fill_rounded_rect(
+                            &cg_ctx,
+                            eye_rect,
+                            7.0,
+                            (
+                                f64::from(blue_c[0]),
+                                f64::from(blue_c[1]),
+                                f64::from(blue_c[2]),
+                                if eye_hovered { 0.28 } else { 0.18 },
+                            ),
+                        );
+                    } else if eye_hovered {
+                        fill_rounded_rect(
+                            &cg_ctx,
+                            eye_rect,
+                            7.0,
+                            hover_wash_rgba(palette.is_light),
+                        );
+                    }
+                    let eye_tint = if revealed {
+                        (
+                            f64::from(blue_c[0]),
+                            f64::from(blue_c[1]),
+                            f64::from(blue_c[2]),
+                            1.0,
+                        )
+                    } else if eye_hovered {
+                        let p = palette.text_primary.to_f32_array();
+                        (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), 1.0)
+                    } else {
+                        icon_default_rgba(&palette)
+                    };
+                    draw_icon(
+                        &cg_ctx,
+                        GlazeIcon::Eye,
+                        CGRect::new(
+                            CGPoint::new(eye_rect.origin.x + 5.5, eye_rect.origin.y + 4.5),
+                            CGSize::new(15.0, 15.0),
+                        ),
+                        eye_tint,
+                    );
+                    register_hit(eye_rect, ChromeAction::ToggleVaultItemReveal(item_id));
                     x += cw + CARD_GAP;
                 }
                 return;
@@ -4001,21 +4139,32 @@ fn paint_chrome_bar(
         compute_search_capsule_geometry(edge, size, search_t, has_filter, has_query);
     let search_morphing = search_t > 0.02;
 
-    // Paste Queue pill reserve when queue non-empty
+    // Paste Queue pill reserve when queue non-empty + Vault unlocked controls reserve (ADR-041)
     let q_len = ctrl.paste_queue.len();
+    let vault_unlocked_active =
+        ctrl.active_tab == ActiveTab::Vault && ctrl.vault_session.is_unlocked();
     let queue_reserve = if is_horiz && q_len > 0 { 164.0 } else { 0.0 };
+    let vault_reserve = if is_horiz && vault_unlocked_active {
+        146.0
+    } else {
+        0.0
+    };
 
     // --- Left Cluster: History, Favorites, Pinboards, Plus, Vault ---
     let mut lx = 14.0;
     let ly = 8.0;
     let pill_h = 28.0;
-    let left_limit = if is_horiz {
-        let right_edge = if search_morphing {
+    let right_limit = if is_horiz {
+        if search_morphing {
             cap_rect.origin.x - 10.0
         } else {
             width - 236.0
-        };
-        (right_edge - queue_reserve).max(190.0)
+        }
+    } else {
+        width - 14.0
+    };
+    let left_limit = if is_horiz {
+        (right_limit - queue_reserve - vault_reserve).max(190.0)
     } else {
         width - 78.0
     };
@@ -4109,7 +4258,7 @@ fn paint_chrome_bar(
 
     // 5. Borderless Lock / Unlock (Vault) icon
     let vault_r = CGRect::new(CGPoint::new(lx, ly - 1.0), CGSize::new(30.0, 30.0));
-    if lx + 30.0 <= left_limit + 64.0 {
+    if lx + 30.0 <= right_limit {
         let vault_icon = if ctrl.vault_session.is_locked() {
             GlazeIcon::Lock
         } else {
@@ -4126,6 +4275,143 @@ fn paint_chrome_bar(
         );
         register_hit(vault_r, ChromeAction::SelectTab(ActiveTab::Vault));
         lx += 34.0;
+    }
+
+    // 5b. Unlocked Vault quick controls in chrome bar: Reveal/Mask pill + one-click Lock pill (ADR-041)
+    if vault_unlocked_active {
+        let blue = active_blue(palette.is_light);
+        let reveal_active = ctrl.vault_reveal_all;
+        let reveal_lbl = if reveal_active { "Mask" } else { "Reveal" };
+        let reveal_w = if reveal_active { 62.0 } else { 70.0 };
+        let reveal_r = CGRect::new(CGPoint::new(lx, ly), CGSize::new(reveal_w, pill_h));
+        if lx + reveal_w <= right_limit {
+            let hov = is_hovered(reveal_r);
+            if reveal_active {
+                fill_rounded_rect(
+                    ctx,
+                    reveal_r,
+                    pill_h * 0.5,
+                    (blue.0, blue.1, blue.2, if hov { 0.28 } else { 0.20 }),
+                );
+                stroke_rounded_rect(
+                    ctx,
+                    reveal_r,
+                    pill_h * 0.5,
+                    (blue.0, blue.1, blue.2, 0.55),
+                    1.0,
+                );
+            } else {
+                let bg = if hov {
+                    hover_wash_rgba(palette.is_light)
+                } else if palette.is_light {
+                    (0.0, 0.0, 0.0, 0.04)
+                } else {
+                    (1.0, 1.0, 1.0, 0.06)
+                };
+                fill_rounded_rect(ctx, reveal_r, pill_h * 0.5, bg);
+                stroke_rounded_rect(
+                    ctx,
+                    reveal_r,
+                    pill_h * 0.5,
+                    if palette.is_light {
+                        (0.0, 0.0, 0.0, 0.12)
+                    } else {
+                        (1.0, 1.0, 1.0, 0.14)
+                    },
+                    1.0,
+                );
+            }
+            let icon_tint = if reveal_active {
+                blue
+            } else if hov {
+                let p = palette.text_primary.to_f32_array();
+                (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), 1.0)
+            } else {
+                icon_default_rgba(palette)
+            };
+            draw_icon(
+                ctx,
+                GlazeIcon::Eye,
+                CGRect::new(
+                    CGPoint::new(reveal_r.origin.x + 9.0, reveal_r.origin.y + 7.5),
+                    CGSize::new(13.0, 13.0),
+                ),
+                icon_tint,
+            );
+            draw_text_styled(
+                reveal_lbl,
+                NSRect::new(
+                    NSPoint::new(reveal_r.origin.x + 25.0, reveal_r.origin.y + 6.5),
+                    NSSize::new(reveal_w - 31.0, 15.0),
+                ),
+                11.5,
+                true,
+                false,
+                NSTextAlignment::Left,
+                if reveal_active {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(blue.0, blue.1, blue.2, 1.0)
+                } else {
+                    rgba_to_nscolor(palette.text_primary.to_f32_array())
+                },
+            );
+            register_hit(reveal_r, ChromeAction::ToggleVaultRevealAll);
+            lx += reveal_w + 6.0;
+        }
+
+        let lock_w = 60.0;
+        let lock_r = CGRect::new(CGPoint::new(lx, ly), CGSize::new(lock_w, pill_h));
+        if lx + lock_w <= right_limit {
+            let hov = is_hovered(lock_r);
+            let bg = if hov {
+                (0.95, 0.30, 0.28, 0.22)
+            } else if palette.is_light {
+                (0.0, 0.0, 0.0, 0.04)
+            } else {
+                (1.0, 1.0, 1.0, 0.06)
+            };
+            let border = if hov {
+                (0.95, 0.30, 0.28, 0.55)
+            } else if palette.is_light {
+                (0.0, 0.0, 0.0, 0.12)
+            } else {
+                (1.0, 1.0, 1.0, 0.14)
+            };
+            fill_rounded_rect(ctx, lock_r, pill_h * 0.5, bg);
+            stroke_rounded_rect(ctx, lock_r, pill_h * 0.5, border, 1.0);
+            let lock_tint = if hov {
+                (0.98, 0.36, 0.34, 1.0)
+            } else {
+                let p = palette.text_primary.to_f32_array();
+                (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), 0.92)
+            };
+            draw_icon(
+                ctx,
+                GlazeIcon::Lock,
+                CGRect::new(
+                    CGPoint::new(lock_r.origin.x + 9.0, lock_r.origin.y + 7.5),
+                    CGSize::new(13.0, 13.0),
+                ),
+                lock_tint,
+            );
+            draw_text_styled(
+                "Lock",
+                NSRect::new(
+                    NSPoint::new(lock_r.origin.x + 25.0, lock_r.origin.y + 6.5),
+                    NSSize::new(lock_w - 31.0, 15.0),
+                ),
+                11.5,
+                true,
+                false,
+                NSTextAlignment::Left,
+                if hov {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.36, 0.34, 1.0)
+                } else {
+                    rgba_to_nscolor(palette.text_primary.to_f32_array())
+                },
+            );
+            register_hit(lock_r, ChromeAction::LockVault);
+            lx += lock_w + 6.0;
+        }
     }
 
     // 6. Sequential Paste Queue pill (`Queue N · Paste Next` + `×`) when queue is non-empty

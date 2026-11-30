@@ -125,6 +125,9 @@ pub struct AppSettings {
     /// Trigger subtle trackpad haptic tap feedback on copy/paste.
     #[serde(default = "default_true")]
     pub haptics_enabled: bool,
+    /// Mask unlocked Vault secret previews as `••••••••••••` by default until revealed via Eye icon (ADR-041).
+    #[serde(default = "default_true")]
+    pub mask_vault_secrets: bool,
 }
 
 impl Default for AppSettings {
@@ -146,6 +149,7 @@ impl Default for AppSettings {
             always_show_shortcuts: false,
             fetch_link_previews: true,
             haptics_enabled: true,
+            mask_vault_secrets: true,
         }
     }
 }
@@ -187,6 +191,7 @@ mod tests {
         assert!(!defaults.always_show_shortcuts);
         assert!(defaults.fetch_link_previews);
         assert!(defaults.haptics_enabled);
+        assert!(defaults.mask_vault_secrets);
         assert_eq!(AppSettings::load_from_store(&store), defaults);
 
         let custom = AppSettings {
@@ -206,6 +211,7 @@ mod tests {
             always_show_shortcuts: true,
             fetch_link_previews: false,
             haptics_enabled: false,
+            mask_vault_secrets: false,
         };
         custom.save_to_store(&store).unwrap();
         let loaded = AppSettings::load_from_store(&store);

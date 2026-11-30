@@ -580,6 +580,9 @@ unsafe fn stop_anim_timer(hwnd: HWND, ctx: &PanelContext) {
 
 unsafe fn hide_panel_hwnd(hwnd: HWND, ctx: &PanelContext) {
     stop_anim_timer(hwnd, ctx);
+    if let Ok(mut ctrl) = ctx.controller.lock() {
+        ctrl.clear_vault_reveal_state();
+    }
     if let Ok(mut r) = ctx.renderer.lock() {
         r.set_ctrl_held(false);
         r.pinboard_rename_id = None;
@@ -1810,14 +1813,26 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(action) = chrome_hit {
                 match action {
                     ChromeAction::SelectTab(tab) => {
-                        let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.set_tab(tab);
-                            ctrl.reduce_motion
-                        } else {
-                            false
-                        };
+                        let (reduce_motion, locked_now) =
+                            if let Ok(mut ctrl) = ctx.controller.lock() {
+                                if tab == ActiveTab::Vault
+                                    && ctrl.active_tab == ActiveTab::Vault
+                                    && ctrl.vault_session.is_unlocked()
+                                {
+                                    ctrl.lock_vault();
+                                    (ctrl.reduce_motion, true)
+                                } else {
+                                    let _ = ctrl.set_tab(tab);
+                                    (ctrl.reduce_motion, false)
+                                }
+                            } else {
+                                (false, false)
+                            };
                         if let Ok(mut renderer) = ctx.renderer.lock() {
                             renderer.reset_scroll(reduce_motion);
+                        }
+                        if locked_now {
+                            trigger_panel_celebration(hwnd, ctx, None, None);
                         }
                         wake_anim_timer(hwnd, ctx);
                     }
@@ -2304,6 +2319,24 @@ unsafe extern "system" fn panel_wnd_proc(
             // Enter / Shift+Enter pastes selected clip.
             if vk == VK_RETURN.0 {
                 perform_paste(hwnd, ctx, shift_down);
+                return LRESULT(0);
+            }
+
+            // Ctrl+Shift+L immediately locks Vault from anywhere in the dock (ADR-041).
+            if ctrl_down && shift_down && vk == b'L' as u16 {
+                let locked_now = if let Ok(mut ctrl) = ctx.controller.lock() {
+                    if ctrl.vault_session.is_unlocked() {
+                        ctrl.lock_vault();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if locked_now {
+                    trigger_panel_celebration(hwnd, ctx, None, None);
+                }
                 return LRESULT(0);
             }
 

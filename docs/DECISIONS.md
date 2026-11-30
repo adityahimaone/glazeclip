@@ -570,3 +570,17 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - **Offline Recovery Passkey (`glaze-pk-…`):** Implement `glaze_crypto::recovery` generating a 256-bit OS-random Recovery Passkey formatted in readable 4-character hex groups (`glaze-pk-XXXX-…`). Use the 256-bit Recovery Passkey as an XChaCha20-Poly1305 Key-Encryption Key (KEK) with a random 24-byte nonce and fixed AAD (`glazeclip-recovery-wrap-v1`) to wrap the Vault `MasterKey` and persist only the encrypted wrap in `vault.db` (`recovery_passkey_wrap`). Entering a `glaze-pk-…` key directly in `UnlockVaultWindow` auto-detects the prefix, AEAD-unwraps the `MasterKey`, verifies the Vault canary, and unlocks the session in `< 1 ms`.
 - **Consequences:**
   - Zero cloud servers, zero domain entitlements, zero extra Rust crates, works identically on ad-hoc signed and Developer-ID signed builds, and gives users both one-tap Touch ID convenience and a 1Password/Apple Passwords–storable cryptographic recovery passkey.
+
+---
+
+## ADR-041: Vault Secret Masking Toggle, On-Demand Per-Card Eye Preview & One-Click Dock Lock
+
+- **Status:** accepted (2026-11-30)
+- **Context:** When the encrypted Vault was unlocked, every secret card rendered an identical `••••••••••••` mask with no option to peek at its contents, making it difficult to distinguish multiple secrets before copying. In addition, the dock only offered a `Lock Vault` button on the empty Vault state—not when Vault cards were displayed.
+- **Decision:**
+  - **Shoulder-Surfing-Safe Default + Settings Toggle:** Add `mask_vault_secrets: bool` (default `true`) to `AppSettings` and expose an animated toggle switch (**Mask Vault secrets by default**) in `Advanced settings → Privacy & Vault`.
+  - **Per-Card Eye Reveal & Chrome-Bar Reveal Toggle (XOR Semantics):** Each unlocked Vault card displays a clickable Eye icon (`GlazeIcon::Eye`) and the chrome bar exposes a compact `Reveal` / `Mask` toggle pill on the unlocked Vault tab. Visibility follows `vault_reveal_all ^ vault_toggled_ids.contains(id)` so any individual card can be peeked or re-masked regardless of the global default.
+  - **Smart Safe Preview (RAM-Only & Auto-Remasking):** Revealed cards display at most 2 lines / 36 characters (truncated with `…`) decrypted on demand into a `Zeroizing<String>` RAM-only map (never persisted to disk or logged). Locking the Vault, hiding the dock (`hide_panel()`), or hitting the idle timeout immediately clears and zeroizes all decrypted previews and resets session overrides.
+  - **One-Click Dock Lock (`Lock` Pill + Second-Click + `⌘⇧L`):** Whenever the Vault is unlocked and active in the dock, show a sleek compact **Lock** pill next to the unlocked Vault icon; clicking the unlocked Vault icon a second time or pressing `⌘⇧L` (`Ctrl+Shift+L` on Windows) also locks the Vault immediately.
+- **Consequences:**
+  - Users can confidently identify secrets before copying without sacrificing shoulder-surfing safety, disk isolation, or instant one-click locking.

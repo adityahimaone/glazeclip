@@ -189,7 +189,7 @@ define_class!(
 
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
-            trigger_copy_feedback(None, Some("GlazeClip v0.4.5 is up to date"));
+            trigger_copy_feedback(None, Some("GlazeClip v0.4.6 is up to date"));
             refresh_strip();
         }
 
