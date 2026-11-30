@@ -26,7 +26,10 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
 use crate::controller::AppController;
 use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
-use crate::mac::detail_window::{handle_auxiliary_key_event, is_auxiliary_window_open};
+use crate::mac::autostart;
+use crate::mac::detail_window::{
+    handle_auxiliary_key_event, is_auxiliary_window_open, open_unlock_vault_window,
+};
 use crate::mac::http::MacHttpTransport;
 use crate::mac::icons::icon_template_nsimage;
 use crate::mac::panel::{
@@ -41,6 +44,8 @@ use crate::mac::settings_window::{
 thread_local! {
     static PAUSE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static PIN_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    static LOGIN_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    static VAULT_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static LAST_CHANGE_TOKEN: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -136,11 +141,41 @@ define_class!(
             });
         }
 
+        #[unsafe(method(toggleLaunchAtLogin:))]
+        fn toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
+            let next = with_controller(|ctrl| !ctrl.settings.launch_at_login).unwrap_or(true);
+            match autostart::set_launch_at_login(next) {
+                Ok(()) => {
+                    with_controller(|ctrl| ctrl.set_launch_at_login(next));
+                    sync_login_menu_state(next);
+                    trigger_copy_feedback(
+                        None,
+                        Some(if next {
+                            "Launch at Login enabled"
+                        } else {
+                            "Launch at Login disabled"
+                        }),
+                    );
+                }
+                Err(e) => {
+                    trigger_copy_feedback(None, Some(&format!("Launch at Login failed: {e}")));
+                }
+            }
+            refresh_settings_window();
+        }
+
         #[unsafe(method(lockVault:))]
         fn lock_vault(&self, _sender: Option<&AnyObject>) {
-            with_controller(|ctrl| ctrl.lock_vault());
-            refresh_strip();
-            refresh_settings_window();
+            let is_locked = with_controller(|ctrl| ctrl.vault_session.is_locked()).unwrap_or(true);
+            if is_locked {
+                open_unlock_vault_window();
+            } else {
+                with_controller(|ctrl| ctrl.lock_vault());
+                sync_vault_menu_state(true);
+                trigger_copy_feedback(None, Some("Vault locked"));
+                refresh_strip();
+                refresh_settings_window();
+            }
         }
 
         #[unsafe(method(syncNow:))]
@@ -154,7 +189,7 @@ define_class!(
 
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
-            trigger_copy_feedback(None, Some("GlazeClip v0.4.3 is up to date"));
+            trigger_copy_feedback(None, Some("GlazeClip v0.4.4 is up to date"));
             refresh_strip();
         }
 
@@ -198,6 +233,39 @@ fn sync_pin_menu_state(pinned: bool) {
                     GlazeIcon::PinFill
                 } else {
                     GlazeIcon::Pin
+                },
+                15.0,
+            )));
+        }
+    });
+}
+
+fn sync_login_menu_state(enabled: bool) {
+    LOGIN_ITEM.with(|slot| {
+        if let Some(item) = slot.borrow().as_ref() {
+            item.setState(if enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+    });
+}
+
+fn sync_vault_menu_state(locked: bool) {
+    VAULT_ITEM.with(|slot| {
+        if let Some(item) = slot.borrow().as_ref() {
+            let title = if locked {
+                "Unlock Vault…"
+            } else {
+                "Lock Vault"
+            };
+            item.setTitle(&NSString::from_str(title));
+            item.setImage(Some(&icon_template_nsimage(
+                if locked {
+                    GlazeIcon::Lock
+                } else {
+                    GlazeIcon::Unlock
                 },
                 15.0,
             )));
@@ -294,9 +362,25 @@ pub fn build_status_item(
         ",",
         GlazeIcon::Gear,
     );
+    let login_item = add(
+        "Launch at Login",
+        sel!(toggleLaunchAtLogin:),
+        "",
+        GlazeIcon::Clock,
+    );
+    let login_on = with_controller(|c| c.settings.launch_at_login).unwrap_or(false)
+        || autostart::is_launch_at_login_enabled();
+    login_item.setState(if login_on {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    LOGIN_ITEM.with(|slot| *slot.borrow_mut() = Some(login_item));
+
     let pause_item = add("Pause Recording", sel!(togglePause:), "", GlazeIcon::Shield);
     PAUSE_ITEM.with(|slot| *slot.borrow_mut() = Some(pause_item));
-    add("Lock Vault", sel!(lockVault:), "", GlazeIcon::Lock);
+    let vault_item = add("Unlock Vault…", sel!(lockVault:), "", GlazeIcon::Lock);
+    VAULT_ITEM.with(|slot| *slot.borrow_mut() = Some(vault_item));
     add("Sync Now", sel!(syncNow:), "", GlazeIcon::Sync);
     add(
         "Check for Updates…",
@@ -535,6 +619,8 @@ fn start_clipboard_timer(
 
         with_controller(|ctrl| {
             ctrl.check_idle_and_timers(now, now_ms, Some(backend.as_ref()));
+            sync_vault_menu_state(ctrl.vault_session.is_locked());
+            sync_login_menu_state(ctrl.settings.launch_at_login);
         });
 
         if changed {
@@ -675,6 +761,12 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
             None
         }
     };
+
+    // Reconcile persisted Launch at Login setting with ~/Library/LaunchAgents plist on boot
+    let want_login = with_controller(|ctrl| ctrl.settings.launch_at_login).unwrap_or(false);
+    if want_login && !autostart::is_launch_at_login_enabled() {
+        let _ = autostart::set_launch_at_login(true);
+    }
 
     let (_status_item, _menu_target) = build_status_item(mtm);
     install_panel_ui(mtm, dark_mode);

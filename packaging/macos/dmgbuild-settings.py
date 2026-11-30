@@ -5,8 +5,8 @@ import os
 
 app_path = defines.get("app", "dist/GlazeClip.app")
 app_name = os.path.basename(app_path)
-bg_path = defines.get("background", "packaging/macos/dmg-background.tiff")
-vol_icon = defines.get("icon", "crates/glazeclip/assets/AppIcon.icns")
+bg_path = defines.get("background", "packaging/macos/dmg-background.png")
+vol_icon = defines.get("icon", "packaging/macos/VolumeIcon.icns")
 
 format = "UDZO"
 

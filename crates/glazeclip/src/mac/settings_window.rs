@@ -93,6 +93,7 @@ enum SettingsAction {
     CyclePinboardColor(String),
     MovePinboard(String, i32),
     DeletePinboard(String),
+    UnlockVault,
     LockVault,
     CheckUpdates,
 }
@@ -466,6 +467,7 @@ impl GlazeSettingsView {
         let mut needs_panel_update = false;
         let mut needs_strip_refresh = false;
         let mut open_rename: Option<(String, String)> = None;
+        let mut open_vault_unlock = false;
         with_controller(|ctrl| match action {
             SettingsAction::SelectSection(sec) => {
                 if ctrl.active_settings_section != sec {
@@ -502,7 +504,21 @@ impl GlazeSettingsView {
                 needs_panel_update = true;
             }
             SettingsAction::ToggleLaunchAtLogin => {
-                ctrl.set_launch_at_login(!ctrl.settings.launch_at_login);
+                let next = !ctrl.settings.launch_at_login;
+                match crate::mac::autostart::set_launch_at_login(next) {
+                    Ok(()) => {
+                        ctrl.set_launch_at_login(next);
+                        ctrl.toast_message = Some(if next {
+                            "Launch at Login enabled".to_string()
+                        } else {
+                            "Launch at Login disabled".to_string()
+                        });
+                    }
+                    Err(e) => {
+                        ctrl.toast_message = Some(format!("Launch at Login failed: {e}"));
+                    }
+                }
+                needs_strip_refresh = true;
             }
             SettingsAction::TogglePlainText => {
                 ctrl.set_always_plain_text(!ctrl.settings.always_plain_text);
@@ -553,16 +569,22 @@ impl GlazeSettingsView {
                 let _ = ctrl.delete_collection(&id);
                 needs_panel_update = true;
             }
+            SettingsAction::UnlockVault => {
+                open_vault_unlock = true;
+            }
             SettingsAction::LockVault => {
                 ctrl.lock_vault();
                 needs_panel_update = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.3 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.4 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
 
+        if open_vault_unlock {
+            crate::mac::detail_window::open_unlock_vault_window();
+        }
         if let Some((id, name)) = open_rename {
             open_rename_pinboard_window(id, name);
         }
@@ -840,7 +862,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.3",
+        "Version 0.4.4",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -1762,16 +1784,20 @@ fn paint_privacy_vault_section(
     );
 
     let lock_btn = CGRect::new(
-        CGPoint::new(x + w - ROW_PAD - 106.0, y + 20.0),
-        CGSize::new(106.0, 28.0),
+        CGPoint::new(x + w - ROW_PAD - 116.0, y + 20.0),
+        CGSize::new(116.0, 28.0),
     );
     draw_accent_button(
         ctx,
         lock_btn,
-        "Lock Vault",
+        if locked { "Unlock Vault" } else { "Lock Vault" },
         sf,
         hover_pt.is_some_and(|p| point_in_rect(p, lock_btn)),
-        SettingsAction::LockVault,
+        if locked {
+            SettingsAction::UnlockVault
+        } else {
+            SettingsAction::LockVault
+        },
     );
     y += 68.0 + GROUP_GAP;
 
@@ -1927,7 +1953,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.4.3",
+        "GlazeClip v0.4.4",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -1974,7 +2000,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.3 · Crystal Media & Zero-Waste Dock",
+        "Version 0.4.4 · Crystal Media & Zero-Waste Dock",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),

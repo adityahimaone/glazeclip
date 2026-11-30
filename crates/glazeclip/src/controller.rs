@@ -21,7 +21,7 @@ use glaze_core::transform::{
 };
 use glaze_crypto::{
     create_canary, derive_master_key, generate_salt, verify_canary, Argon2Params, Canary,
-    VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
+    EncryptedVaultRecord, MasterKey, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
 };
 use glaze_storage::{
     BlobManager, HistoryStore, StoredClip, StoredCollection, VaultItemRecord, VaultStore,
@@ -816,8 +816,18 @@ impl AppController {
         }
     }
 
-    /// Initializes or unlocks the encrypted Vault with a master password.
-    pub fn unlock_vault(&mut self, password: &[u8], params: Argon2Params) -> Result<(), String> {
+    /// Returns `true` if the encrypted Vault already has a master password canary initialized.
+    pub fn vault_is_initialized(&self) -> bool {
+        self.vault.get_meta("canary").ok().flatten().is_some()
+    }
+
+    /// Initializes or unlocks the encrypted Vault with a master password, returning a zeroizing
+    /// copy of the 32-byte derived master key (for optional OS Keychain sealing).
+    pub fn unlock_vault_returning_key(
+        &mut self,
+        password: &[u8],
+        params: Argon2Params,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
         let salt_bytes = match self
             .vault
             .get_meta("argon2_salt")
@@ -857,9 +867,83 @@ impl AppController {
                 .map_err(|e| format!("store canary failed: {e}"))?;
         }
 
+        let exported = Zeroizing::new(*key.as_bytes());
         self.vault_session.unlock(key, Instant::now());
+        self.toast_message = Some("Vault unlocked".to_string());
+        self.refresh_visible_clips()?;
+        Ok(exported)
+    }
+
+    /// Initializes or unlocks the encrypted Vault with a master password.
+    pub fn unlock_vault(&mut self, password: &[u8], params: Argon2Params) -> Result<(), String> {
+        self.unlock_vault_returning_key(password, params)
+            .map(|_| ())
+    }
+
+    /// Unlocks an already-initialized Vault directly using a 32-byte Keychain-sealed master key.
+    pub fn unlock_vault_with_raw_key(&mut self, raw: Zeroizing<[u8; 32]>) -> Result<(), String> {
+        let canary_json = self
+            .vault
+            .get_meta("canary")
+            .map_err(|e| format!("vault get_meta canary failed: {e}"))?
+            .ok_or_else(|| "Vault has not been initialized yet".to_string())?;
+        let canary: Canary = serde_json::from_slice(&canary_json)
+            .map_err(|e| format!("corrupt vault canary: {e}"))?;
+        let key = MasterKey::from_bytes(*raw);
+        verify_canary(&key, &canary)
+            .map_err(|_| "Stored Keychain key did not match".to_string())?;
+        self.vault_session.unlock(key, Instant::now());
+        self.toast_message = Some("Vault unlocked".to_string());
         self.refresh_visible_clips()?;
         Ok(())
+    }
+
+    /// Decrypts `self.vault_items[idx]`, copies its secret text to the system clipboard with
+    /// self-record suppression, and schedules the 20-second Vault clipboard auto-clear.
+    pub fn copy_vault_item_by_index(
+        &mut self,
+        idx: usize,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<bool, String> {
+        let Some(rec) = self.vault_items.get(idx).cloned() else {
+            return Ok(false);
+        };
+        if rec.nonce.len() != 24 {
+            return Err("corrupt vault item nonce".to_string());
+        }
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&rec.nonce);
+        let kind = match rec.kind.as_str() {
+            "login" => VaultItemKind::Login,
+            "api_key" => VaultItemKind::ApiKey,
+            _ => VaultItemKind::SecureNote,
+        };
+        let enc = EncryptedVaultRecord {
+            meta: VaultItemMeta {
+                id: rec.id.clone(),
+                kind,
+                created_at: rec.created_at,
+            },
+            nonce,
+            ciphertext: rec.encrypted_payload,
+        };
+        let payload = self
+            .vault_session
+            .decrypt_item(Instant::now(), &enc)
+            .map_err(|e| format!("vault decrypt failed: {e}"))?;
+        let secret = match &payload {
+            VaultItemPayload::Login { password, .. } => password,
+            VaultItemPayload::ApiKey { key, .. } => key,
+            VaultItemPayload::SecureNote { body } => body,
+        };
+        let hash = sha256_hex(secret.as_bytes());
+        self.policy.self_record.mark_self_write(Some(hash));
+        backend
+            .write_payload(Some(secret.as_str()), None, None, None, &[], true, true)
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        self.schedule_vault_clipboard_clear(secret.as_str());
+        self.toast_message = Some("Copied secret (clears in 20s)".to_string());
+        Ok(true)
     }
 
     pub fn lock_vault(&mut self) {

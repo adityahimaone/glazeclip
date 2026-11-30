@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 400" width="660" height="400" fill="none">
+  <defs>
+    <!-- Deep obsidian-to-midnight-sapphire canvas -->
+    <linearGradient id="bg" x1="0" y1="0" x2="660" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070C18"/>
+      <stop offset="50%" stop-color="#0B152C"/>
+      <stop offset="100%" stop-color="#060A14"/>
+    </linearGradient>
+    <!-- Upper ambient sapphire caustic glow -->
+    <radialGradient id="topGlow" cx="330" cy="40" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E6BFF" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#0A84FF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070C18" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Primary silky Liquid Glass ribbon wave (100% vector!) -->
+    <linearGradient id="wave1" x1="0" y1="30" x2="660" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.40"/>
+      <stop offset="45%" stop-color="#0A84FF" stop-opacity="0.22"/>
+      <stop offset="80%" stop-color="#60A5FA" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.46"/>
+    </linearGradient>
+    <linearGradient id="wave2" x1="40" y1="0" x2="640" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="waveEdge" x1="0" y1="60" x2="660" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#E0F2FE" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.50"/>
+    </linearGradient>
+    <!-- Luminous directional arrow gradient -->
+    <linearGradient id="arrowGrad" x1="278" y1="205" x2="380" y2="205" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#60A5FA" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.98"/>
+    </linearGradient>
+    <!-- Bottom dark legibility scrim -->
+    <linearGradient id="scrim" x1="0" y1="210" x2="0" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060A14" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#050811" stop-opacity="0.78"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Base background -->
+  <rect width="660" height="400" fill="url(#bg)"/>
+  <rect width="660" height="400" fill="url(#topGlow)"/>
+
+  <!-- Layered Liquid Glass geometric waves (pure vector, ultra-compressible) -->
+  <path d="M -20 34 C 110 175, 250 185, 370 112 C 470 52, 565 10, 680 42 L 680 154 C 555 110, 445 148, 330 202 C 205 260, 80 205, -20 118 Z" fill="url(#wave2)"/>
+  <path d="M -20 0 C 90 135, 225 198, 355 128 C 460 72, 550 26, 680 78 L 680 118 C 560 70, 462 114, 352 170 C 220 236, 95 170, -20 48 Z" fill="url(#wave1)"/>
+  <path d="M -10 18 C 102 152, 232 204, 358 136 C 462 80, 552 38, 670 86" stroke="url(#waveEdge)" stroke-width="1.4" stroke-opacity="0.75"/>
+  <path d="M -10 112 C 110 212, 238 242, 350 184 C 465 125, 565 108, 670 152" stroke="#7DD3FC" stroke-width="1" stroke-opacity="0.32"/>
+
+  <!-- Bottom dark scrim for white Finder icon labels -->
+  <rect width="660" height="400" fill="url(#scrim)"/>
+
+  <!-- Title & instruction typography -->
+  <text x="330" y="48" text-anchor="middle" fill="#F8FAFC" fill-opacity="0.96" font-family="-apple-system, BlinkMacSystemFont, SF Pro Display, Helvetica Neue, sans-serif" font-size="21" font-weight="600" letter-spacing="-0.5">GlazeClip</text>
+  <text x="330" y="70" text-anchor="middle" fill="#CBD9F0" fill-opacity="0.82" font-family="-apple-system, BlinkMacSystemFont, SF Pro Display, Helvetica Neue, sans-serif" font-size="12.5" font-weight="400">Drag GlazeClip into Applications to install</text>
+
+  <!-- Left icon cradle centered at (175, 205) -->
+  <rect x="103" y="133" width="144" height="144" rx="30" fill="#FFFFFF" fill-opacity="0.045" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
+
+  <!-- Directional Liquid Glass arrow between x=247 and x=413 at y=205 -->
+  <path d="M 284 205 H 370" stroke="url(#arrowGrad)" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M 358 195 L 371 205 L 358 215" stroke="#E0F2FE" stroke-opacity="0.95" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Right Applications drop-zone centered at (485, 205) -->
+  <rect x="413" y="133" width="144" height="144" rx="30" fill="#0A84FF" fill-opacity="0.07" stroke="#60B9FF" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="5 4"/>
+
+  <!-- Subtle footer caption -->
+  <text x="330" y="378" text-anchor="middle" fill="#94AED4" fill-opacity="0.45" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" letter-spacing="1.4">NATIVE RUST · LIQUID GLASS · ZERO BLOAT</text>
+</svg>

@@ -11,17 +11,18 @@ use std::cell::RefCell;
 use glaze_core::icons::GlazeIcon;
 use glaze_core::model::{ClipKind, Rgba};
 use glaze_core::theme::{format_byte_size, SettingsSurfaces, ThemePalette};
+use glaze_crypto::{Argon2Params, OsSecretStore};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSCompositingOperation,
-    NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScreen, NSScrollView,
-    NSStringDrawing, NSTextAlignment, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
+    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScreen,
+    NSScrollView, NSSecureTextField, NSStringDrawing, NSTextAlignment, NSTextField, NSTextView,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGMutablePath};
@@ -32,6 +33,7 @@ use objc2_foundation::{
 use crate::controller::AppController;
 use crate::mac::glass::system_is_dark;
 use crate::mac::icons::draw_icon;
+use crate::mac::keychain::MacSecretStore;
 use crate::mac::panel::{
     cached_app_icon, cached_thumbnail, refresh_strip, schedule_auto_hide_after_copy,
     trigger_copy_feedback, with_controller,
@@ -44,8 +46,11 @@ const DETAIL_H: CGFloat = 430.0;
 const EDIT_W: CGFloat = 520.0;
 const EDIT_H: CGFloat = 360.0;
 
-const RENAME_W: CGFloat = 340.0;
-const RENAME_H: CGFloat = 136.0;
+const RENAME_W: CGFloat = 360.0;
+const RENAME_H: CGFloat = 148.0;
+
+const VAULT_W: CGFloat = 404.0;
+const VAULT_H: CGFloat = 224.0;
 
 #[derive(Clone)]
 struct DetailSnapshot {
@@ -96,13 +101,25 @@ struct RenameWindowHandle {
     collection_id: String,
 }
 
+struct VaultUnlockHandle {
+    window: Retained<NSWindow>,
+    root: Retained<VaultUnlockContainerView>,
+    input: Retained<NSSecureTextField>,
+    remember_checkbox: Retained<NSButton>,
+    _delegate: Retained<AuxWindowDelegate>,
+    _target: Retained<AuxActionTarget>,
+    is_setup: bool,
+    error_message: Option<String>,
+}
+
 thread_local! {
     static DETAIL_WIN: RefCell<Option<DetailWindowHandle>> = const { RefCell::new(None) };
     static EDIT_WIN: RefCell<Option<EditWindowHandle>> = const { RefCell::new(None) };
     static RENAME_WIN: RefCell<Option<RenameWindowHandle>> = const { RefCell::new(None) };
+    static VAULT_WIN: RefCell<Option<VaultUnlockHandle>> = const { RefCell::new(None) };
 }
 
-/// Returns `true` if Detail, Edit, or Pinboard Rename floating windows are currently open.
+/// Returns `true` if Detail, Edit, Pinboard Rename, or Vault Unlock floating windows are open.
 pub fn is_auxiliary_window_open() -> bool {
     let d = DETAIL_WIN.with(|s| {
         s.borrow()
@@ -119,13 +136,26 @@ pub fn is_auxiliary_window_open() -> bool {
             .as_ref()
             .is_some_and(|h| h.window.isVisible() || h.window.isKeyWindow())
     });
-    d || e || r
+    let v = VAULT_WIN.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|h| h.window.isVisible() || h.window.isKeyWindow())
+    });
+    d || e || r || v
 }
 
 /// Closes Detail and Edit windows (used on Esc cascade or panel hide).
 pub fn close_detail_and_edit_windows() {
     close_detail_window();
     close_edit_window();
+    close_vault_unlock_window();
+}
+
+pub fn close_vault_unlock_window() {
+    let win = VAULT_WIN.with(|s| s.borrow_mut().take().map(|h| h.window));
+    if let Some(w) = win {
+        w.orderOut(None);
+    }
 }
 
 pub fn close_detail_window() {
@@ -161,6 +191,22 @@ pub fn handle_auxiliary_key_event(event: &NSEvent) -> bool {
     let key_code = event.keyCode();
     let mods = event.modifierFlags();
     let cmd = mods.contains(NSEventModifierFlags::Command);
+
+    // 0. Vault Unlock Window
+    let vault_key = VAULT_WIN.with(|s| s.borrow().as_ref().is_some_and(|h| h.window.isKeyWindow()));
+    if vault_key {
+        match key_code {
+            53 => {
+                close_vault_unlock_window();
+                return true;
+            }
+            36 | 76 => {
+                commit_vault_unlock();
+                return true;
+            }
+            _ => return false,
+        }
+    }
 
     // 1. Rename Pinboard Window
     let rename_key =
@@ -655,25 +701,26 @@ pub fn open_rename_pinboard_window(collection_id: String, current_name: String) 
     input.setStringValue(&NSString::from_str(&current_name));
     root.addSubview(&input);
 
-    let btn_y = RENAME_H - 40.0;
-    let save_btn = make_button(
+    let btn_y = RENAME_H - 44.0;
+    let save_btn = make_primary_button(
         mtm,
         "Rename",
         NSRect::new(
-            NSPoint::new(RENAME_W - 18.0 - 82.0, btn_y),
-            NSSize::new(82.0, 26.0),
+            NSPoint::new(RENAME_W - 18.0 - 86.0, btn_y),
+            NSSize::new(86.0, 28.0),
         ),
         &target,
         sel!(auxSaveRename:),
+        sf.blue,
     );
     root.addSubview(&save_btn);
 
-    let cancel_btn = make_button(
+    let cancel_btn = make_cancel_button(
         mtm,
         "Cancel",
         NSRect::new(
-            NSPoint::new(RENAME_W - 18.0 - 82.0 - 8.0 - 72.0, btn_y),
-            NSSize::new(72.0, 26.0),
+            NSPoint::new(RENAME_W - 18.0 - 86.0 - 8.0 - 74.0, btn_y),
+            NSSize::new(74.0, 28.0),
         ),
         &target,
         sel!(auxCancelRename:),
@@ -699,6 +746,243 @@ pub fn open_rename_pinboard_window(collection_id: String, current_name: String) 
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
+}
+
+/// Opens a sleek Oyenza-styled floating Vault Unlock / Setup modal (ADR-039).
+pub fn open_unlock_vault_window() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    close_vault_unlock_window();
+
+    let (is_setup, already_unlocked) = with_controller(|ctrl| {
+        (
+            !ctrl.vault_is_initialized(),
+            ctrl.vault_session.is_unlocked(),
+        )
+    })
+    .unwrap_or((true, false));
+
+    if already_unlocked {
+        refresh_strip();
+        refresh_settings_window();
+        return;
+    }
+
+    let sys_dark = system_is_dark(mtm);
+    let palette = with_controller(|c| c.palette(sys_dark)).unwrap_or_else(|| {
+        ThemePalette::resolve_for_edge(
+            glaze_core::theme::GlazeTheme::LiquidGlaze,
+            glaze_core::theme::ColorMode::System,
+            glaze_core::theme::AccentPreset::Cyan,
+            sys_dark,
+            false,
+            glaze_core::theme::PanelEdge::Bottom,
+            glaze_core::theme::PanelFrameMode::FlushDocked,
+        )
+    });
+    let sf = SettingsSurfaces::for_appearance(palette.is_light);
+
+    let frame = centered_frame(mtm, VAULT_W, VAULT_H);
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::FullSizeContentView;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    let title = if is_setup {
+        "Create Vault Passphrase"
+    } else {
+        "Unlock Vault"
+    };
+    window.setTitle(&NSString::from_str(title));
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(true);
+    window.setLevel(30);
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    apply_appearance(&window, &palette);
+
+    let root_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(VAULT_W, VAULT_H));
+    let root = VaultUnlockContainerView::new(mtm, root_rect);
+    let target = AuxActionTarget::new(mtm);
+
+    // Borderless NSSecureTextField nested cleanly inside the drawn frosted capsule at y = 78..112
+    let input = NSSecureTextField::initWithFrame(
+        NSSecureTextField::alloc(mtm),
+        NSRect::new(NSPoint::new(28.0, 85.0), NSSize::new(VAULT_W - 56.0, 20.0)),
+    );
+    input.setBezeled(false);
+    input.setBordered(false);
+    input.setDrawsBackground(false);
+    input.setFocusRingType(NSFocusRingType::None);
+    input.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    input.setTextColor(Some(&rgba_ns(sf.text_primary)));
+    input.setPlaceholderString(Some(&NSString::from_str(if is_setup {
+        "Choose a strong master passphrase…"
+    } else {
+        "Enter master passphrase…"
+    })));
+    root.addSubview(&input);
+
+    // Optional macOS Keychain remember toggle
+    let remember_checkbox = unsafe {
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("Remember master key in macOS Keychain"),
+            None,
+            None,
+            mtm,
+        )
+    };
+    remember_checkbox.setFrame(NSRect::new(
+        NSPoint::new(18.0, 136.0),
+        NSSize::new(VAULT_W - 36.0, 20.0),
+    ));
+    remember_checkbox.setState(NSControlStateValueOn);
+    root.addSubview(&remember_checkbox);
+
+    let btn_y = VAULT_H - 44.0;
+    let has_keychain = !is_setup && MacSecretStore::new().has_keychain_entry();
+    if has_keychain {
+        let quick_btn = make_button(
+            mtm,
+            "Quick Unlock",
+            NSRect::new(NSPoint::new(18.0, btn_y), NSSize::new(112.0, 28.0)),
+            &target,
+            sel!(auxQuickUnlockVault:),
+        );
+        root.addSubview(&quick_btn);
+    }
+
+    let primary_title = if is_setup { "Create Vault" } else { "Unlock" };
+    let primary_w = if is_setup { 112.0 } else { 86.0 };
+    let unlock_btn = make_primary_button(
+        mtm,
+        primary_title,
+        NSRect::new(
+            NSPoint::new(VAULT_W - 18.0 - primary_w, btn_y),
+            NSSize::new(primary_w, 28.0),
+        ),
+        &target,
+        sel!(auxSubmitVaultUnlock:),
+        sf.blue,
+    );
+    root.addSubview(&unlock_btn);
+
+    let cancel_btn = make_cancel_button(
+        mtm,
+        "Cancel",
+        NSRect::new(
+            NSPoint::new(VAULT_W - 18.0 - primary_w - 8.0 - 74.0, btn_y),
+            NSSize::new(74.0, 28.0),
+        ),
+        &target,
+        sel!(auxCancelVaultUnlock:),
+    );
+    root.addSubview(&cancel_btn);
+
+    window.setContentView(Some(&root));
+    let delegate = AuxWindowDelegate::new(mtm);
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    VAULT_WIN.with(|slot| {
+        *slot.borrow_mut() = Some(VaultUnlockHandle {
+            window: window.clone(),
+            root: root.clone(),
+            input: input.clone(),
+            remember_checkbox,
+            _delegate: delegate,
+            _target: target,
+            is_setup,
+            error_message: None,
+        });
+    });
+
+    window.makeKeyAndOrderFront(None);
+    window.makeFirstResponder(Some(&input));
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
+fn commit_vault_unlock() {
+    let info = VAULT_WIN.with(|slot| {
+        slot.borrow().as_ref().map(|h| {
+            (
+                h.input.stringValue().to_string(),
+                h.remember_checkbox.state() == NSControlStateValueOn,
+            )
+        })
+    });
+    let Some((passphrase, remember)) = info else {
+        return;
+    };
+    if passphrase.trim().is_empty() {
+        set_vault_unlock_error("Please enter a master passphrase.");
+        return;
+    }
+
+    let result = with_controller(|ctrl| {
+        ctrl.unlock_vault_returning_key(passphrase.as_bytes(), Argon2Params::default())
+    });
+
+    match result {
+        Some(Ok(key_bytes)) => {
+            let store = MacSecretStore::new();
+            if remember {
+                let _ = store.seal_master_key(&key_bytes);
+            } else {
+                let _ = store.clear_master_key();
+            }
+            close_vault_unlock_window();
+            trigger_copy_feedback(None, Some("Vault unlocked"));
+            refresh_strip();
+            refresh_settings_window();
+        }
+        Some(Err(err)) => {
+            set_vault_unlock_error(&err);
+        }
+        None => {
+            close_vault_unlock_window();
+        }
+    }
+}
+
+fn commit_quick_unlock_vault() {
+    let store = MacSecretStore::new();
+    match store.unseal_master_key("Unlock GlazeClip Vault") {
+        Ok(raw_key) => {
+            let res = with_controller(|ctrl| ctrl.unlock_vault_with_raw_key(raw_key));
+            match res {
+                Some(Ok(())) => {
+                    close_vault_unlock_window();
+                    trigger_copy_feedback(None, Some("Vault unlocked via Keychain"));
+                    refresh_strip();
+                    refresh_settings_window();
+                }
+                Some(Err(e)) => set_vault_unlock_error(&e),
+                None => close_vault_unlock_window(),
+            }
+        }
+        Err(e) => set_vault_unlock_error(&format!("Keychain unlock failed: {e}")),
+    }
+}
+
+fn set_vault_unlock_error(msg: &str) {
+    VAULT_WIN.with(|slot| {
+        if let Some(h) = slot.borrow_mut().as_mut() {
+            h.error_message = Some(msg.to_string());
+            h.root.setNeedsDisplay(true);
+        }
+    });
 }
 
 fn commit_edit_clip() {
@@ -786,6 +1070,15 @@ define_class!(
                     *slot.borrow_mut() = None;
                 }
             });
+
+            VAULT_WIN.with(|slot| {
+                let matches = slot.borrow().as_ref().is_some_and(|h| {
+                    obj_ptr.is_some_and(|p| p == Retained::as_ptr(&h.window).cast())
+                });
+                if matches {
+                    *slot.borrow_mut() = None;
+                }
+            });
         }
     }
 );
@@ -856,6 +1149,21 @@ define_class!(
         #[unsafe(method(auxCancelRename:))]
         fn aux_cancel_rename(&self, _sender: Option<&AnyObject>) {
             close_rename_window();
+        }
+
+        #[unsafe(method(auxSubmitVaultUnlock:))]
+        fn aux_submit_vault_unlock(&self, _sender: Option<&AnyObject>) {
+            commit_vault_unlock();
+        }
+
+        #[unsafe(method(auxQuickUnlockVault:))]
+        fn aux_quick_unlock_vault(&self, _sender: Option<&AnyObject>) {
+            commit_quick_unlock_vault();
+        }
+
+        #[unsafe(method(auxCancelVaultUnlock:))]
+        fn aux_cancel_vault_unlock(&self, _sender: Option<&AnyObject>) {
+            close_vault_unlock_window();
         }
     }
 );
@@ -1202,11 +1510,14 @@ define_class!(
             );
             draw_text(
                 "Rename Pinboard",
-                NSRect::new(NSPoint::new(18.0, 16.0), NSSize::new(bounds.size.width - 36.0, 18.0)),
+                NSRect::new(
+                    NSPoint::new(80.0, 10.0),
+                    NSSize::new(bounds.size.width - 160.0, 18.0),
+                ),
                 13.5,
                 true,
                 false,
-                NSTextAlignment::Left,
+                NSTextAlignment::Center,
                 rgba_ns(sf.text_primary),
             );
             let cap = CGRect::new(
@@ -1215,11 +1526,137 @@ define_class!(
             );
             fill_rounded_rect(&ctx, cap, 9.0, rgba_tuple(sf.group));
             stroke_rounded_rect(&ctx, cap, 9.0, rgba_tuple(sf.blue), 1.4);
+            draw_text(
+                "↵ Save · Esc Cancel",
+                NSRect::new(
+                    NSPoint::new(18.0, bounds.size.height - 37.0),
+                    NSSize::new(150.0, 16.0),
+                ),
+                11.0,
+                false,
+                false,
+                NSTextAlignment::Left,
+                rgba_ns(sf.text_muted),
+            );
         }
     }
 );
 
 impl RenameContainerView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let v: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] };
+        v.setWantsLayer(true);
+        v
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlazeVaultUnlockContainerView"]
+    struct VaultUnlockContainerView;
+
+    impl VaultUnlockContainerView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let ctx = ns_ctx.CGContext();
+            let bounds = self.bounds();
+            let sys_dark = system_is_dark(mtm);
+            let is_light = with_controller(|c| c.palette(sys_dark).is_light).unwrap_or(!sys_dark);
+            let sf = SettingsSurfaces::for_appearance(is_light);
+
+            fill_rect(
+                &ctx,
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(bounds.size.width, bounds.size.height),
+                ),
+                rgba_tuple(sf.ground),
+            );
+
+            let (is_setup, err_msg) = VAULT_WIN.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|h| (h.is_setup, h.error_message.clone()))
+                    .unwrap_or((false, None))
+            });
+
+            draw_text(
+                if is_setup {
+                    "Create Vault Passphrase"
+                } else {
+                    "Unlock Vault"
+                },
+                NSRect::new(
+                    NSPoint::new(80.0, 10.0),
+                    NSSize::new(bounds.size.width - 160.0, 18.0),
+                ),
+                13.5,
+                true,
+                false,
+                NSTextAlignment::Center,
+                rgba_ns(sf.text_primary),
+            );
+
+            draw_text(
+                if is_setup {
+                    "Encrypted locally with Argon2id + XChaCha20-Poly1305."
+                } else {
+                    "Enter your master passphrase to decrypt Vault secrets."
+                },
+                NSRect::new(
+                    NSPoint::new(18.0, 44.0),
+                    NSSize::new(bounds.size.width - 36.0, 18.0),
+                ),
+                12.0,
+                false,
+                false,
+                NSTextAlignment::Left,
+                rgba_ns(sf.text_secondary),
+            );
+
+            let cap = CGRect::new(
+                CGPoint::new(18.0, 78.0),
+                CGSize::new(bounds.size.width - 36.0, 34.0),
+            );
+            fill_rounded_rect(&ctx, cap, 9.0, rgba_tuple(sf.group));
+            let stroke_col = if err_msg.is_some() {
+                (1.0, 0.27, 0.23, 0.95)
+            } else {
+                rgba_tuple(sf.blue)
+            };
+            stroke_rounded_rect(&ctx, cap, 9.0, stroke_col, 1.4);
+
+            if let Some(err) = err_msg {
+                draw_text(
+                    &err,
+                    NSRect::new(
+                        NSPoint::new(20.0, 116.0),
+                        NSSize::new(bounds.size.width - 40.0, 16.0),
+                    ),
+                    11.0,
+                    false,
+                    false,
+                    NSTextAlignment::Left,
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.34, 0.30, 1.0),
+                );
+            }
+        }
+    }
+);
+
+impl VaultUnlockContainerView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let v: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] };
         v.setWantsLayer(true);
@@ -1244,6 +1681,32 @@ fn make_button(
     };
     btn.setFrame(frame);
     btn.setBezelStyle(NSBezelStyle::Push);
+    btn
+}
+
+fn make_primary_button(
+    mtm: MainThreadMarker,
+    title: &str,
+    frame: NSRect,
+    target: &AuxActionTarget,
+    action: objc2::runtime::Sel,
+    accent: Rgba,
+) -> Retained<NSButton> {
+    let btn = make_button(mtm, title, frame, target, action);
+    btn.setKeyEquivalent(&NSString::from_str("\r"));
+    btn.setBezelColor(Some(&rgba_ns(accent)));
+    btn
+}
+
+fn make_cancel_button(
+    mtm: MainThreadMarker,
+    title: &str,
+    frame: NSRect,
+    target: &AuxActionTarget,
+    action: objc2::runtime::Sel,
+) -> Retained<NSButton> {
+    let btn = make_button(mtm, title, frame, target, action);
+    btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     btn
 }
 

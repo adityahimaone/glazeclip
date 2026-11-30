@@ -39,14 +39,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetClientRect, GetForegroundWindow, GetParent, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_TOPALIGN, WA_INACTIVE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_NOACTIVATE,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_TOPALIGN,
+    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 
@@ -78,6 +78,7 @@ const EDIT_ACTION_INLINE_SAVE: usize = 3;
 const EDIT_ACTION_INLINE_CANCEL: usize = 4;
 const EDIT_ACTION_RENAME_SAVE: usize = 5;
 const EDIT_ACTION_RENAME_CANCEL: usize = 6;
+const EDIT_ACTION_SEARCH_COPY: usize = 7;
 
 /// On-demand 8ms (~120 Hz) Win32 timer ID for active springs/shimmer/toast (`KillTimer` on settle).
 const ANIM_TIMER_ID: usize = 9001;
@@ -957,6 +958,27 @@ unsafe extern "system" fn edit_subclass_proc(
                 );
                 return LRESULT(0);
             }
+            // Smart Search-Aware Ctrl+C (ADR-038): when no text is selected in Search, copy active clip.
+            if vk == b'C' as u16 && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                const EM_GETSEL: u32 = 0x00B0;
+                let mut sel_start: u32 = 0;
+                let mut sel_end: u32 = 0;
+                let _ = SendMessageW(
+                    hwnd,
+                    EM_GETSEL,
+                    WPARAM((&mut sel_start as *mut u32) as usize),
+                    LPARAM((&mut sel_end as *mut u32) as isize),
+                );
+                if sel_start == sel_end {
+                    let _ = PostMessageW(
+                        parent,
+                        WM_GLAZE_EDIT_ACTION,
+                        WPARAM(EDIT_ACTION_SEARCH_COPY),
+                        LPARAM(0),
+                    );
+                    return LRESULT(0);
+                }
+            }
         } else if ctrl_id == INLINE_EDIT_ID {
             if vk == VK_ESCAPE.0 {
                 let _ = PostMessageW(
@@ -1597,6 +1619,18 @@ unsafe extern "system" fn panel_wnd_proc(
                 EDIT_ACTION_SEARCH_ENTER => {
                     let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                     perform_paste(hwnd, ctx, shift_down);
+                }
+                EDIT_ACTION_SEARCH_COPY => {
+                    let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let i = ctrl.selected_index;
+                        let _ = ctrl.copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref());
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    trigger_panel_celebration(hwnd, ctx, idx, None);
+                    maybe_hide_after_copy(hwnd, ctx);
                 }
                 EDIT_ACTION_INLINE_SAVE => save_inline_edit(hwnd, ctx),
                 EDIT_ACTION_INLINE_CANCEL => cancel_inline_edit(hwnd, ctx),

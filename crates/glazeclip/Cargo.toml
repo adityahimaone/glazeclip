@@ -67,6 +67,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSRunningApplication",
     "NSScreen",
     "NSScrollView",
+    "NSSecureTextField",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",

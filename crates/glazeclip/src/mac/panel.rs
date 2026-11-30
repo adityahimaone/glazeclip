@@ -47,7 +47,7 @@ use objc2_foundation::{
 use crate::controller::{ActiveTab, AppController};
 use crate::mac::detail_window::{
     close_detail_and_edit_windows, open_detail_window, open_edit_window,
-    open_rename_pinboard_window,
+    open_rename_pinboard_window, open_unlock_vault_window,
 };
 use crate::mac::glass::{
     create_themed_glass_view_for_edge, system_is_dark, system_reduce_motion,
@@ -106,6 +106,9 @@ enum ChromeAction {
     ToggleFrameStyle,
     OpenSettings,
     SaveSecretToVault,
+    UnlockVault,
+    LockVault,
+    CopyVaultItem(usize),
     OpenCardMenu(usize, CGRect),
     SelectAndPasteCard(usize),
     PasteNextQueue,
@@ -1389,6 +1392,14 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
         }
     }
 
+    let search_has_selection = PANEL_UI.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|ui| ui.panel.firstResponder())
+            .and_then(|fr| fr.downcast::<NSText>().ok())
+            .is_some_and(|txt| txt.selectedRange().length > 0)
+    });
+
     match key_code {
         // ⌘, (43) -> Open Advanced settings
         43 if cmd => {
@@ -1461,19 +1472,35 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             }
             false
         }
-        // ⌘C (8) / ⇧⌘C -> Copy selected clip and auto-close dock (unless Keep Pinned)
-        8 if cmd && (!search_focused || search_empty) => {
+        // ⌘C (8) / ⇧⌘C -> Smart Search-Aware Copy (ADR-038):
+        // Copies the active clip whenever no text is highlighted inside the Search field,
+        // then plays the inside-card celebration and auto-closes the dock (unless Keep Pinned).
+        8 if cmd && (!search_focused || !search_has_selection) => {
             let backend = glaze_clipboard::native_backend();
             let copied = with_controller(|ctrl| {
                 let idx = ctrl.selected_index;
-                let ok = ctrl
-                    .copy_clip_by_index(idx, shift, backend.as_ref())
-                    .is_ok();
-                (ok, idx, ctrl.toast_message.clone())
+                if ctrl.active_tab == ActiveTab::Vault {
+                    if ctrl.vault_session.is_locked() {
+                        return (false, true, idx, None);
+                    }
+                    let ok = ctrl
+                        .copy_vault_item_by_index(idx, backend.as_ref())
+                        .unwrap_or(false);
+                    (ok, false, idx, ctrl.toast_message.clone())
+                } else {
+                    let ok = ctrl
+                        .copy_clip_by_index(idx, shift, backend.as_ref())
+                        .is_ok();
+                    (ok, false, idx, ctrl.toast_message.clone())
+                }
             });
-            if let Some((true, idx, toast)) = copied {
-                trigger_copy_feedback(Some(idx), toast.as_deref());
-                schedule_auto_hide_after_copy();
+            match copied {
+                Some((_, true, _, _)) => open_unlock_vault_window(),
+                Some((true, false, idx, toast)) => {
+                    trigger_copy_feedback(Some(idx), toast.as_deref());
+                    schedule_auto_hide_after_copy();
+                }
+                _ => {}
             }
             refresh_strip();
             true
@@ -1599,9 +1626,35 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             }
             true
         }
-        // Return / Enter (36) -> paste selected clip (hide only if !panel_pinned)
+        // Return / Enter (36) -> paste selected clip (or unlock/copy Vault item on Vault tab)
         36 => {
             let backend = glaze_clipboard::native_backend();
+            let vault_action = with_controller(|ctrl| {
+                if ctrl.active_tab == ActiveTab::Vault {
+                    if ctrl.vault_session.is_locked() {
+                        Some((false, 0, None))
+                    } else {
+                        let idx = ctrl.selected_index;
+                        let ok = ctrl
+                            .copy_vault_item_by_index(idx, backend.as_ref())
+                            .unwrap_or(false);
+                        Some((ok, idx, ctrl.toast_message.clone()))
+                    }
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some((ok, idx, toast)) = vault_action {
+                if !ok && toast.is_none() {
+                    open_unlock_vault_window();
+                } else if ok {
+                    trigger_copy_feedback(Some(idx), toast.as_deref());
+                    schedule_auto_hide_after_copy();
+                    refresh_strip();
+                }
+                return true;
+            }
             let result = with_controller(|ctrl| {
                 let idx = ctrl.selected_index;
                 let ok = ctrl
@@ -1628,15 +1681,27 @@ pub fn handle_panel_key_event(event: &NSEvent) -> bool {
             refresh_strip();
             true
         }
-        // Left (123) / Up (126) -> previous card + smooth spring auto-scroll
-        123 | 126 if !search_focused || search_empty => {
+        // Up (126) always steps to previous filtered clip; Left (123) when search not focused or empty
+        126 => {
             with_controller(|ctrl| ctrl.select_prev());
             ensure_selected_visible();
             refresh_strip();
             true
         }
-        // Right (124) / Down (125) -> next card + smooth spring auto-scroll
-        124 | 125 if !search_focused || search_empty => {
+        123 if !search_focused || search_empty => {
+            with_controller(|ctrl| ctrl.select_prev());
+            ensure_selected_visible();
+            refresh_strip();
+            true
+        }
+        // Down (125) always steps to next filtered clip; Right (124) when search not focused or empty
+        125 => {
+            with_controller(|ctrl| ctrl.select_next());
+            ensure_selected_visible();
+            refresh_strip();
+            true
+        }
+        124 if !search_focused || search_empty => {
             with_controller(|ctrl| ctrl.select_next());
             ensure_selected_visible();
             refresh_strip();
@@ -2829,11 +2894,17 @@ impl CardStripView {
                         }
                     }
                 }
-                with_controller(|ctrl| {
+                let open_vault_unlock = with_controller(|ctrl| {
+                    let is_vault = tab == ActiveTab::Vault;
                     let _ = ctrl.set_tab(tab);
-                });
+                    is_vault && ctrl.vault_session.is_locked()
+                })
+                .unwrap_or(false);
                 scroll_strip_to_start();
                 self.setNeedsDisplay(true);
+                if open_vault_unlock {
+                    open_unlock_vault_window();
+                }
             }
             ChromeAction::CreatePinboard => {
                 with_controller(|ctrl| {
@@ -2892,6 +2963,30 @@ impl CardStripView {
             }
             ChromeAction::OpenSettings => {
                 open_settings_window();
+            }
+            ChromeAction::UnlockVault => {
+                open_unlock_vault_window();
+            }
+            ChromeAction::LockVault => {
+                with_controller(|ctrl| ctrl.lock_vault());
+                trigger_copy_feedback(None, Some("Vault locked"));
+                self.setNeedsDisplay(true);
+                refresh_settings_window();
+            }
+            ChromeAction::CopyVaultItem(idx) => {
+                let backend = glaze_clipboard::native_backend();
+                let res = with_controller(|ctrl| {
+                    ctrl.selected_index = idx;
+                    let ok = ctrl
+                        .copy_vault_item_by_index(idx, backend.as_ref())
+                        .unwrap_or(false);
+                    (ok, ctrl.toast_message.clone())
+                });
+                if let Some((true, toast)) = res {
+                    trigger_copy_feedback(Some(idx), toast.as_deref());
+                    schedule_auto_hide_after_copy();
+                }
+                self.setNeedsDisplay(true);
             }
             ChromeAction::SaveSecretToVault => {
                 let toast = with_controller(|ctrl| {
@@ -3232,15 +3327,253 @@ impl CardStripView {
                 content_top += BANNER_HEIGHT + 8.0;
             }
 
-            // 3. Empty state
+            // 3. Vault Tab (Locked CTA OR Unlocked interactive secret cards)
+            if ctrl.active_tab == ActiveTab::Vault {
+                if ctrl.vault_session.is_locked() {
+                    let cx = bounds.size.width * 0.5;
+                    let cy = content_top + ((bounds.size.height - content_top - 12.0) * 0.5);
+                    let badge_r =
+                        CGRect::new(CGPoint::new(cx - 18.0, cy - 54.0), CGSize::new(36.0, 36.0));
+                    let blue_c = palette.accent.to_f32_array();
+                    fill_rounded_rect(
+                        &cg_ctx,
+                        badge_r,
+                        10.0,
+                        (
+                            f64::from(blue_c[0]),
+                            f64::from(blue_c[1]),
+                            f64::from(blue_c[2]),
+                            0.18,
+                        ),
+                    );
+                    draw_icon(
+                        &cg_ctx,
+                        GlazeIcon::Lock,
+                        CGRect::new(
+                            CGPoint::new(badge_r.origin.x + 9.0, badge_r.origin.y + 9.0),
+                            CGSize::new(18.0, 18.0),
+                        ),
+                        (
+                            f64::from(blue_c[0]),
+                            f64::from(blue_c[1]),
+                            f64::from(blue_c[2]),
+                            1.0,
+                        ),
+                    );
+                    draw_text_styled(
+                        "Encrypted Vault is Locked",
+                        NSRect::new(
+                            NSPoint::new(cx - 160.0, cy - 10.0),
+                            NSSize::new(320.0, 20.0),
+                        ),
+                        14.0,
+                        true,
+                        false,
+                        NSTextAlignment::Center,
+                        rgba_to_nscolor(palette.text_primary.to_f32_array()),
+                    );
+                    draw_text_styled(
+                        "Argon2id + XChaCha20-Poly1305 · Click below to unlock your secrets",
+                        NSRect::new(
+                            NSPoint::new(cx - 220.0, cy + 12.0),
+                            NSSize::new(440.0, 16.0),
+                        ),
+                        11.5,
+                        false,
+                        false,
+                        NSTextAlignment::Center,
+                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                    );
+                    let btn_rect =
+                        CGRect::new(CGPoint::new(cx - 68.0, cy + 36.0), CGSize::new(136.0, 30.0));
+                    fill_rounded_rect(
+                        &cg_ctx,
+                        btn_rect,
+                        15.0,
+                        (
+                            f64::from(blue_c[0]),
+                            f64::from(blue_c[1]),
+                            f64::from(blue_c[2]),
+                            1.0,
+                        ),
+                    );
+                    draw_text_styled(
+                        "Unlock Vault",
+                        NSRect::new(
+                            NSPoint::new(btn_rect.origin.x, btn_rect.origin.y + 6.5),
+                            NSSize::new(btn_rect.size.width, 18.0),
+                        ),
+                        12.5,
+                        true,
+                        false,
+                        NSTextAlignment::Center,
+                        NSColor::whiteColor(),
+                    );
+                    register_hit(btn_rect, ChromeAction::UnlockVault);
+                    return;
+                }
+
+                if ctrl.vault_items.is_empty() {
+                    let cx = bounds.size.width * 0.5;
+                    let cy = content_top + ((bounds.size.height - content_top - 12.0) * 0.5);
+                    draw_text_styled(
+                        "Vault is Unlocked — right-click any clip and choose \"Save to Vault\"",
+                        NSRect::new(
+                            NSPoint::new(20.0, cy - 12.0),
+                            NSSize::new(bounds.size.width - 40.0, 20.0),
+                        ),
+                        13.0,
+                        false,
+                        false,
+                        NSTextAlignment::Center,
+                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                    );
+                    let lock_rect =
+                        CGRect::new(CGPoint::new(cx - 52.0, cy + 16.0), CGSize::new(104.0, 26.0));
+                    let card_bg = palette.card_bg.to_f32_array();
+                    fill_rounded_rect(
+                        &cg_ctx,
+                        lock_rect,
+                        13.0,
+                        (
+                            f64::from(card_bg[0]),
+                            f64::from(card_bg[1]),
+                            f64::from(card_bg[2]),
+                            0.9,
+                        ),
+                    );
+                    draw_text_styled(
+                        "Lock Vault",
+                        NSRect::new(
+                            NSPoint::new(lock_rect.origin.x, lock_rect.origin.y + 5.0),
+                            NSSize::new(lock_rect.size.width, 16.0),
+                        ),
+                        11.5,
+                        true,
+                        false,
+                        NSTextAlignment::Center,
+                        rgba_to_nscolor(palette.text_primary.to_f32_array()),
+                    );
+                    register_hit(lock_rect, ChromeAction::LockVault);
+                    return;
+                }
+
+                // Render unlocked Vault secret cards (masked preview, click/⌘C decrypts + 20s auto-clear)
+                let now_ms = AppController::now_ms();
+                let (cw, ch_raw) = density.horizontal_card_size();
+                let cw = f64::from(cw);
+                let ch =
+                    f64::from(ch_raw).min((bounds.size.height - content_top - 12.0).max(120.0));
+                let mut x = 14.0 - f64::from(scroll_phys.offset);
+                let blue_c = palette.accent.to_f32_array();
+                let card_bg = palette.card_bg.to_f32_array();
+                let border_c = palette.card_border.to_f32_array();
+                for (idx, item) in ctrl.vault_items.iter().enumerate() {
+                    let card_rect = CGRect::new(CGPoint::new(x, content_top), CGSize::new(cw, ch));
+                    let selected = idx == ctrl.selected_index;
+                    fill_rounded_rect(
+                        &cg_ctx,
+                        card_rect,
+                        14.0,
+                        (
+                            f64::from(card_bg[0]),
+                            f64::from(card_bg[1]),
+                            f64::from(card_bg[2]),
+                            f64::from(card_bg[3]),
+                        ),
+                    );
+                    stroke_rounded_rect(
+                        &cg_ctx,
+                        card_rect,
+                        14.0,
+                        if selected {
+                            (
+                                f64::from(blue_c[0]),
+                                f64::from(blue_c[1]),
+                                f64::from(blue_c[2]),
+                                1.0,
+                            )
+                        } else {
+                            (
+                                f64::from(border_c[0]),
+                                f64::from(border_c[1]),
+                                f64::from(border_c[2]),
+                                f64::from(border_c[3]),
+                            )
+                        },
+                        if selected { 1.8 } else { 1.0 },
+                    );
+                    draw_icon(
+                        &cg_ctx,
+                        GlazeIcon::Lock,
+                        CGRect::new(
+                            CGPoint::new(x + 12.0, content_top + 12.0),
+                            CGSize::new(16.0, 16.0),
+                        ),
+                        (
+                            f64::from(blue_c[0]),
+                            f64::from(blue_c[1]),
+                            f64::from(blue_c[2]),
+                            1.0,
+                        ),
+                    );
+                    draw_text_styled(
+                        &format_card_relative_time(item.updated_at, now_ms),
+                        NSRect::new(
+                            NSPoint::new(x + cw - 88.0, content_top + 12.0),
+                            NSSize::new(76.0, 15.0),
+                        ),
+                        10.5,
+                        false,
+                        true,
+                        NSTextAlignment::Right,
+                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                    );
+                    draw_text_styled(
+                        &item.label,
+                        NSRect::new(
+                            NSPoint::new(x + 12.0, content_top + 42.0),
+                            NSSize::new(cw - 24.0, 20.0),
+                        ),
+                        13.0,
+                        true,
+                        false,
+                        NSTextAlignment::Left,
+                        rgba_to_nscolor(palette.text_primary.to_f32_array()),
+                    );
+                    draw_text_styled(
+                        "••••••••••••",
+                        NSRect::new(
+                            NSPoint::new(x + 12.0, content_top + 68.0),
+                            NSSize::new(cw - 24.0, 20.0),
+                        ),
+                        14.0,
+                        false,
+                        true,
+                        NSTextAlignment::Left,
+                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                    );
+                    draw_text_styled(
+                        "Encrypted · Click or ⌘C to copy (20s clear)",
+                        NSRect::new(
+                            NSPoint::new(x + 12.0, content_top + ch - 26.0),
+                            NSSize::new(cw - 24.0, 15.0),
+                        ),
+                        10.0,
+                        false,
+                        false,
+                        NSTextAlignment::Left,
+                        rgba_to_nscolor(palette.text_muted.to_f32_array()),
+                    );
+                    register_hit(card_rect, ChromeAction::CopyVaultItem(idx));
+                    x += cw + CARD_GAP;
+                }
+                return;
+            }
+
+            // 3b. Empty state for History / Favorites / Pinboard tabs
             if ctrl.visible_clips.is_empty() {
-                let msg = if ctrl.active_tab == ActiveTab::Vault {
-                    if ctrl.vault_session.is_locked() {
-                        "Vault is locked — unlock in Advanced settings to view encrypted secrets"
-                    } else {
-                        "Vault is empty"
-                    }
-                } else if ctrl.search_query.is_empty() {
+                let msg = if ctrl.search_query.is_empty() {
                     "No clips yet — copy anything (⌘C) and press ⌘⇧V"
                 } else {
                     "No clips match your search"

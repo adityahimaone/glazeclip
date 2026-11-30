@@ -508,3 +508,53 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
   - **Full `reduce_motion` Opacity-Only Fallback:** When Reduce Motion is enabled, suppress card compression, diagonal shimmer, and pill translation/scale while keeping a smooth `120 ms` opacity fade on the inside-card (or chrome-bar) pill stamp, a subtle static accent border highlight, and haptic confirmation.
 - **Consequences:**
   - Visual confirmation happens directly where the user's eye is already focused, unlocking the `266 pt` zero-waste dock height (ADR-034) while keeping full accessibility and `0%` idle CPU once settled.
+
+---
+
+## ADR-036: Pure-Vector DMG Installer Background & Lean 32-Bit `.icns` Packaging
+
+- **Status:** accepted (2026-11-30)
+- **Context:** In v0.4.3, embedding a photographic dual-rep TIFF background (`1.06 MB`) plus two uncompressed `1.84 MB` copies of `AppIcon.icns` (one inside `.app`, one as `.VolumeIcon.icns`) inflated the universal macOS DMG to `~5.4 MB` even though the native Rust binary itself is under `1.8 MiB`.
+- **Decision:** Keep the Drag-to-Applications DMG featherweight while preserving full 32-bit visual fidelity:
+  - **Pure-Vector SVG Installer Background:** Author `packaging/macos/dmg-background.svg` using smooth geometric sapphire/cyan Liquid Glass vector curves, pixel-aligned frosted squircle cradles (`(175, 205)` and `(485, 205)`), directional arrow, and crisp SF Pro typography, rendered into a clean lossless `660×400` PNG (`~141 KB`, 87% smaller than the `1.06 MB` TIFF).
+  - **Lean True-32-Bit `.icns`:** Pack `crates/glazeclip/assets/AppIcon.icns` (`~314 KB`, 83% smaller, zero color banding) using Apple's modern PNG-in-ICNS chunks (`16`–`512px`) and a dedicated `packaging/macos/VolumeIcon.icns` (`~77 KB`, `128`+`256px`) for the mounted DMG badge.
+- **Consequences:**
+  - Total installer media shrinks by ~89% (`4.74 MB → ~532 KB`), keeping the signed universal Drag-to-Applications DMG lean and fast to download.
+
+---
+
+## ADR-037: Native macOS LaunchAgent Login Autostart (`~/Library/LaunchAgents/com.glazeclip.app.plist`)
+
+- **Status:** accepted (2026-11-30)
+- **Context:** Toggling **Launch at Login** in `Advanced settings` previously only persisted a boolean in SQLite without registering an OS login item, so GlazeClip did not start automatically on macOS login.
+- **Decision:** Implement real macOS LaunchAgent management in `crates/glazeclip/src/mac/autostart.rs`:
+  - Write and manage `~/Library/LaunchAgents/com.glazeclip.app.plist` (`Label = com.glazeclip.app`, `RunAtLoad = true`, `KeepAlive = false`, `ProcessType = Interactive`, `LimitLoadToSessionType = Aqua`).
+  - Resolve the launch binary cleanly, avoiding transient `/Volumes/*` mounted DMG paths by preferring `/Applications/GlazeClip.app/Contents/MacOS/glazeclip` when installed there.
+  - Activate/deactivate via `launchctl bootout` / `launchctl bootstrap` (`gui/<uid>`) and synchronize the real LaunchAgent state across **Advanced settings → General**, the **Menu Bar** (`Launch at Login`), and app startup.
+- **Consequences:**
+  - Works reliably on both ad-hoc signed and Developer-ID notarized macOS builds without requiring privileged helper tools.
+
+---
+
+## ADR-038: Smart Search-Aware `⌘C` Copy & Modal Titlebar Clearance
+
+- **Status:** accepted (2026-11-30)
+- **Context:** When typing a search query (e.g., `"be ob"`), `⌘C` was gated on `(!search_focused || search_empty)`, trapping `⌘C` inside the search field even when no query text was highlighted and forcing the user to click the dock manually before copying. Meanwhile, the floating `Rename Pinboard` window drew its left-aligned header text at `x=20, y=16` directly over the macOS red traffic-light close button.
+- **Decision:**
+  - **Smart Selection-Aware Search Shortcuts:** While the Search Capsule is focused, inspect the active `NSText` field editor's `selectedRange().length`. When `length == 0` (no text highlighted in the search field), `⌘C` / `⇧⌘C` copies the currently selected filtered clipboard card, triggers the inside-card `[✓] Copied` celebration, and auto-closes the dock (unless Keep Pinned). When `length > 0`, `⌘C` copies the highlighted search text normally. `Enter` pastes the active filtered card and `↑`/`↓` navigates filtered cards seamlessly without leaving Search.
+  - **Traffic-Light-Safe Floating Dialog Layout:** Center dialog titles cleanly in the titlebar row (`y = 10 pt`, clear of traffic lights at `x = 12..68`), give inputs generous vertical padding, and style primary/cancel buttons consistently (`Return` submits, `Esc` cancels).
+- **Consequences:**
+  - Users can press `⌘⇧V → ⌘F → type → ⌘C` (or `Enter`) completely hands-free in under a second, and all floating utility dialogs (`Rename Pinboard`, `Unlock Vault`, `Detail`, `Edit`) respect macOS traffic-light geometry.
+
+---
+
+## ADR-039: Clickable Lock Vault Unlock Flow & macOS Keychain Quick-Unlock
+
+- **Status:** accepted (2026-11-30)
+- **Context:** Clicking the Lock icon in the dock chrome bar switched to an unclickable locked empty state, and `Advanced settings → Privacy & Vault` exposed only a `Lock Vault` button with no UI to create a master passphrase or unlock the encrypted Vault.
+- **Decision:** Complete the end-to-end encrypted Vault UI and Keychain flow:
+  - **Floating `UnlockVaultWindow`:** Native Oyenza-styled secure passphrase window (`NSSecureTextField`, first-time `"Create Vault Passphrase"` mode vs returning `"Unlock Vault"` mode, inline error feedback on wrong password, `Return` submits / `Esc` cancels).
+  - **Every Entry Point Clickable:** Clicking the chrome-bar **Lock icon** when locked, clicking the centered **"Unlock Vault"** CTA pill inside the locked Vault tab, clicking **"Unlock Vault"** in `Advanced settings → Privacy & Vault`, or choosing **"Unlock Vault…"** from the menu bar opens `UnlockVaultWindow` immediately.
+  - **Optional macOS Keychain Quick-Unlock:** Upgrade `MacSecretStore` to seal/unseal the 32-byte master key in the user's macOS Login Keychain (`com.glazeclip.app.vault`) when the user opts in (`"Remember in macOS Keychain"`), enabling one-click **Quick Unlock** on subsequent sessions, plus interactive decrypted Vault cards in the Vault tab with 20-second clipboard auto-clear.
+- **Consequences:**
+  - The encrypted Vault (Argon2id + XChaCha20-Poly1305) is now 100% usable directly from the dock, menu bar, and Settings with zero dead controls.

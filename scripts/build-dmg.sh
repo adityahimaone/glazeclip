@@ -11,9 +11,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${1:-$ROOT_DIR/dist/GlazeClip.app}"
 OUT_DMG="${2:-$ROOT_DIR/dist/GlazeClip.dmg}"
 VOL_NAME="${GLAZECLIP_VOL_NAME:-GlazeClip}"
-BG_TIFF="$ROOT_DIR/packaging/macos/dmg-background.tiff"
 BG_PNG="$ROOT_DIR/packaging/macos/dmg-background.png"
-VOL_ICON="$ROOT_DIR/crates/glazeclip/assets/AppIcon.icns"
+VOL_ICON="$ROOT_DIR/packaging/macos/VolumeIcon.icns"
 SETTINGS_PY="$ROOT_DIR/packaging/macos/dmgbuild-settings.py"
 
 if [ ! -d "$APP_PATH" ]; then
@@ -30,7 +29,7 @@ if command -v dmgbuild >/dev/null 2>&1; then
   dmgbuild \
     -s "$SETTINGS_PY" \
     -D "app=$APP_PATH" \
-    -D "background=$BG_TIFF" \
+    -D "background=$BG_PNG" \
     -D "icon=$VOL_ICON" \
     "$VOL_NAME" \
     "$OUT_DMG"
@@ -55,13 +54,8 @@ trap cleanup EXIT
 cp -R "$APP_PATH" "$STAGE_DIR/GlazeClip.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 mkdir -p "$STAGE_DIR/.background"
-if [ -f "$BG_TIFF" ]; then
-  cp "$BG_TIFF" "$STAGE_DIR/.background/background.tiff"
-  BG_FILE="background.tiff"
-else
-  cp "$BG_PNG" "$STAGE_DIR/.background/background.png"
-  BG_FILE="background.png"
-fi
+cp "$BG_PNG" "$STAGE_DIR/.background/background.png"
+BG_FILE="background.png"
 if [ -f "$VOL_ICON" ]; then
   cp "$VOL_ICON" "$STAGE_DIR/.VolumeIcon.icns"
 fi
