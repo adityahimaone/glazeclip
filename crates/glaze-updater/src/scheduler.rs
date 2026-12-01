@@ -7,7 +7,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::envelope::{verify_manifest, DownloadAsset, PublicKeyRing, ReleasePayload};
+use crate::envelope::{
+    verify_manifest, verify_manifest_status, DownloadAsset, ManifestCheckResult, PublicKeyRing,
+    ReleasePayload,
+};
 use crate::error::UpdateError;
 use crate::transport::HttpTransport;
 
@@ -100,6 +103,43 @@ impl UpdateScheduler {
             None => true,
             Some(last) => now_epoch_s >= last.saturating_add(CHECK_EVERY_S),
         }
+    }
+
+    /// Performs an immediate update check ("Check Now"), verifies the signed manifest,
+    /// distinguishes [`ManifestCheckResult::UpToDate`] from [`ManifestCheckResult::UpdateAvailable`],
+    /// and atomically persists `last_check_epoch_s` and `available_version`.
+    pub fn check_status_now(
+        &mut self,
+        transport: &dyn HttpTransport,
+        manifest_url: &str,
+        keys: &PublicKeyRing,
+        current_version: &str,
+        now_epoch_s: u64,
+    ) -> Result<ManifestCheckResult, UpdateError> {
+        if !manifest_url.starts_with("https://") {
+            return Err(UpdateError::InsecureUrl(manifest_url.to_string()));
+        }
+
+        let (status, bytes) = transport
+            .get_bytes(manifest_url, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES)
+            .map_err(UpdateError::Http)?;
+        if !(200..300).contains(&status) {
+            return Err(UpdateError::Http(format!(
+                "unexpected HTTP status {status}"
+            )));
+        }
+
+        let raw_json = String::from_utf8(bytes)
+            .map_err(|e| UpdateError::InvalidEnvelope(format!("manifest is not UTF-8: {e}")))?;
+
+        let result = verify_manifest_status(&raw_json, keys, current_version)?;
+        self.memory.last_check_epoch_s = Some(now_epoch_s);
+        self.memory.available_version = match &result {
+            ManifestCheckResult::UpdateAvailable(payload) => Some(payload.version.clone()),
+            ManifestCheckResult::UpToDate { .. } => None,
+        };
+        self.memory.save_atomic(&self.memory_path)?;
+        Ok(result)
     }
 
     /// Performs an immediate update check ("Check Now"), verifies the signed manifest,

@@ -12,6 +12,10 @@ use crate::error::UpdateError;
 /// Embedded Ed25519 public key list (1 active + 1 offline spare).
 pub const EMBEDDED_UPDATE_KEYS: &str = include_str!("../data/update-keys.txt");
 
+/// Canonical GitHub Releases signed manifest URL (follows HTTPS redirect to latest release).
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/adityahimaone/glazeclip/releases/latest/download/latest.json";
+
 /// Outer signed envelope JSON:
 /// `{"payload": "<exact-utf8-json-string>", "signature": "<base64-64B-ed25519>", "key": "<16-hex-key-id>"}`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +31,19 @@ pub struct ReleasePayload {
     pub schema: u32,
     pub version: String,
     pub headline: String,
+    #[serde(alias = "notes")]
     pub notes_url: String,
     pub mac: Option<DownloadAsset>,
     pub windows: Option<DownloadAsset>,
+}
+
+/// Result of verifying a signed release manifest against `current_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestCheckResult {
+    /// A strictly newer version is available and cryptographically verified.
+    UpdateAvailable(ReleasePayload),
+    /// The running app is already on the latest signed release version.
+    UpToDate { current: String, latest: String },
 }
 
 /// Platform-specific release download metadata.
@@ -147,19 +161,13 @@ impl PublicKeyRing {
     }
 }
 
-/// Verifies an Oyenza Signed Envelope over `payload.as_bytes()` BEFORE parsing the inner `ReleasePayload`.
-///
-/// Enforces:
-/// - Known 16-hex key ID in `keys`
-/// - Valid 64-byte Ed25519 signature over `envelope.payload.as_bytes()`
-/// - `schema == 1`
-/// - Valid semver `version` strictly greater than `current_version` (blocks downgrades/replays)
-/// - `https://` URLs on `notes_url`, `mac.url`, and `windows.url`
-pub fn verify_manifest(
+/// Verifies an Oyenza Signed Envelope over `payload.as_bytes()` BEFORE parsing the inner `ReleasePayload`,
+/// returning [`ManifestCheckResult::UpToDate`] when `offered == current` and rejecting strict downgrades.
+pub fn verify_manifest_status(
     raw_json: &str,
     keys: &PublicKeyRing,
     current_version: &str,
-) -> Result<ReleasePayload, UpdateError> {
+) -> Result<ManifestCheckResult, UpdateError> {
     let envelope: SignedEnvelope = serde_json::from_str(raw_json)
         .map_err(|e| UpdateError::InvalidEnvelope(format!("outer JSON parse failed: {e}")))?;
 
@@ -187,15 +195,6 @@ pub fn verify_manifest(
         return Err(UpdateError::UnsupportedSchema(payload.schema));
     }
 
-    let current_ver = SemVer::parse(current_version)?;
-    let offered_ver = SemVer::parse(&payload.version)?;
-    if offered_ver <= current_ver {
-        return Err(UpdateError::DowngradeRejected {
-            current: current_version.to_string(),
-            offered: payload.version,
-        });
-    }
-
     require_https(&payload.notes_url)?;
     if let Some(mac) = &payload.mac {
         require_https(&mac.url)?;
@@ -204,7 +203,44 @@ pub fn verify_manifest(
         require_https(&win.url)?;
     }
 
-    Ok(payload)
+    let current_ver = SemVer::parse(current_version)?;
+    let offered_ver = SemVer::parse(&payload.version)?;
+    if offered_ver < current_ver {
+        return Err(UpdateError::DowngradeRejected {
+            current: current_version.to_string(),
+            offered: payload.version,
+        });
+    }
+    if offered_ver == current_ver {
+        return Ok(ManifestCheckResult::UpToDate {
+            current: current_version.to_string(),
+            latest: payload.version,
+        });
+    }
+
+    Ok(ManifestCheckResult::UpdateAvailable(payload))
+}
+
+/// Verifies an Oyenza Signed Envelope over `payload.as_bytes()` BEFORE parsing the inner `ReleasePayload`.
+///
+/// Enforces:
+/// - Known 16-hex key ID in `keys`
+/// - Valid 64-byte Ed25519 signature over `envelope.payload.as_bytes()`
+/// - `schema == 1`
+/// - Valid semver `version` strictly greater than `current_version` (blocks downgrades/replays)
+/// - `https://` URLs on `notes_url`, `mac.url`, and `windows.url`
+pub fn verify_manifest(
+    raw_json: &str,
+    keys: &PublicKeyRing,
+    current_version: &str,
+) -> Result<ReleasePayload, UpdateError> {
+    match verify_manifest_status(raw_json, keys, current_version)? {
+        ManifestCheckResult::UpdateAvailable(payload) => Ok(payload),
+        ManifestCheckResult::UpToDate { current, latest } => Err(UpdateError::DowngradeRejected {
+            current,
+            offered: latest,
+        }),
+    }
 }
 
 fn require_https(url: &str) -> Result<(), UpdateError> {

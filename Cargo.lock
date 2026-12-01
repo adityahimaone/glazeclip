@@ -393,19 +393,20 @@ dependencies = [
 
 [[package]]
 name = "glaze-clipboard"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "glaze-core",
  "objc2",
  "objc2-app-kit",
  "objc2-core-graphics",
  "objc2-foundation",
+ "png",
  "windows",
 ]
 
 [[package]]
 name = "glaze-core"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "serde",
  "sha2",
@@ -414,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-crypto"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -427,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-storage"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "glaze-core",
  "png",
@@ -438,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-sync"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -457,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-updater"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -469,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "glazeclip"
-version = "0.4.9"
+version = "0.4.11"
 dependencies = [
  "base64",
  "block2",
@@ -487,6 +488,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation",
  "objc2-quartz-core",
+ "png",
  "serde",
  "serde_json",
  "windows",

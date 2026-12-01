@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::controller::AppController;
 use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
 use crate::sync_engine::{IncomingSyncBatch, SyncEngine, SyncStatusSnapshot};
+use crate::updater::{UpdateEvent, UpdateManager, UpdateState};
 use crate::win::http::WinHttpTransport;
 use crate::win::panel::PanelWindow;
 use crate::win::tray::{TrayWindow, TRAY_WND_CLASS, TRAY_WND_TITLE, WM_SHOW_PANEL};
@@ -36,6 +37,45 @@ use crate::win::tray::{TrayWindow, TRAY_WND_CLASS, TRAY_WND_TITLE, WM_SHOW_PANEL
 thread_local! {
     static WIN_SYNC_ENGINE: RefCell<Option<SyncEngine>> = const { RefCell::new(None) };
     static WIN_LAST_SYNC_DIRTY_GEN: Cell<u64> = const { Cell::new(0) };
+    static WIN_UPDATE_MANAGER: RefCell<Option<UpdateManager>> = const { RefCell::new(None) };
+}
+
+/// Returns the live signed GitHub Releases updater state for Windows Settings & tray UI.
+pub fn update_state() -> UpdateState {
+    WIN_UPDATE_MANAGER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(UpdateManager::state)
+            .unwrap_or_default()
+    })
+}
+
+/// Triggers an immediate signed GitHub Releases update check on Windows.
+pub fn trigger_check_updates() {
+    WIN_UPDATE_MANAGER.with(|slot| {
+        if let Some(mgr) = slot.borrow().as_ref() {
+            mgr.check_now();
+        }
+    });
+}
+
+/// Downloads, verifies, and runs the silent NSIS `/S /reopen` self-installer on Windows.
+pub fn trigger_install_update() {
+    WIN_UPDATE_MANAGER.with(|slot| {
+        if let Some(mgr) = slot.borrow().as_ref() {
+            mgr.install_available_update();
+        }
+    });
+}
+
+/// Drains all pending updater events for the Windows UI thread.
+pub fn drain_update_events() -> Vec<UpdateEvent> {
+    WIN_UPDATE_MANAGER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(UpdateManager::drain_events)
+            .unwrap_or_default()
+    })
 }
 
 /// Returns the live Tailscale Auto-Sync snapshot for Windows Settings UI.
@@ -179,6 +219,14 @@ pub fn run(controller: AppController) -> Result<(), String> {
     if let Ok(engine) = SyncEngine::start(sync_data_dir, sync_device_id, sync_secret, sync_enabled)
     {
         WIN_SYNC_ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+    }
+
+    // Start Signed GitHub Releases Auto-Updater (ADR-043)
+    if let Ok(mgr) = UpdateManager::start(
+        controller.data_dir.clone(),
+        Box::new(WinHttpTransport::new()),
+    ) {
+        WIN_UPDATE_MANAGER.with(|slot| *slot.borrow_mut() = Some(mgr));
     }
 
     let controller = Arc::new(Mutex::new(controller));

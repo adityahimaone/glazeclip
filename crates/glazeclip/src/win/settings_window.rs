@@ -108,6 +108,7 @@ enum SettingsAction {
     SyncNow,
     GeneratePairingOffer,
     CheckForUpdates,
+    InstallUpdate,
 }
 
 struct SettingsRenderer {
@@ -987,21 +988,71 @@ impl SettingsRenderer {
             self.stroke_style.as_ref(),
         );
 
+        let upd_st = crate::win::update_state();
+        let (hero_btn_label, hero_btn_primary, hero_action, upd_hero_sub) = match &upd_st {
+            crate::updater::UpdateState::Available { version, .. } => (
+                format!("Update v{version}"),
+                true,
+                SettingsAction::InstallUpdate,
+                Some(format!(
+                    "GlazeClip v{version} is ready on GitHub — click to update & restart"
+                )),
+            ),
+            crate::updater::UpdateState::Checking => (
+                "Checking...".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+                Some("Checking GitHub Releases for signed updates...".to_string()),
+            ),
+            crate::updater::UpdateState::Downloading { version } => (
+                "Downloading...".to_string(),
+                true,
+                SettingsAction::InstallUpdate,
+                Some(format!("Downloading & verifying SHA-256 for v{version}...")),
+            ),
+            crate::updater::UpdateState::Installing { version } => (
+                "Installing...".to_string(),
+                true,
+                SettingsAction::InstallUpdate,
+                Some(format!("Launching silent upgrade to v{version}...")),
+            ),
+            crate::updater::UpdateState::UpToDate { current } => (
+                "Check now".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+                Some(format!(
+                    "GlazeClip v{current} is up to date · Ed25519 signed"
+                )),
+            ),
+            crate::updater::UpdateState::Error { message } => (
+                "Retry".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+                Some(message.clone()),
+            ),
+            crate::updater::UpdateState::Idle => (
+                "Check now".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+                None,
+            ),
+        };
+        let hero_title = format!("GlazeClip v{}", crate::updater::CURRENT_APP_VERSION);
         draw_text(
             target,
-            "GlazeClip v0.4.9",
+            &hero_title,
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
                 top: hero_rect.top + 9.0,
-                right: hero_rect.right - 124.0,
+                right: hero_rect.right - 134.0,
                 bottom: hero_rect.top + 31.0,
             },
             fg_primary,
         );
-        let hero_sub = ctrl
-            .toast_message
+        let hero_sub = upd_hero_sub
             .as_deref()
+            .or(ctrl.toast_message.as_deref())
             .unwrap_or("Kinetic Prism · Oyenza Craft × PastePal Flow · Signed updates ready");
         draw_text(
             target,
@@ -1010,7 +1061,7 @@ impl SettingsRenderer {
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
                 top: hero_rect.top + 32.0,
-                right: hero_rect.right - 124.0,
+                right: hero_rect.right - 134.0,
                 bottom: hero_rect.bottom - 6.0,
             },
             fg_secondary,
@@ -1019,20 +1070,20 @@ impl SettingsRenderer {
         self.draw_action_button(
             target,
             D2D_RECT_F {
-                left: hero_rect.right - 110.0,
+                left: hero_rect.right - 120.0,
                 top: hero_rect.top + 15.0,
                 right: hero_rect.right - 16.0,
                 bottom: hero_rect.top + 43.0,
             },
-            "Check now",
-            false,
+            &hero_btn_label,
+            hero_btn_primary,
             hover_bg,
             edge_brush,
             blue_brush,
             fg_primary,
             white_brush,
             surfaces,
-            SettingsAction::CheckForUpdates,
+            hero_action,
         );
 
         // 2. Open Dock Hotkey Card (interactive key recorder + quick presets + Reset)
@@ -2816,17 +2867,81 @@ impl SettingsRenderer {
             },
             rule_brush,
         );
+        let upd_st = crate::win::update_state();
+        let (upd_row_label, upd_row_sub, upd_btn_label, upd_primary, upd_action) = match &upd_st {
+            crate::updater::UpdateState::Available { version, .. } => (
+                format!("Update Available: v{version}"),
+                "Ed25519 signature verified — click to upgrade & restart".to_string(),
+                format!("Update v{version}"),
+                true,
+                SettingsAction::InstallUpdate,
+            ),
+            crate::updater::UpdateState::Checking => (
+                "Signed Updates".to_string(),
+                "Checking GitHub Releases...".to_string(),
+                "Checking...".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+            ),
+            crate::updater::UpdateState::Downloading { version } => (
+                format!("Downloading v{version}..."),
+                "Verifying SHA-256 digest before installing".to_string(),
+                "Downloading...".to_string(),
+                true,
+                SettingsAction::InstallUpdate,
+            ),
+            crate::updater::UpdateState::Installing { version } => (
+                format!("Installing v{version}..."),
+                "Running silent upgrade & auto-relaunch".to_string(),
+                "Installing...".to_string(),
+                true,
+                SettingsAction::InstallUpdate,
+            ),
+            crate::updater::UpdateState::UpToDate { current } => (
+                "Signed Updates".to_string(),
+                format!("GlazeClip v{current} is up to date"),
+                "Check for Updates".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+            ),
+            crate::updater::UpdateState::Error { message } => (
+                "Signed Updates".to_string(),
+                message.clone(),
+                "Retry Check".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+            ),
+            crate::updater::UpdateState::Idle => (
+                "Signed Updates".to_string(),
+                "Ed25519 signed GitHub Releases".to_string(),
+                "Check for Updates".to_string(),
+                false,
+                SettingsAction::CheckForUpdates,
+            ),
+        };
         draw_text(
             target,
-            "Signed Updates",
+            &upd_row_label,
             &self.font_label,
             D2D_RECT_F {
                 left: left + 16.0,
-                top: r3 + 16.0,
+                top: r3 + 9.0,
                 right: right - 174.0,
-                bottom: r3 + 38.0,
+                bottom: r3 + 27.0,
             },
             fg_primary,
+        );
+        draw_text(
+            target,
+            &upd_row_sub,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r3 + 28.0,
+                right: right - 174.0,
+                bottom: r3 + 48.0,
+            },
+            fg_muted,
         );
         self.draw_action_button(
             target,
@@ -2836,15 +2951,15 @@ impl SettingsRenderer {
                 right: right - 16.0,
                 bottom: r3 + 41.0,
             },
-            "Check for Updates",
-            false,
+            &upd_btn_label,
+            upd_primary,
             hover_bg,
             edge_brush,
             blue_brush,
             fg_primary,
             white_brush,
             surfaces,
-            SettingsAction::CheckForUpdates,
+            upd_action,
         );
         let _ = fg_secondary;
     }
@@ -2901,9 +3016,10 @@ impl SettingsRenderer {
             self.stroke_style.as_ref(),
         );
 
+        let about_title = format!("GlazeClip v{}", crate::updater::CURRENT_APP_VERSION);
         draw_text(
             target,
-            "GlazeClip v0.4.9",
+            &about_title,
             &self.font_heading,
             D2D_RECT_F {
                 left: badge.right + 16.0,
@@ -2938,15 +3054,36 @@ impl SettingsRenderer {
             fg_muted,
         );
 
+        let (about_btn_lbl, about_action) = match crate::win::update_state() {
+            crate::updater::UpdateState::Available { version, .. } => (
+                format!("Update to v{version}"),
+                SettingsAction::InstallUpdate,
+            ),
+            crate::updater::UpdateState::Checking => {
+                ("Checking...".to_string(), SettingsAction::CheckForUpdates)
+            }
+            crate::updater::UpdateState::Downloading { version } => (
+                format!("Downloading v{version}..."),
+                SettingsAction::InstallUpdate,
+            ),
+            crate::updater::UpdateState::Installing { version } => (
+                format!("Installing v{version}..."),
+                SettingsAction::InstallUpdate,
+            ),
+            _ => (
+                "Check for Updates".to_string(),
+                SettingsAction::CheckForUpdates,
+            ),
+        };
         self.draw_action_button(
             target,
             D2D_RECT_F {
                 left: left + 20.0,
                 top: card_rect.bottom - 48.0,
-                right: left + 168.0,
+                right: left + 180.0,
                 bottom: card_rect.bottom - 20.0,
             },
-            "Check for Updates",
+            &about_btn_lbl,
             true,
             hover_bg,
             edge_brush,
@@ -2954,7 +3091,7 @@ impl SettingsRenderer {
             fg_primary,
             white_brush,
             surfaces,
-            SettingsAction::CheckForUpdates,
+            about_action,
         );
     }
 }
@@ -3020,6 +3157,20 @@ impl SettingsWindowHost {
     pub fn new() -> Self {
         Self {
             hwnd_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Invalidates the open Settings window so async update / sync state repaints live.
+    pub fn invalidate(&self) {
+        if let Ok(slot) = self.hwnd_slot.lock() {
+            if let Some(raw) = *slot {
+                let existing = HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    if IsWindow(existing).as_bool() {
+                        let _ = InvalidateRect(existing, None, false);
+                    }
+                }
+            }
         }
     }
 
@@ -3613,7 +3764,11 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
             let _ = ctrl.ensure_pairing_offer(glaze_sync::DEFAULT_SYNC_PORT);
         }
         SettingsAction::CheckForUpdates => {
-            ctrl.toast_message = Some("GlazeClip v0.4.9 is up to date".to_string());
+            crate::win::trigger_check_updates();
+            ctrl.toast_message = Some("Checking GitHub for updates...".to_string());
+        }
+        SettingsAction::InstallUpdate => {
+            crate::win::trigger_install_update();
         }
     }
 }

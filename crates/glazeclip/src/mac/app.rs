@@ -41,15 +41,46 @@ use crate::mac::settings_window::{
     is_settings_window_open, open_settings_window, refresh_settings_window,
 };
 use crate::sync_engine::{SyncEngine, SyncStatusSnapshot};
+use crate::updater::{UpdateEvent, UpdateManager, UpdateState};
 
 thread_local! {
     static PAUSE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static PIN_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static LOGIN_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static VAULT_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    static UPDATE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static LAST_CHANGE_TOKEN: Cell<u64> = const { Cell::new(0) };
     static LAST_SYNC_DIRTY_GEN: Cell<u64> = const { Cell::new(0) };
     static SYNC_ENGINE: RefCell<Option<SyncEngine>> = const { RefCell::new(None) };
+    static UPDATE_MANAGER: RefCell<Option<UpdateManager>> = const { RefCell::new(None) };
+}
+
+/// Returns the live signed updater state for macOS Settings & menu bar UI.
+pub fn update_state() -> UpdateState {
+    UPDATE_MANAGER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(UpdateManager::state)
+            .unwrap_or_default()
+    })
+}
+
+/// Triggers an immediate signed GitHub Releases update check.
+pub fn trigger_check_updates() {
+    UPDATE_MANAGER.with(|slot| {
+        if let Some(mgr) = slot.borrow().as_ref() {
+            mgr.check_now();
+        }
+    });
+}
+
+/// Downloads, verifies, and installs the currently available update on macOS.
+pub fn trigger_install_update() {
+    UPDATE_MANAGER.with(|slot| {
+        if let Some(mgr) = slot.borrow().as_ref() {
+            mgr.install_available_update();
+        }
+    });
 }
 
 /// Returns the live Tailscale Auto-Sync status snapshot for `Settings → Sync & Updates`.
@@ -211,17 +242,30 @@ define_class!(
 
         #[unsafe(method(syncNow:))]
         fn sync_now(&self, _sender: Option<&AnyObject>) {
+            trigger_sync_now();
             with_controller(|ctrl| {
                 let _ = ctrl.refresh_visible_clips();
             });
-            trigger_copy_feedback(None, Some("Sync up to date"));
+            trigger_copy_feedback(None, Some("Syncing Tailscale devices…"));
             refresh_strip();
         }
 
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
-            trigger_copy_feedback(None, Some("GlazeClip v0.4.9 is up to date"));
+            match update_state() {
+                UpdateState::Available { .. } => {
+                    trigger_install_update();
+                }
+                UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. } => {}
+                _ => {
+                    trigger_check_updates();
+                    trigger_copy_feedback(None, Some("Checking GitHub for updates…"));
+                }
+            }
             refresh_strip();
+            refresh_settings_window();
         }
 
         #[unsafe(method(quitApp:))]
@@ -279,6 +323,21 @@ fn sync_login_menu_state(enabled: bool) {
             } else {
                 NSControlStateValueOff
             });
+        }
+    });
+}
+
+fn sync_update_menu_state(state: &UpdateState) {
+    UPDATE_ITEM.with(|slot| {
+        if let Some(item) = slot.borrow().as_ref() {
+            let title = match state {
+                UpdateState::Available { version, .. } => format!("Update to v{version}…"),
+                UpdateState::Checking => "Checking for Updates…".to_string(),
+                UpdateState::Downloading { version } => format!("Downloading v{version}…"),
+                UpdateState::Installing { version } => format!("Installing v{version}…"),
+                _ => "Check for Updates…".to_string(),
+            };
+            item.setTitle(&NSString::from_str(&title));
         }
     });
 }
@@ -413,12 +472,13 @@ pub fn build_status_item(
     let vault_item = add("Unlock Vault…", sel!(lockVault:), "", GlazeIcon::Lock);
     VAULT_ITEM.with(|slot| *slot.borrow_mut() = Some(vault_item));
     add("Sync Now", sel!(syncNow:), "", GlazeIcon::Sync);
-    add(
+    let update_item = add(
         "Check for Updates…",
         sel!(checkUpdates:),
         "",
         GlazeIcon::Download,
     );
+    UPDATE_ITEM.with(|slot| *slot.borrow_mut() = Some(update_item));
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add("Quit GlazeClip (⌘Q)", sel!(quitApp:), "q", GlazeIcon::Info);
@@ -701,6 +761,43 @@ fn start_clipboard_timer(
             refresh_settings_window();
         }
 
+        // Drain signed GitHub Releases updater events (ADR-043)
+        let upd_events = UPDATE_MANAGER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(UpdateManager::drain_events)
+                .unwrap_or_default()
+        });
+        let mut exit_for_update = false;
+        let mut upd_ui_changed = false;
+        for ev in upd_events {
+            match ev {
+                UpdateEvent::StateChanged(st) => {
+                    sync_update_menu_state(&st);
+                    upd_ui_changed = true;
+                }
+                UpdateEvent::Toast(msg) => {
+                    with_controller(|ctrl| {
+                        ctrl.toast_message = Some(msg.clone());
+                    });
+                    trigger_copy_feedback(None, Some(&msg));
+                    upd_ui_changed = true;
+                }
+                UpdateEvent::ReadyToExitForInstall => {
+                    exit_for_update = true;
+                }
+            }
+        }
+        if upd_ui_changed {
+            refresh_settings_window();
+        }
+        if exit_for_update {
+            if let Some(mtm) = MainThreadMarker::new() {
+                NSApplication::sharedApplication(mtm).terminate(None);
+            }
+            return;
+        }
+
         if changed {
             refresh_strip();
         }
@@ -730,6 +827,14 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
     if let Ok(engine) = SyncEngine::start(sync_data_dir, sync_device_id, sync_secret, sync_enabled)
     {
         SYNC_ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+    }
+
+    // Start Signed GitHub Releases Auto-Updater (ADR-043)
+    if let Ok(mgr) = UpdateManager::start(
+        controller.data_dir.clone(),
+        Box::new(MacHttpTransport::new()),
+    ) {
+        UPDATE_MANAGER.with(|slot| *slot.borrow_mut() = Some(mgr));
     }
 
     install_controller(controller);

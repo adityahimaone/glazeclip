@@ -526,6 +526,11 @@ impl PanelWindow {
         );
     }
 
+    /// Repaints the `Advanced settings` window if it is currently open.
+    pub fn refresh_settings(&self) {
+        self.context.settings_host.invalidate();
+    }
+
     /// Toggles panel visibility, capturing the previous foreground `HWND` before showing.
     pub fn toggle(&self) {
         let should_show = if let Ok(mut ctrl) = self.context.controller.lock() {
@@ -1116,10 +1121,12 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 
     // Forward Ctrl release from Search so Ctrl+1..9 badges dismiss cleanly (1:1 macOS parity).
-    if msg == WM_KEYUP && ctrl_id == SEARCH_EDIT_ID && !parent.0.is_null() {
-        if wparam.0 as u16 == VK_CONTROL.0 {
-            let _ = PostMessageW(parent, WM_KEYUP, wparam, lparam);
-        }
+    if msg == WM_KEYUP
+        && ctrl_id == SEARCH_EDIT_ID
+        && !parent.0.is_null()
+        && wparam.0 as u16 == VK_CONTROL.0
+    {
+        let _ = PostMessageW(parent, WM_KEYUP, wparam, lparam);
     }
 
     if msg == WM_KEYDOWN && !parent.0.is_null() {

@@ -525,7 +525,21 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
     );
     let _ = AppendMenuW(menu, MF_STRING, CMD_LOCK_VAULT, w!("Lock Vault"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, w!("Sync Now"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES, w!("Check Updates"));
+    let update_menu_label = match crate::win::update_state() {
+        crate::updater::UpdateState::Available { version, .. } => {
+            format!("Update to v{version}...")
+        }
+        crate::updater::UpdateState::Checking => "Checking for Updates...".to_string(),
+        crate::updater::UpdateState::Downloading { version } => {
+            format!("Downloading v{version}...")
+        }
+        crate::updater::UpdateState::Installing { version } => {
+            format!("Installing v{version}...")
+        }
+        _ => "Check for Updates".to_string(),
+    };
+    let update_menu_wide = windows::core::HSTRING::from(update_menu_label.as_str());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES, &update_menu_wide);
     let _ = AppendMenuW(
         menu,
         MF_STRING
@@ -634,8 +648,39 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 if synced_clips > 0 {
                     ctx.panel.trigger_global_feedback();
+                    ctx.panel.refresh_settings();
                 } else if synced_any {
                     ctx.panel.request_repaint();
+                    ctx.panel.refresh_settings();
+                }
+
+                // Drain signed GitHub Releases updater events (ADR-043)
+                let upd_events = crate::win::drain_update_events();
+                let mut exit_for_update = false;
+                let mut upd_changed = false;
+                for ev in upd_events {
+                    match ev {
+                        crate::updater::UpdateEvent::StateChanged(_) => {
+                            upd_changed = true;
+                        }
+                        crate::updater::UpdateEvent::Toast(msg) => {
+                            if let Ok(mut ctrl) = ctx.controller.lock() {
+                                ctrl.toast_message = Some(msg);
+                            }
+                            ctx.panel.trigger_global_feedback();
+                            upd_changed = true;
+                        }
+                        crate::updater::UpdateEvent::ReadyToExitForInstall => {
+                            exit_for_update = true;
+                        }
+                    }
+                }
+                if upd_changed {
+                    ctx.panel.refresh_settings();
+                }
+                if exit_for_update {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
                 }
             }
             if wparam.0 == LINK_POLL_TIMER_ID {
@@ -749,10 +794,23 @@ unsafe extern "system" fn tray_wnd_proc(
                     ctx.panel.trigger_global_feedback();
                 }
                 CMD_CHECK_UPDATES => {
-                    if let Ok(mut ctrl) = ctx.controller.lock() {
-                        ctrl.toast_message = Some("Checking for updates...".to_string());
+                    match crate::win::update_state() {
+                        crate::updater::UpdateState::Available { .. } => {
+                            crate::win::trigger_install_update();
+                        }
+                        crate::updater::UpdateState::Checking
+                        | crate::updater::UpdateState::Downloading { .. }
+                        | crate::updater::UpdateState::Installing { .. } => {}
+                        _ => {
+                            crate::win::trigger_check_updates();
+                            if let Ok(mut ctrl) = ctx.controller.lock() {
+                                ctrl.toast_message =
+                                    Some("Checking GitHub for updates...".to_string());
+                            }
+                            ctx.panel.trigger_global_feedback();
+                        }
                     }
-                    ctx.panel.trigger_global_feedback();
+                    ctx.panel.refresh_settings();
                 }
                 CMD_LAUNCH_AT_LOGIN => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {

@@ -19,7 +19,7 @@ use windows::Win32::Networking::WinHttp::{
 };
 
 /// Browser-compatible `User-Agent` matching macOS `MAC_USER_AGENT` reliability for OpenGraph fetches.
-pub const WIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 GlazeClip/0.4.10";
+pub const WIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 GlazeClip/0.4.11";
 
 /// Browser-compatible `Accept` & `Accept-Language` headers for HTML `<head>`, OG images, and favicons.
 const WIN_REQUEST_HEADERS: &str = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";

@@ -131,7 +131,7 @@ jobs:
           UPDATER_KEY_ID: ${{ secrets.UPDATER_KEY_ID }}
         run: |
           python3 - <<'PY'
-          import base64, hashlib, json, os, pathlib
+          import base64, hashlib, json, os, pathlib, subprocess, tempfile
 
           tag = os.environ["GITHUB_REF_NAME"]
           version = tag.lstrip("v")
@@ -151,19 +151,74 @@ jobs:
               "schema": 1,
               "version": version,
               "headline": f"GlazeClip {tag}",
-              "notes": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "mac": file_meta(mac_file),
               "windows": file_meta(win_file),
           }
           payload_str = json.dumps(payload_obj, separators=(",", ":"), sort_keys=True)
+
+          priv_b64 = os.environ.get("UPDATER_ED25519_PRIVATE_KEY", "").strip()
+          key_id = os.environ.get("UPDATER_KEY_ID", "").strip()
+          if not priv_b64 or not key_id:
+              raise SystemExit("UPDATER_ED25519_PRIVATE_KEY and UPDATER_KEY_ID secrets must be set")
+
+          seed = base64.b64decode(priv_b64)
+          if len(seed) != 32:
+              raise SystemExit(f"Expected 32-byte Ed25519 seed, got {len(seed)} bytes")
+
+          # Standard RFC 8410 PKCS#8 DER prefix for a 32-byte raw Ed25519 private key
+          pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with tempfile.TemporaryDirectory() as td:
+              td_p = pathlib.Path(td)
+              priv_der_path = td_p / "priv.der"
+              pub_der_path = td_p / "pub.der"
+              msg_path = td_p / "payload.json"
+              sig_path = td_p / "payload.sig"
+
+              priv_der_path.write_bytes(pkcs8_der)
+              msg_path.write_bytes(payload_str.encode("utf-8"))
+
+              # Sign exact UTF-8 payload bytes with OpenSSL Ed25519 (-rawin)
+              subprocess.run(
+                  [
+                      "openssl", "pkeyutl", "-sign", "-rawin",
+                      "-inkey", str(priv_der_path), "-keyform", "DER",
+                      "-in", str(msg_path), "-out", str(sig_path),
+                  ],
+                  check=True,
+              )
+              # Derive public key and self-verify signature & key ID before publishing
+              subprocess.run(
+                  [
+                      "openssl", "pkey", "-in", str(priv_der_path), "-inform", "DER",
+                      "-pubout", "-outform", "DER", "-out", str(pub_der_path),
+                  ],
+                  check=True,
+              )
+              pub_raw = pub_der_path.read_bytes()[-32:]
+              derived_id = hashlib.sha256(pub_raw).hexdigest()[:16]
+              if derived_id != key_id.lower():
+                  raise SystemExit(f"UPDATER_KEY_ID mismatch: secret={key_id} derived={derived_id}")
+
+              subprocess.run(
+                  [
+                      "openssl", "pkeyutl", "-verify", "-rawin",
+                      "-pubin", "-inkey", str(pub_der_path), "-keyform", "DER",
+                      "-in", str(msg_path), "-sigfile", str(sig_path),
+                  ],
+                  check=True,
+              )
+              sig_bytes = sig_path.read_bytes()
+              assert len(sig_bytes) == 64
+              sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+
           envelope = {
               "payload": payload_str,
-              "signature": "",
-              "key": os.environ.get("UPDATER_KEY_ID", "unsigned"),
+              "signature": sig_b64,
+              "key": key_id.lower(),
           }
-          # When UPDATER_ED25519_PRIVATE_KEY is configured, sign payload_str.encode("utf-8")
-          # with Ed25519 and base64-encode the 64-byte signature into envelope["signature"].
           pathlib.Path("dist/latest.json").write_text(json.dumps(envelope, indent=2) + "\n")
+          print(f"Signed latest.json for {tag} with Ed25519 key {key_id.lower()}")
           PY
 
       - name: Create GitHub Release

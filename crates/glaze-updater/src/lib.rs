@@ -7,8 +7,8 @@ pub mod scheduler;
 pub mod transport;
 
 pub use envelope::{
-    verify_manifest, DownloadAsset, PublicKeyRing, ReleasePayload, SemVer, SignedEnvelope,
-    EMBEDDED_UPDATE_KEYS,
+    verify_manifest, verify_manifest_status, DownloadAsset, ManifestCheckResult, PublicKeyRing,
+    ReleasePayload, SemVer, SignedEnvelope, DEFAULT_MANIFEST_URL, EMBEDDED_UPDATE_KEYS,
 };
 pub use error::UpdateError;
 pub use platform::{
@@ -90,8 +90,35 @@ mod tests {
     fn embedded_update_keys_loads_two_valid_keys() {
         let ring = PublicKeyRing::load_embedded().unwrap();
         assert_eq!(ring.len(), 2);
-        assert!(ring.get("a1b2c3d4e5f60708").is_some());
-        assert!(ring.get("0807f6e5d4c3b2a1").is_some());
+        assert!(ring.get("919500a2954b3cb8").is_some());
+        assert!(ring.get("0c5034b00118d7ac").is_some());
+    }
+
+    #[test]
+    fn verify_manifest_status_distinguishes_up_to_date_and_notes_alias() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let mut ring = PublicKeyRing::new();
+        ring.insert("1122334455667788".to_string(), sk.verifying_key());
+
+        let legacy_notes_payload = r#"{"headline":"GlazeClip v0.4.10","notes":"https://github.com/adityahimaone/glazeclip/releases/tag/v0.4.10","schema":1,"version":"0.4.10","mac":null,"windows":null}"#;
+        let raw = make_signed_envelope(&sk, "1122334455667788", legacy_notes_payload);
+
+        let same = verify_manifest_status(&raw, &ring, "0.4.10").unwrap();
+        assert_eq!(
+            same,
+            ManifestCheckResult::UpToDate {
+                current: "0.4.10".to_string(),
+                latest: "0.4.10".to_string()
+            }
+        );
+
+        let newer = verify_manifest_status(&raw, &ring, "0.4.9").unwrap();
+        assert!(matches!(
+            newer,
+            ManifestCheckResult::UpdateAvailable(ref p)
+                if p.version == "0.4.10"
+                && p.notes_url == "https://github.com/adityahimaone/glazeclip/releases/tag/v0.4.10"
+        ));
     }
 
     #[test]

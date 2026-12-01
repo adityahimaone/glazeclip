@@ -103,6 +103,7 @@ enum SettingsAction {
     ToggleUniversalClipboard,
     SyncNow,
     CheckUpdates,
+    InstallUpdate,
 }
 
 struct HitTarget {
@@ -638,8 +639,13 @@ impl GlazeSettingsView {
                 needs_strip_refresh = true;
             }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.9 is up to date".to_string());
-                needs_panel_update = true;
+                crate::mac::app::trigger_check_updates();
+                ctrl.toast_message = Some("Checking GitHub for updates…".to_string());
+                needs_strip_refresh = true;
+            }
+            SettingsAction::InstallUpdate => {
+                crate::mac::app::trigger_install_update();
+                needs_strip_refresh = true;
             }
         });
 
@@ -928,11 +934,62 @@ fn paint_general_section(
         NSTextAlignment::Left,
         rgba_ns(sf.text_primary),
     );
+    let upd_st = crate::mac::app::update_state();
+    let (hero_sub, hero_btn_label, hero_btn_w, hero_action) = match &upd_st {
+        crate::updater::UpdateState::Available { version, .. } => (
+            format!(
+                "Version {} · Update v{version} ready on GitHub",
+                crate::updater::CURRENT_APP_VERSION
+            ),
+            format!("Update v{version}"),
+            116.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::Checking => (
+            format!(
+                "Version {} · Checking GitHub…",
+                crate::updater::CURRENT_APP_VERSION
+            ),
+            "Checking…".to_string(),
+            98.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Downloading { version } => (
+            format!("Downloading & verifying v{version}…"),
+            "Downloading…".to_string(),
+            112.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::Installing { version } => (
+            format!("Installing v{version} & restarting…"),
+            "Installing…".to_string(),
+            104.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::UpToDate { current } => (
+            format!("Version {current} · Up to date"),
+            "Check now".to_string(),
+            96.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Error { message } => (
+            message.clone(),
+            "Retry".to_string(),
+            84.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Idle => (
+            format!("Version {}", crate::updater::CURRENT_APP_VERSION),
+            "Check now".to_string(),
+            96.0,
+            SettingsAction::CheckUpdates,
+        ),
+    };
     draw_text_styled(
-        "Version 0.4.9",
+        &hero_sub,
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
-            NSSize::new(w - 200.0, 17.0),
+            NSSize::new((w - 86.0 - hero_btn_w).max(120.0), 17.0),
         ),
         12.0,
         false,
@@ -941,16 +998,16 @@ fn paint_general_section(
         rgba_ns(sf.text_muted),
     );
     let check_btn = CGRect::new(
-        CGPoint::new(x + w - ROW_PAD - 96.0, y + 22.0),
-        CGSize::new(96.0, 28.0),
+        CGPoint::new(x + w - ROW_PAD - hero_btn_w, y + 22.0),
+        CGSize::new(hero_btn_w, 28.0),
     );
     draw_accent_button(
         ctx,
         check_btn,
-        "Check now",
+        &hero_btn_label,
         sf,
         hover_pt.is_some_and(|p| point_in_rect(p, check_btn)),
-        SettingsAction::CheckUpdates,
+        hero_action,
     );
     y += 72.0 + GROUP_GAP;
 
@@ -2316,28 +2373,74 @@ fn paint_sync_updates_section(
     );
     y += pair_h + GROUP_GAP;
 
-    // Software Updates card
+    // Software Updates card (live Ed25519 GitHub Releases updater, ADR-043)
+    let upd_st = crate::mac::app::update_state();
+    let (upd_title, upd_sub, upd_btn_lbl, upd_btn_w, upd_action) = match &upd_st {
+        crate::updater::UpdateState::Available { version, .. } => (
+            format!("GlazeClip v{version} Available"),
+            "Ed25519 signature verified — click to download, swap & restart".to_string(),
+            format!("Update v{version}"),
+            118.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::Checking => (
+            format!("GlazeClip v{}", crate::updater::CURRENT_APP_VERSION),
+            "Checking GitHub Releases for signed updates…".to_string(),
+            "Checking…".to_string(),
+            98.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Downloading { version } => (
+            format!("Downloading v{version}…"),
+            "Verifying SHA-256 digest before installing".to_string(),
+            "Downloading…".to_string(),
+            114.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::Installing { version } => (
+            format!("Installing v{version}…"),
+            "Verifying code signature, swapping bundle & relaunching".to_string(),
+            "Installing…".to_string(),
+            106.0,
+            SettingsAction::InstallUpdate,
+        ),
+        crate::updater::UpdateState::UpToDate { current } => (
+            format!("GlazeClip v{current}"),
+            "Up to date · Ed25519 signed GitHub Releases".to_string(),
+            "Check now".to_string(),
+            96.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Error { message } => (
+            format!("GlazeClip v{}", crate::updater::CURRENT_APP_VERSION),
+            message.clone(),
+            "Retry".to_string(),
+            84.0,
+            SettingsAction::CheckUpdates,
+        ),
+        crate::updater::UpdateState::Idle => (
+            format!("GlazeClip v{}", crate::updater::CURRENT_APP_VERSION),
+            "Ed25519 signed release verification via GitHub".to_string(),
+            "Check now".to_string(),
+            96.0,
+            SettingsAction::CheckUpdates,
+        ),
+    };
     y = draw_group_caption(ctx, x, y, w, "Updates", sf);
     let upd = CGRect::new(CGPoint::new(x, y), CGSize::new(w, ROW_H_SUB));
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
-    draw_row_labels(
-        upd,
-        "GlazeClip v0.4.9",
-        Some("Ed25519 signed release verification"),
-        124.0,
-        sf,
-    );
+    draw_row_labels(upd, &upd_title, Some(&upd_sub), upd_btn_w + 28.0, sf);
     let btn = CGRect::new(
-        CGPoint::new(x + w - ROW_PAD - 96.0, y + (ROW_H_SUB - 28.0) * 0.5),
-        CGSize::new(96.0, 28.0),
+        CGPoint::new(x + w - ROW_PAD - upd_btn_w, y + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(upd_btn_w, 28.0),
     );
     draw_accent_button(
         ctx,
         btn,
-        "Check now",
+        &upd_btn_lbl,
         sf,
         hover_pt.is_some_and(|p| point_in_rect(p, btn)),
-        SettingsAction::CheckUpdates,
+        upd_action,
     );
 
     y + ROW_H_SUB + 12.0
@@ -2369,7 +2472,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.9 · Windows Stability & Custom Dock Hotkey",
+        "Version 0.4.11 · Ed25519 Signed Auto-Updater",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),
