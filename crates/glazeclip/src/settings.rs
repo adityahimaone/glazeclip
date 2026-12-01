@@ -128,6 +128,12 @@ pub struct AppSettings {
     /// Mask unlocked Vault secret previews as `••••••••••••` by default until revealed via Eye icon (ADR-041).
     #[serde(default = "default_true")]
     pub mask_vault_secrets: bool,
+    /// Automatically discover and sync clips over Tailscale with devices on the same Tailscale account (ADR-042).
+    #[serde(default = "default_true")]
+    pub tailscale_auto_sync: bool,
+    /// Automatically write newly arrived remote synced clips to the active OS clipboard for instant paste (ADR-042).
+    #[serde(default = "default_true")]
+    pub universal_clipboard: bool,
 }
 
 impl Default for AppSettings {
@@ -150,6 +156,8 @@ impl Default for AppSettings {
             fetch_link_previews: true,
             haptics_enabled: true,
             mask_vault_secrets: true,
+            tailscale_auto_sync: true,
+            universal_clipboard: true,
         }
     }
 }
@@ -192,6 +200,8 @@ mod tests {
         assert!(defaults.fetch_link_previews);
         assert!(defaults.haptics_enabled);
         assert!(defaults.mask_vault_secrets);
+        assert!(defaults.tailscale_auto_sync);
+        assert!(defaults.universal_clipboard);
         assert_eq!(AppSettings::load_from_store(&store), defaults);
 
         let custom = AppSettings {
@@ -212,6 +222,8 @@ mod tests {
             fetch_link_previews: false,
             haptics_enabled: false,
             mask_vault_secrets: false,
+            tailscale_auto_sync: false,
+            universal_clipboard: false,
         };
         custom.save_to_store(&store).unwrap();
         let loaded = AppSettings::load_from_store(&store);

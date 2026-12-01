@@ -5,6 +5,7 @@ pub mod controller;
 pub mod link_fetcher;
 pub mod self_test;
 pub mod settings;
+pub mod sync_engine;
 
 #[cfg(target_os = "macos")]
 pub mod mac;

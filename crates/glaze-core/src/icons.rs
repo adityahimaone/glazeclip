@@ -87,6 +87,10 @@ pub enum GlazeIcon {
     CheckCircle,
     Sparkles,
     Share,
+
+    // Platform Origin Badges (ADR-042)
+    PlatformMac,
+    PlatformWindows,
 }
 
 impl GlazeIcon {
@@ -130,6 +134,8 @@ impl GlazeIcon {
             Self::CheckCircle,
             Self::Sparkles,
             Self::Share,
+            Self::PlatformMac,
+            Self::PlatformWindows,
         ]
     }
 
@@ -280,6 +286,18 @@ impl GlazeIcon {
                 s("M8 7.5L12 3.5l4 4"),
                 s("M5 12.5v6A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-6"),
             ],
+
+            // --- Platform Origin Badges (ADR-042) ---
+            Self::PlatformMac => p![
+                f("M14.2 3.2c.1 1.3-.4 2.5-1.2 3.3c-.8.8-2 1.3-3.1 1.2c-.1-1.2.5-2.5 1.2-3.3c.8-.8 2.1-1.3 3.1-1.2Z"),
+                f("M16.7 13.4c0-2 1.6-3 1.7-3.1c-.9-1.4-2.4-1.6-2.9-1.6c-1.2-.1-2.4.7-3 .7c-.6 0-1.6-.7-2.6-.7c-1.3 0-2.6.8-3.3 2c-1.4 2.4-.4 6 1 8c.7 1 1.5 2 2.5 2c1 0 1.4-.6 2.6-.6c1.2 0 1.6.6 2.6.6c1.1 0 1.8-1 2.4-1.9c.8-1.1 1.1-2.2 1.1-2.3c0 0-2.1-.8-2.1-3.1Z"),
+            ],
+            Self::PlatformWindows => p![
+                f("M3.5 3.5h7.7v7.7H3.5Z"),
+                f("M12.8 3.5h7.7v7.7h-7.7Z"),
+                f("M3.5 12.8h7.7v7.7H3.5Z"),
+                f("M12.8 12.8h7.7v7.7h-7.7Z"),
+            ],
         }
     }
 }
@@ -291,7 +309,7 @@ mod tests {
 
     #[test]
     fn every_glaze_icon_parses_cleanly_with_non_empty_commands() {
-        assert_eq!(GlazeIcon::all().len(), 37);
+        assert_eq!(GlazeIcon::all().len(), 39);
         for &icon in GlazeIcon::all() {
             let parts = icon.parts();
             assert!(

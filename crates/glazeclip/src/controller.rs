@@ -11,6 +11,7 @@ use glaze_clipboard::{
 use glaze_core::classify::classify_payload;
 use glaze_core::glass::{accent_for_kind, GlassTokens};
 use glaze_core::hash::sha256_hex;
+use glaze_core::icons::GlazeIcon;
 use glaze_core::link_preview::is_safe_public_preview_url;
 use glaze_core::model::{Clip, ClipFilter, ClipKind, Collection, RawClipboardPayload, Rgba};
 use glaze_core::secret_guard::{guard_secret, EphemeralSecret};
@@ -26,14 +27,73 @@ use glaze_crypto::{
     MasterKey, RecoveryPasskeyWrap, VaultItemKind, VaultItemMeta, VaultItemPayload, VaultSession,
 };
 use glaze_storage::{
-    BlobManager, HistoryStore, StoredClip, StoredCollection, VaultItemRecord, VaultStore,
+    BlobManager, HistoryStore, StoredClip, StoredCollection, SyncChanges, SyncPeer,
+    VaultItemRecord, VaultStore,
 };
-use glaze_sync::{DeviceIdentity, PairingOffer};
+use glaze_sync::{detect_local_ipv4s, DeviceIdentity, PairingOffer};
 use glaze_updater::UpdateScheduler;
 use zeroize::Zeroizing;
 
 use crate::link_fetcher::{LinkFetchJob, LinkFetchResult};
 use crate::settings::{AppSettings, SettingsSection};
+
+/// Origin operating system of a clipboard entry, derived from its OS-prefixed `device_id` (ADR-042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipOriginOs {
+    MacOs,
+    Windows,
+}
+
+impl ClipOriginOs {
+    /// Returns the OS of the currently running GlazeClip binary.
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+
+    /// Crisp monochrome vector icon representing this origin platform.
+    pub const fn icon(self) -> GlazeIcon {
+        match self {
+            Self::MacOs => GlazeIcon::PlatformMac,
+            Self::Windows => GlazeIcon::PlatformWindows,
+        }
+    }
+
+    /// Human-readable short platform label for sync toasts and tooltips.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MacOs => "Mac",
+            Self::Windows => "Windows",
+        }
+    }
+
+    /// Parses a Tailscale OS string (`"macos"`, `"windows"`) into a [`ClipOriginOs`].
+    pub fn from_os_str(os: &str) -> Self {
+        if os.trim().eq_ignore_ascii_case("windows") {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+}
+
+/// Resolves `(origin_os, is_remote)` for a clip's `device_id` compared to `local_device_id`.
+pub fn clip_origin_os(clip_device_id: &str, local_device_id: &str) -> (ClipOriginOs, bool) {
+    let origin = if clip_device_id.starts_with("macos-") {
+        ClipOriginOs::MacOs
+    } else if clip_device_id.starts_with("windows-") {
+        ClipOriginOs::Windows
+    } else {
+        ClipOriginOs::current()
+    };
+    let is_remote = !clip_device_id.is_empty()
+        && clip_device_id != local_device_id
+        && !clip_device_id.starts_with("glaze-");
+    (origin, is_remote)
+}
 
 /// Active tab in the GlazeClip panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +168,8 @@ pub struct AppController {
     vault_toggled_ids: HashSet<String>,
     /// RAM-only zeroized cache of decrypted Smart Safe Previews (<= 2 lines, <= 36 chars).
     vault_preview_cache: HashMap<String, Zeroizing<String>>,
+    /// Monotonic counter bumped on local clip/pinboard mutations so `SyncEngine` pushes immediately.
+    pub sync_dirty_gen: u64,
     next_seq: u64,
 }
 
@@ -138,9 +200,7 @@ impl AppController {
         let launch_at_login = settings.launch_at_login;
         let vault_reveal_all = !settings.mask_vault_secrets;
 
-        let device_id = format!("glaze-{}", std::process::id());
-        let device_identity = DeviceIdentity::generate(&device_id)
-            .map_err(|e| format!("failed to generate device identity: {e}"))?;
+        let (device_id, device_identity) = load_or_create_persistent_identity(&history)?;
 
         let mut controller = Self {
             data_dir,
@@ -182,6 +242,7 @@ impl AppController {
             vault_reveal_all,
             vault_toggled_ids: HashSet::new(),
             vault_preview_cache: HashMap::new(),
+            sync_dirty_gen: 0,
             next_seq: 1,
         };
         controller.refresh_visible_clips()?;
@@ -341,6 +402,7 @@ impl AppController {
             }
         }
         let _ = self.history.prune_unpinned(self.settings.max_history_clips);
+        self.sync_dirty_gen = self.sync_dirty_gen.wrapping_add(1);
         self.refresh_visible_clips()?;
         Ok(IngestOutcome::Stored(final_id))
     }
@@ -500,6 +562,7 @@ impl AppController {
                 self.edit_clip_id = None;
             }
             self.toast_message = Some("Clip deleted (⌘Z to Undo)".to_string());
+            self.mark_sync_dirty();
             self.refresh_visible_clips()?;
         }
         Ok(deleted)
@@ -518,6 +581,7 @@ impl AppController {
             .map_err(|e| format!("undo_last_delete failed: {e}"))?;
         if let Some(ref clip) = restored {
             self.toast_message = Some("Restored deleted clip".to_string());
+            self.mark_sync_dirty();
             self.refresh_visible_clips()?;
             return Ok(Some(clip.clip.id.clone()));
         }
@@ -561,6 +625,7 @@ impl AppController {
                 }
                 .to_string(),
             );
+            self.mark_sync_dirty();
             self.refresh_visible_clips()?;
         }
         Ok(ok)
@@ -594,6 +659,7 @@ impl AppController {
         self.history
             .upsert_collection(&col)
             .map_err(|e| format!("upsert_collection failed: {e}"))?;
+        self.mark_sync_dirty();
         self.refresh_visible_clips()?;
         Ok(id)
     }
@@ -1482,6 +1548,7 @@ impl AppController {
                 self.active_tab = ActiveTab::History;
                 self.selected_index = 0;
             }
+            self.mark_sync_dirty();
             self.refresh_visible_clips()?;
         }
         Ok(deleted)
@@ -1650,6 +1717,7 @@ impl AppController {
                 self.edit_clip_id = None;
             }
             self.toast_message = Some("Clip updated".to_string());
+            self.mark_sync_dirty();
             self.refresh_visible_clips()?;
         }
         Ok(updated)
@@ -1780,11 +1848,20 @@ impl AppController {
         !self.settings.panel_pinned
     }
 
-    /// Lazily generates and returns the active LAN pairing offer for `port`.
+    /// Lazily generates and returns the active LAN/Tailscale pairing offer for `port`.
     pub fn ensure_pairing_offer(&mut self, port: u16) -> &PairingOffer {
         if self.active_pairing_offer.is_none() {
-            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let offer = PairingOffer::create(&self.device_identity, vec![addr])
+            let local_eps = detect_local_ipv4s();
+            let mut addrs: Vec<SocketAddr> = local_eps
+                .tailscale
+                .into_iter()
+                .chain(local_eps.lan)
+                .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                .collect();
+            if addrs.is_empty() {
+                addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+            }
+            let offer = PairingOffer::create(&self.device_identity, addrs)
                 .expect("PairingOffer::create with valid DeviceIdentity should succeed");
             self.active_pairing_offer = Some(offer);
         }
@@ -1792,6 +1869,158 @@ impl AppController {
             .as_ref()
             .expect("active_pairing_offer initialized")
     }
+
+    /// Updates and persists the Zero-Config Tailscale Auto-Sync setting (ADR-042).
+    pub fn set_tailscale_auto_sync(&mut self, enabled: bool) {
+        self.settings.tailscale_auto_sync = enabled;
+        let _ = self.save_settings();
+    }
+
+    /// Updates and persists the Universal Clipboard (auto-copy incoming synced clips) setting (ADR-042).
+    pub fn set_universal_clipboard(&mut self, enabled: bool) {
+        self.settings.universal_clipboard = enabled;
+        let _ = self.save_settings();
+    }
+
+    /// Bumps the local sync mutation counter so the background `SyncEngine` pushes immediately.
+    pub fn mark_sync_dirty(&mut self) {
+        self.sync_dirty_gen = self.sync_dirty_gen.wrapping_add(1);
+    }
+
+    /// Applies an incoming remote sync batch from a Tailscale/LAN peer into `history.db`,
+    /// updates `sync_peers`, refreshes the visible strip, and—when Universal Clipboard is ON—
+    /// writes a freshly synced remote clip directly to the OS clipboard with `SelfRecordGuard`
+    /// armed so zero echo loop occurs (ADR-042).
+    ///
+    /// Returns `Ok(Some((origin_os, applied_clips)))` when at least one change was applied.
+    pub fn apply_remote_sync_batch(
+        &mut self,
+        changes: &SyncChanges,
+        peer: Option<&SyncPeer>,
+        backend: Option<&dyn ClipboardBackend>,
+    ) -> Result<Option<(ClipOriginOs, usize)>, String> {
+        if let Some(p) = peer {
+            let _ = self.history.upsert_sync_peer(p);
+        }
+        let stats = self
+            .history
+            .apply_remote_changes(changes)
+            .map_err(|e| format!("apply_remote_changes failed: {e}"))?;
+
+        let total_applied =
+            stats.clips_applied + stats.collections_applied + stats.collection_items_applied;
+        if total_applied == 0 {
+            return Ok(None);
+        }
+
+        let now_ms = Self::now_ms();
+        // Identify the newest active incoming remote clip from this batch (fresh within 2 minutes)
+        let freshest_remote: Option<StoredClip> = changes
+            .clips
+            .iter()
+            .filter(|c| {
+                c.deleted_at.is_none()
+                    && c.device_id != self.device_id
+                    && c.clip.updated_at_ms >= now_ms - 120_000
+            })
+            .max_by_key(|c| c.clip.updated_at_ms)
+            .cloned();
+
+        // Queue link previews for newly synced public HTTPS links when enabled
+        if self.settings.fetch_link_previews {
+            for remote in &changes.clips {
+                if remote.deleted_at.is_none()
+                    && remote.clip.kind == ClipKind::Link
+                    && remote.thumb_path.is_none()
+                {
+                    if let Some(ref raw_url) = remote.clip.text_content {
+                        let trimmed = raw_url.trim();
+                        if is_safe_public_preview_url(trimmed)
+                            && !self
+                                .pending_link_jobs
+                                .iter()
+                                .any(|j| j.clip_id == remote.clip.id)
+                        {
+                            self.pending_link_jobs.push(LinkFetchJob {
+                                clip_id: remote.clip.id.clone(),
+                                content_hash: remote.clip.content_hash.clone(),
+                                url: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.refresh_visible_clips()?;
+
+        let origin = freshest_remote
+            .as_ref()
+            .map(|c| clip_origin_os(&c.device_id, &self.device_id).0)
+            .or_else(|| peer.map(|p| clip_origin_os(&p.device_id, &self.device_id).0))
+            .unwrap_or_else(ClipOriginOs::current);
+
+        // Universal Clipboard (ADR-042): write freshest incoming remote clip to OS clipboard
+        // ONLY if it's at least as new as the top clip in visible history.
+        if self.settings.universal_clipboard {
+            if let (Some(fresh), Some(cb)) = (freshest_remote.as_ref(), backend) {
+                let top_ts = self
+                    .visible_clips
+                    .first()
+                    .map(|c| c.clip.updated_at_ms)
+                    .unwrap_or(0);
+                if fresh.clip.updated_at_ms >= top_ts {
+                    let _ = self.write_clip_to_clipboard(fresh, false, cb);
+                }
+            }
+        }
+
+        if stats.clips_applied > 0 {
+            self.toast_message = Some(format!("Synced from {}", origin.label()));
+        }
+
+        Ok(Some((origin, stats.clips_applied)))
+    }
+}
+
+const DEVICE_ID_KV_KEY: &str = "local_device_id";
+const DEVICE_SECRET_KV_KEY: &str = "local_device_secret";
+
+/// Loads or creates a persistent OS-prefixed `device_id` (`macos-<hex>` / `windows-<hex>`)
+/// and static X25519 `DeviceIdentity` stored in `history.db`'s local `settings_kv` table.
+fn load_or_create_persistent_identity(
+    history: &HistoryStore,
+) -> Result<(String, DeviceIdentity), String> {
+    let os_prefix = if cfg!(windows) { "windows" } else { "macos" };
+    if let (Ok(Some(saved_id)), Ok(Some(saved_sec))) = (
+        history.get_setting(DEVICE_ID_KV_KEY),
+        history.get_setting(DEVICE_SECRET_KV_KEY),
+    ) {
+        if saved_id.starts_with(os_prefix) {
+            if let Ok(sec_bytes) = DeviceIdentity::parse_secret_key_b64u(&saved_sec) {
+                let identity = DeviceIdentity::from_secret_bytes(&saved_id, *sec_bytes);
+                return Ok((saved_id, identity));
+            }
+        }
+    }
+
+    let fresh_tmp = DeviceIdentity::generate("init")
+        .map_err(|e| format!("failed to generate device identity: {e}"))?;
+    let pk = fresh_tmp.public_key_bytes();
+    let mut suffix = String::with_capacity(16);
+    for byte in &pk[..8] {
+        suffix.push_str(&format!("{byte:02x}"));
+    }
+    let device_id = format!("{os_prefix}-{suffix}");
+    let secret_b64 = fresh_tmp.secret_key_b64u();
+    let secret_bytes = DeviceIdentity::parse_secret_key_b64u(&secret_b64)
+        .map_err(|e| format!("failed to parse fresh secret: {e}"))?;
+    let identity = DeviceIdentity::from_secret_bytes(&device_id, *secret_bytes);
+
+    let _ = history.set_setting(DEVICE_ID_KV_KEY, &device_id);
+    let _ = history.set_setting(DEVICE_SECRET_KV_KEY, &secret_b64);
+
+    Ok((device_id, identity))
 }
 
 /// Formats a decrypted Vault secret into a Smart Safe Preview (ADR-041):

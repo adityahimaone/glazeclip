@@ -3869,6 +3869,7 @@ impl CardStripView {
                         card_rect,
                         idx,
                         stored,
+                        &ctrl.device_id,
                         idx == ctrl.selected_index,
                         hovered_card == Some(idx),
                         hover_pt,
@@ -3936,6 +3937,7 @@ impl CardStripView {
                         card_rect,
                         idx,
                         stored,
+                        &ctrl.device_id,
                         idx == ctrl.selected_index,
                         hovered_card == Some(idx),
                         hover_pt,
@@ -4780,6 +4782,7 @@ fn paint_card(
     rect: CGRect,
     idx: usize,
     stored: &glaze_storage::StoredClip,
+    local_device_id: &str,
     is_selected: bool,
     is_hovered: bool,
     hover_pt: Option<NSPoint>,
@@ -4972,10 +4975,35 @@ fn paint_card(
         text_muted.clone(),
     );
 
-    // Crisp vector PinFill indicator if pinned (sits cleanly left of timestamp)
+    // Origin OS vector badge (Mac Apple logo / Windows 4-pane logo, ADR-042)
+    // Remote synced clips get a crisp accent-tinted glass badge; local clips show subtle muted OS icon.
+    let (origin_os, is_remote) =
+        crate::controller::clip_origin_os(&stored.device_id, local_device_id);
+    let os_badge_w = if is_remote { 18.0 } else { 13.0 };
+    let os_x = time_x - os_badge_w - 4.0;
+    if is_remote {
+        let pill_r = CGRect::new(CGPoint::new(os_x, hy + 1.0), CGSize::new(18.0, 18.0));
+        fill_rounded_rect(ctx, pill_r, 5.5, (blue.0, blue.1, blue.2, 0.18));
+        draw_icon(
+            ctx,
+            origin_os.icon(),
+            CGRect::new(CGPoint::new(os_x + 3.0, hy + 4.0), CGSize::new(12.0, 12.0)),
+            blue,
+        );
+    } else {
+        let m = palette.text_muted.to_f32_array();
+        draw_icon(
+            ctx,
+            origin_os.icon(),
+            CGRect::new(CGPoint::new(os_x, hy + 4.0), CGSize::new(12.0, 12.0)),
+            (f64::from(m[0]), f64::from(m[1]), f64::from(m[2]), 0.72),
+        );
+    }
+
+    // Crisp vector PinFill indicator if pinned (sits cleanly left of OS badge)
     if stored.clip.pinned {
         let pin_sz = 11.0;
-        let pin_x = time_x - pin_sz - 6.0;
+        let pin_x = os_x - pin_sz - 5.0;
         draw_icon(
             ctx,
             GlazeIcon::PinFill,

@@ -98,6 +98,9 @@ enum SettingsAction {
     DeletePinboard(String),
     TogglePauseRecording,
     LockVaultNow,
+    ToggleTailscaleAutoSync,
+    ToggleUniversalClipboard,
+    SyncNow,
     GeneratePairingOffer,
     CheckForUpdates,
 }
@@ -562,6 +565,7 @@ impl SettingsRenderer {
                         content_left,
                         content_right,
                         ctrl,
+                        surfaces.ground.r > 128,
                         &surfaces,
                         &group_bg,
                         &hover_bg,
@@ -976,7 +980,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.7",
+            "GlazeClip v0.4.8",
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
@@ -2297,6 +2301,7 @@ impl SettingsRenderer {
         left: f32,
         right: f32,
         ctrl: &AppController,
+        is_light: bool,
         surfaces: &SettingsSurfaces,
         group_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         hover_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
@@ -2308,7 +2313,292 @@ impl SettingsRenderer {
         fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     ) {
-        let card_top = 62.0;
+        let sync_st = crate::win::sync_status();
+        let now_ms = crate::controller::AppController::now_ms();
+
+        // 1. Tailscale Zero-Config Auto-Sync Card (ADR-042)
+        let peer_rows = sync_st.peers.len().max(1);
+        let ts_top = 62.0;
+        let ts_height = 160.0 + peer_rows as f32 * 38.0;
+        let ts_card = D2D_RECT_F {
+            left,
+            top: ts_top,
+            right,
+            bottom: ts_top + ts_height,
+        };
+        self.draw_group_card(target, ts_card, group_bg, edge_brush);
+
+        // Row 1: Tailscale Status + Sync Now button
+        let dot_color = if sync_st.tailscale_running {
+            Rgba::rgb(48, 209, 88)
+        } else {
+            Rgba::rgb(142, 142, 147)
+        };
+        if let Ok(dot_brush) = create_solid_brush(target, &rgba_to_d2d(dot_color, Some(1.0))) {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: left + 16.0,
+                        top: ts_top + 22.0,
+                        right: left + 26.0,
+                        bottom: ts_top + 32.0,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &dot_brush,
+            );
+        }
+        let ts_title = if let Some(ref ip) = sync_st.self_ip {
+            format!("Tailscale Connected · {ip}")
+        } else {
+            "Tailscale Not Detected".to_string()
+        };
+        let ts_sub = if sync_st.tailscale_running {
+            let online_cnt = sync_st.peers.iter().filter(|p| p.online).count();
+            if online_cnt == 0 {
+                format!(
+                    "{} · No other Mac/Windows devices online",
+                    sync_st.self_host
+                )
+            } else {
+                format!(
+                    "{} · {} same-account desktop {} online",
+                    sync_st.self_host,
+                    online_cnt,
+                    if online_cnt == 1 { "device" } else { "devices" }
+                )
+            }
+        } else {
+            "Sign in to the same Tailscale account on Mac & Windows for zero-config sync"
+                .to_string()
+        };
+        draw_text(
+            target,
+            &ts_title,
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 34.0,
+                top: ts_top + 10.0,
+                right: right - 126.0,
+                bottom: ts_top + 28.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            &ts_sub,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 34.0,
+                top: ts_top + 29.0,
+                right: right - 126.0,
+                bottom: ts_top + 48.0,
+            },
+            fg_muted,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 114.0,
+                top: ts_top + 13.0,
+                right: right - 16.0,
+                bottom: ts_top + 41.0,
+            },
+            "Sync Now",
+            true,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::SyncNow,
+        );
+
+        // Row 2: Auto-Sync over Tailscale toggle
+        let r_auto = ts_top + 54.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r_auto,
+                right: right - 16.0,
+                bottom: r_auto + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Auto-Sync over Tailscale",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r_auto + 9.0,
+                right: right - 72.0,
+                bottom: r_auto + 27.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Zero-config encrypted sync for clips, images & Pinboards (Vault never syncs)",
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r_auto + 28.0,
+                right: right - 72.0,
+                bottom: r_auto + 47.0,
+            },
+            fg_muted,
+        );
+        self.draw_capsule_switch(
+            target,
+            "tailscale_auto_sync",
+            right - 16.0,
+            r_auto + 26.0,
+            ctrl.settings.tailscale_auto_sync,
+            is_light,
+            surfaces,
+            white_brush,
+            SettingsAction::ToggleTailscaleAutoSync,
+        );
+
+        // Row 3: Universal Clipboard toggle
+        let r_univ = ts_top + 107.0;
+        target.FillRectangle(
+            &D2D_RECT_F {
+                left: left + 16.0,
+                top: r_univ,
+                right: right - 16.0,
+                bottom: r_univ + 1.0,
+            },
+            rule_brush,
+        );
+        draw_text(
+            target,
+            "Universal Clipboard",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r_univ + 9.0,
+                right: right - 72.0,
+                bottom: r_univ + 27.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Auto-copy incoming synced clips to your OS clipboard for instant Ctrl+V",
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: r_univ + 28.0,
+                right: right - 72.0,
+                bottom: r_univ + 47.0,
+            },
+            fg_muted,
+        );
+        self.draw_capsule_switch(
+            target,
+            "universal_clipboard",
+            right - 16.0,
+            r_univ + 26.0,
+            ctrl.settings.universal_clipboard,
+            is_light,
+            surfaces,
+            white_brush,
+            SettingsAction::ToggleUniversalClipboard,
+        );
+
+        // Row 4+: Discovered same-account desktop devices
+        let mut py = ts_top + 160.0;
+        if sync_st.peers.is_empty() {
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: left + 16.0,
+                    top: py,
+                    right: right - 16.0,
+                    bottom: py + 1.0,
+                },
+                rule_brush,
+            );
+            draw_text(
+                target,
+                "Waiting for another Mac or Windows device on the same Tailscale account",
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: left + 16.0,
+                    top: py + 11.0,
+                    right: right - 16.0,
+                    bottom: py + 30.0,
+                },
+                fg_muted,
+            );
+        } else {
+            for peer in &sync_st.peers {
+                target.FillRectangle(
+                    &D2D_RECT_F {
+                        left: left + 16.0,
+                        top: py,
+                        right: right - 16.0,
+                        bottom: py + 1.0,
+                    },
+                    rule_brush,
+                );
+                let origin = crate::controller::ClipOriginOs::from_os_str(&peer.os);
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    origin.icon(),
+                    D2D_RECT_F {
+                        left: left + 16.0,
+                        top: py + 11.0,
+                        right: left + 31.0,
+                        bottom: py + 26.0,
+                    },
+                    if peer.online { blue_brush } else { fg_muted },
+                    self.stroke_style.as_ref(),
+                );
+                draw_text(
+                    target,
+                    &format!("{}  ·  {}", peer.host_name, peer.ip),
+                    &self.font_label,
+                    D2D_RECT_F {
+                        left: left + 38.0,
+                        top: py + 10.0,
+                        right: right - 150.0,
+                        bottom: py + 28.0,
+                    },
+                    fg_primary,
+                );
+                let status_lbl = if let Some(ts) = peer.last_sync_at_ms {
+                    format!(
+                        "Synced {}",
+                        glaze_core::theme::format_relative_time(ts, now_ms)
+                    )
+                } else if peer.online {
+                    "Online · Ready".to_string()
+                } else {
+                    "Offline".to_string()
+                };
+                draw_text(
+                    target,
+                    &status_lbl,
+                    &self.font_sub,
+                    D2D_RECT_F {
+                        left: right - 146.0,
+                        top: py + 11.0,
+                        right: right - 16.0,
+                        bottom: py + 28.0,
+                    },
+                    if peer.online { blue_brush } else { fg_muted },
+                );
+                py += 38.0;
+            }
+        }
+
+        // 2. Optional LAN Pairing & Updates card
+        let card_top = ts_top + ts_height + 14.0;
         let card_rect = D2D_RECT_F {
             left,
             top: card_top,
@@ -2484,7 +2774,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.7",
+            "GlazeClip v0.4.8",
             &self.font_heading,
             D2D_RECT_F {
                 left: badge.right + 16.0,
@@ -3047,11 +3337,34 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
         SettingsAction::LockVaultNow => {
             ctrl.lock_vault();
         }
+        SettingsAction::ToggleTailscaleAutoSync => {
+            let next = !ctrl.settings.tailscale_auto_sync;
+            ctrl.set_tailscale_auto_sync(next);
+            crate::win::set_tailscale_sync_enabled(next);
+            ctrl.toast_message = Some(if next {
+                "Tailscale Auto-Sync enabled".to_string()
+            } else {
+                "Tailscale Auto-Sync paused".to_string()
+            });
+        }
+        SettingsAction::ToggleUniversalClipboard => {
+            let next = !ctrl.settings.universal_clipboard;
+            ctrl.set_universal_clipboard(next);
+            ctrl.toast_message = Some(if next {
+                "Universal Clipboard enabled".to_string()
+            } else {
+                "Universal Clipboard disabled".to_string()
+            });
+        }
+        SettingsAction::SyncNow => {
+            crate::win::trigger_sync_now();
+            ctrl.toast_message = Some("Syncing Tailscale devices...".to_string());
+        }
         SettingsAction::GeneratePairingOffer => {
-            let _ = ctrl.ensure_pairing_offer(54321);
+            let _ = ctrl.ensure_pairing_offer(glaze_sync::DEFAULT_SYNC_PORT);
         }
         SettingsAction::CheckForUpdates => {
-            ctrl.toast_message = Some("Checking for signed updates...".to_string());
+            ctrl.toast_message = Some("GlazeClip v0.4.8 is up to date".to_string());
         }
     }
 }

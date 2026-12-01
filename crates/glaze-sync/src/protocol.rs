@@ -19,6 +19,8 @@ pub struct SyncClip {
     pub clip: Clip,
     pub origin_device_id: String,
     pub deleted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 impl SyncClip {
@@ -152,6 +154,7 @@ impl SyncStore {
                 clip,
                 origin_device_id: self.local_device_id.clone(),
                 deleted_at_ms: None,
+                title: None,
             },
         );
     }

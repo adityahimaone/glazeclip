@@ -8,6 +8,7 @@ pub mod secret_store;
 pub mod settings_window;
 pub mod tray;
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,9 +28,65 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::controller::AppController;
 use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
+use crate::sync_engine::{IncomingSyncBatch, SyncEngine, SyncStatusSnapshot};
 use crate::win::http::WinHttpTransport;
 use crate::win::panel::PanelWindow;
 use crate::win::tray::{TrayWindow, TRAY_WND_CLASS, TRAY_WND_TITLE, WM_SHOW_PANEL};
+
+thread_local! {
+    static WIN_SYNC_ENGINE: RefCell<Option<SyncEngine>> = const { RefCell::new(None) };
+    static WIN_LAST_SYNC_DIRTY_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the live Tailscale Auto-Sync snapshot for Windows Settings UI.
+pub fn sync_status() -> SyncStatusSnapshot {
+    WIN_SYNC_ENGINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(SyncEngine::status)
+            .unwrap_or_default()
+    })
+}
+
+/// Enables or disables live Tailscale Auto-Sync in the Windows background engine.
+pub fn set_tailscale_sync_enabled(enabled: bool) {
+    WIN_SYNC_ENGINE.with(|slot| {
+        if let Some(engine) = slot.borrow().as_ref() {
+            engine.set_enabled(enabled);
+        }
+    });
+}
+
+/// Triggers an immediate Tailscale peer discovery and bidirectional sync pass on Windows.
+pub fn trigger_sync_now() {
+    WIN_SYNC_ENGINE.with(|slot| {
+        if let Some(engine) = slot.borrow().as_ref() {
+            engine.sync_now();
+        }
+    });
+}
+
+/// Checks `sync_dirty_gen` and wakes the background Tailscale sync worker on any local mutation.
+pub fn notify_if_sync_dirty(cur_dirty_gen: u64) {
+    if cur_dirty_gen != WIN_LAST_SYNC_DIRTY_GEN.get() {
+        WIN_LAST_SYNC_DIRTY_GEN.set(cur_dirty_gen);
+        WIN_SYNC_ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow().as_ref() {
+                engine.notify_local_change();
+            }
+        });
+    }
+}
+
+/// Drains all newly arrived remote Tailscale sync batches ready to apply on the UI thread.
+pub fn drain_incoming_sync() -> Vec<IncomingSyncBatch> {
+    WIN_SYNC_ENGINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(SyncEngine::drain_incoming)
+            .unwrap_or_default()
+    })
+}
 
 /// Maximum recent `ClipKind::Link` clips backfilled for OpenGraph previews on startup (ADR-033).
 const STARTUP_LINK_BACKFILL_LIMIT: usize = 16;
@@ -112,6 +169,16 @@ pub fn run(controller: AppController) -> Result<(), String> {
             backfill_enqueued = true;
             link_fetcher.enqueue_all(jobs);
         }
+    }
+
+    // Start Zero-Config Tailscale Auto-Sync Engine (ADR-042)
+    let sync_data_dir = controller.data_dir.clone();
+    let sync_device_id = controller.device_id.clone();
+    let sync_secret = controller.device_identity.secret_key_b64u();
+    let sync_enabled = controller.settings.tailscale_auto_sync;
+    if let Ok(engine) = SyncEngine::start(sync_data_dir, sync_device_id, sync_secret, sync_enabled)
+    {
+        WIN_SYNC_ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
     }
 
     let controller = Arc::new(Mutex::new(controller));

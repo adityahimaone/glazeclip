@@ -1109,7 +1109,16 @@ impl HistoryStore {
                 None => true,
             };
 
-            if should_apply {
+            let fk_ok: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)
+                        AND EXISTS(SELECT 1 FROM clips WHERE id = ?2)",
+                    params![item.collection_id, item.clip_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+
+            if should_apply && fk_ok {
                 tx.execute(
                     "INSERT INTO collection_items (collection_id, clip_id, sort, added_at, updated_at, device_id, deleted_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)

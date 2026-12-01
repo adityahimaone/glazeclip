@@ -2485,6 +2485,64 @@ impl PanelRenderer {
             header_right = q_rect.left - 6.0;
         }
 
+        // Origin OS vector badge (Mac Apple logo / Windows 4-pane logo, ADR-042)
+        // Remote synced clips get a crisp accent-tinted pill; local clips show subtle muted OS icon.
+        let (origin_os, is_remote) =
+            crate::controller::clip_origin_os(&stored.device_id, &controller.device_id);
+        let os_badge_w = if is_remote { 18.0 } else { 13.0 };
+        let os_left = header_right - os_badge_w;
+        if is_remote {
+            let surfaces = SettingsSurfaces::for_appearance(palette.is_light);
+            let pill_rect = D2D_RECT_F {
+                left: os_left,
+                top: rect.top + 6.0,
+                right: header_right,
+                bottom: rect.top + 24.0,
+            };
+            if let Ok(pill_bg) = create_solid_brush(target, &rgba_to_d2d(surfaces.blue, Some(0.18)))
+            {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pill_rect,
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    },
+                    &pill_bg,
+                );
+            }
+            if let Ok(icon_fg) = create_solid_brush(target, &rgba_to_d2d(surfaces.blue, Some(1.0)))
+            {
+                draw_icon(
+                    &self.d2d_factory,
+                    target,
+                    origin_os.icon(),
+                    D2D_RECT_F {
+                        left: os_left + 3.0,
+                        top: rect.top + 9.0,
+                        right: os_left + 15.0,
+                        bottom: rect.top + 21.0,
+                    },
+                    &icon_fg,
+                    self.stroke_style.as_ref(),
+                );
+            }
+        } else {
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                origin_os.icon(),
+                D2D_RECT_F {
+                    left: os_left,
+                    top: rect.top + 9.0,
+                    right: os_left + 12.0,
+                    bottom: rect.top + 21.0,
+                },
+                &fg_secondary,
+                self.stroke_style.as_ref(),
+            );
+        }
+        header_right = os_left - 5.0;
+
         if stored.clip.pinned {
             if let Ok(pin_brush) =
                 create_solid_brush(target, &rgba_to_d2d(Rgba::rgb(245, 158, 11), Some(1.0)))

@@ -99,6 +99,9 @@ enum SettingsAction {
     ClearKeychainPasskey,
     ToggleMaskVaultSecrets,
     LockVault,
+    ToggleTailscaleAutoSync,
+    ToggleUniversalClipboard,
+    SyncNow,
     CheckUpdates,
 }
 
@@ -608,8 +611,34 @@ impl GlazeSettingsView {
                 ctrl.lock_vault();
                 needs_panel_update = true;
             }
+            SettingsAction::ToggleTailscaleAutoSync => {
+                let next = !ctrl.settings.tailscale_auto_sync;
+                ctrl.set_tailscale_auto_sync(next);
+                crate::mac::app::set_tailscale_sync_enabled(next);
+                ctrl.toast_message = Some(if next {
+                    "Tailscale Auto-Sync enabled".to_string()
+                } else {
+                    "Tailscale Auto-Sync paused".to_string()
+                });
+                needs_strip_refresh = true;
+            }
+            SettingsAction::ToggleUniversalClipboard => {
+                let next = !ctrl.settings.universal_clipboard;
+                ctrl.set_universal_clipboard(next);
+                ctrl.toast_message = Some(if next {
+                    "Universal Clipboard enabled".to_string()
+                } else {
+                    "Universal Clipboard disabled".to_string()
+                });
+                needs_strip_refresh = true;
+            }
+            SettingsAction::SyncNow => {
+                crate::mac::app::trigger_sync_now();
+                ctrl.toast_message = Some("Syncing Tailscale devices…".to_string());
+                needs_strip_refresh = true;
+            }
             SettingsAction::CheckUpdates => {
-                ctrl.toast_message = Some("GlazeClip v0.4.7 is up to date".to_string());
+                ctrl.toast_message = Some("GlazeClip v0.4.8 is up to date".to_string());
                 needs_panel_update = true;
             }
         });
@@ -900,7 +929,7 @@ fn paint_general_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.7",
+        "Version 0.4.8",
         NSRect::new(
             NSPoint::new(x + 70.0, y + 38.0),
             NSSize::new(w - 200.0, 17.0),
@@ -1991,14 +2020,210 @@ fn paint_sync_updates_section(
     mut y: CGFloat,
     w: CGFloat,
     sf: &SettingsSurfaces,
-    _is_light: bool,
+    is_light: bool,
     hover_pt: Option<NSPoint>,
 ) -> CGFloat {
-    let offer = ctrl.ensure_pairing_offer(54321);
+    let sync_st = crate::mac::app::sync_status();
+    let now_ms = crate::controller::AppController::now_ms();
+
+    // 1. Tailscale Zero-Config Auto-Sync card (ADR-042)
+    y = draw_group_caption(ctx, x, y, w, "Tailscale Zero-Config Sync", sf);
+    let peer_rows = sync_st.peers.len().max(1);
+    let ts_card_h = ROW_H_SUB * 3.0 + ROW_H * peer_rows as f64;
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, ts_card_h)),
+        GROUP_R,
+        rgba_tuple(sf.group),
+    );
+
+    let mut ry = y;
+    // Row 1: Tailscale Live Status + Sync Now button
+    let status_dot_color = if sync_st.tailscale_running {
+        (0.19, 0.82, 0.35, 1.0)
+    } else {
+        (0.56, 0.56, 0.58, 0.85)
+    };
+    fill_rounded_rect(
+        ctx,
+        CGRect::new(
+            CGPoint::new(x + ROW_PAD, ry + (ROW_H_SUB - 10.0) * 0.5),
+            CGSize::new(10.0, 10.0),
+        ),
+        5.0,
+        status_dot_color,
+    );
+    let status_title = if let Some(ref ip) = sync_st.self_ip {
+        format!("Tailscale Connected · {ip}")
+    } else {
+        "Tailscale Not Detected".to_string()
+    };
+    let status_sub = if sync_st.tailscale_running {
+        let online_cnt = sync_st.peers.iter().filter(|p| p.online).count();
+        if online_cnt == 0 {
+            format!(
+                "{} · No other Mac/Windows devices online right now",
+                sync_st.self_host
+            )
+        } else {
+            format!(
+                "{} · {} same-account desktop {} online",
+                sync_st.self_host,
+                online_cnt,
+                if online_cnt == 1 { "device" } else { "devices" }
+            )
+        }
+    } else {
+        "Sign in to the same Tailscale account on Mac & Windows for zero-config sync".to_string()
+    };
+    draw_text_styled(
+        &status_title,
+        NSRect::new(
+            NSPoint::new(x + ROW_PAD + 18.0, ry + 10.0),
+            NSSize::new((w - 156.0).max(120.0), 17.0),
+        ),
+        13.0,
+        true,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_primary),
+    );
+    draw_text_styled(
+        &status_sub,
+        NSRect::new(
+            NSPoint::new(x + ROW_PAD + 18.0, ry + 29.0),
+            NSSize::new((w - 156.0).max(120.0), 15.0),
+        ),
+        11.0,
+        false,
+        false,
+        NSTextAlignment::Left,
+        rgba_ns(sf.text_muted),
+    );
+    let sync_btn = CGRect::new(
+        CGPoint::new(x + w - ROW_PAD - 96.0, ry + (ROW_H_SUB - 28.0) * 0.5),
+        CGSize::new(96.0, 28.0),
+    );
+    draw_accent_button(
+        ctx,
+        sync_btn,
+        "Sync Now",
+        sf,
+        hover_pt.is_some_and(|p| point_in_rect(p, sync_btn)),
+        SettingsAction::SyncNow,
+    );
+    ry += ROW_H_SUB;
+
+    // Row 2: Auto-Sync over Tailscale switch
+    draw_row_divider(ctx, x, ry, w, sf);
+    draw_switch_row(
+        ctx,
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "tailscale_auto_sync",
+        "Auto-Sync over Tailscale",
+        Some("Zero-config encrypted sync for clips, images & Pinboards (Vault never syncs)"),
+        ctrl.settings.tailscale_auto_sync,
+        sf,
+        is_light,
+        hover_pt,
+        SettingsAction::ToggleTailscaleAutoSync,
+    );
+    ry += ROW_H_SUB;
+
+    // Row 3: Universal Clipboard switch
+    draw_row_divider(ctx, x, ry, w, sf);
+    draw_switch_row(
+        ctx,
+        CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H_SUB)),
+        "universal_clipboard",
+        "Universal Clipboard",
+        Some("Auto-copy incoming synced clips to your OS clipboard for instant ⌘V / Ctrl+V"),
+        ctrl.settings.universal_clipboard,
+        sf,
+        is_light,
+        hover_pt,
+        SettingsAction::ToggleUniversalClipboard,
+    );
+    ry += ROW_H_SUB;
+
+    // Row 4+: Live Discovered Same-Account Desktop Peers
+    if sync_st.peers.is_empty() {
+        draw_row_divider(ctx, x, ry, w, sf);
+        draw_info_row(
+            CGRect::new(CGPoint::new(x, ry), CGSize::new(w, ROW_H)),
+            "Same-account devices",
+            "Waiting for another Mac or Windows device on Tailscale",
+            sf,
+        );
+    } else {
+        for peer in &sync_st.peers {
+            draw_row_divider(ctx, x, ry, w, sf);
+            let origin = crate::controller::ClipOriginOs::from_os_str(&peer.os);
+            let icon_tint = if peer.online {
+                rgba_tuple(sf.blue)
+            } else {
+                rgba_tuple(sf.text_muted)
+            };
+            draw_icon(
+                ctx,
+                origin.icon(),
+                CGRect::new(
+                    CGPoint::new(x + ROW_PAD, ry + (ROW_H - 15.0) * 0.5),
+                    CGSize::new(15.0, 15.0),
+                ),
+                icon_tint,
+            );
+            let peer_title = format!("{}  ·  {}", peer.host_name, peer.ip);
+            draw_text_styled(
+                &peer_title,
+                NSRect::new(
+                    NSPoint::new(x + ROW_PAD + 24.0, ry + 12.0),
+                    NSSize::new((w - 210.0).max(120.0), 18.0),
+                ),
+                12.5,
+                false,
+                true,
+                NSTextAlignment::Left,
+                rgba_ns(sf.text_primary),
+            );
+            let badge_text = if let Some(ts) = peer.last_sync_at_ms {
+                format!(
+                    "Synced {}",
+                    glaze_core::theme::format_relative_time(ts, now_ms)
+                )
+            } else if peer.online {
+                "Online · Ready".to_string()
+            } else {
+                "Offline".to_string()
+            };
+            let badge_color = if peer.last_sync_at_ms.is_some() || peer.online {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.19, 0.82, 0.35, 1.0)
+            } else {
+                rgba_ns(sf.text_muted)
+            };
+            draw_text_styled(
+                &badge_text,
+                NSRect::new(
+                    NSPoint::new(x + w - ROW_PAD - 150.0, ry + 12.5),
+                    NSSize::new(150.0, 17.0),
+                ),
+                11.5,
+                true,
+                true,
+                NSTextAlignment::Right,
+                badge_color,
+            );
+            ry += ROW_H;
+        }
+    }
+    y += ts_card_h + GROUP_GAP;
+
+    // 2. Manual LAN Peer Pairing fallback card (Noise XX E2E)
+    let offer = ctrl.ensure_pairing_offer(glaze_sync::DEFAULT_SYNC_PORT);
     let pairing_code = offer.compact_code.clone();
     let pin = offer.pin.clone();
 
-    y = draw_group_caption(ctx, x, y, w, "LAN Peer Pairing (Noise XX E2E)", sf);
+    y = draw_group_caption(ctx, x, y, w, "LAN Manual Pairing (Optional)", sf);
     let pair_h = 152.0;
     fill_rounded_rect(
         ctx,
@@ -2097,7 +2322,7 @@ fn paint_sync_updates_section(
     fill_rounded_rect(ctx, upd, GROUP_R, rgba_tuple(sf.group));
     draw_row_labels(
         upd,
-        "GlazeClip v0.4.7",
+        "GlazeClip v0.4.8",
         Some("Ed25519 signed release verification"),
         124.0,
         sf,
@@ -2144,7 +2369,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.7 · Windows NSIS Installer & Native Polish",
+        "Version 0.4.8 · Zero-Config Tailscale Auto-Sync",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),

@@ -45,6 +45,9 @@ const HOTKEY_TOGGLE_PANEL: i32 = 1;
 /// On-demand 250ms Win32 timer ID for polling in-flight link preview fetches (`KillTimer` when idle).
 const LINK_POLL_TIMER_ID: usize = 9201;
 
+/// Lightweight 500ms Win32 timer ID for draining incoming Tailscale Auto-Sync batches (ADR-042).
+const SYNC_POLL_TIMER_ID: usize = 9202;
+
 /// Custom tray callback message.
 const WM_TRAY_ICON: u32 = WM_APP + 10;
 
@@ -163,6 +166,9 @@ impl TrayWindow {
 
             // Register session lock/unlock notification (`WM_WTSSESSION_CHANGE`).
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+            // Lightweight 500ms Tailscale sync inbox drain timer (ADR-042).
+            let _ = SetTimer(hwnd, SYNC_POLL_TIMER_ID, 500, None);
 
             // Add System Tray icon via `Shell_NotifyIconW`.
             let mut nid = NOTIFYICONDATAW {
@@ -408,12 +414,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_CLIPBOARDUPDATE => {
             if let Some(payload) = ctx.clipboard.read_current() {
-                let jobs = if let Ok(mut ctrl) = ctx.controller.lock() {
+                let (jobs, dirty_gen) = if let Ok(mut ctrl) = ctx.controller.lock() {
                     let _ = ctrl.ingest_clipboard_payload(&payload, Instant::now());
-                    ctrl.drain_pending_link_jobs()
+                    (ctrl.drain_pending_link_jobs(), ctrl.sync_dirty_gen)
                 } else {
-                    Vec::new()
+                    (Vec::new(), 0)
                 };
+                crate::win::notify_if_sync_dirty(dirty_gen);
                 if !jobs.is_empty() {
                     ctx.link_fetcher.enqueue_all(jobs);
                     let prev = ctx.link_poll_ticks_remaining.swap(48, Ordering::Relaxed);
@@ -426,6 +433,40 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == SYNC_POLL_TIMER_ID {
+                let dirty_gen = ctx.controller.lock().map(|c| c.sync_dirty_gen).unwrap_or(0);
+                crate::win::notify_if_sync_dirty(dirty_gen);
+
+                let batches = crate::win::drain_incoming_sync();
+                let mut synced_any = false;
+                let mut synced_clips = 0usize;
+                for batch in batches {
+                    if let Ok(mut ctrl) = ctx.controller.lock() {
+                        if let Ok(Some((_, count))) = ctrl.apply_remote_sync_batch(
+                            &batch.changes,
+                            Some(&batch.peer),
+                            Some(ctx.clipboard.as_ref()),
+                        ) {
+                            synced_any = true;
+                            synced_clips += count;
+                            let link_jobs = ctrl.drain_pending_link_jobs();
+                            if !link_jobs.is_empty() {
+                                ctx.link_fetcher.enqueue_all(link_jobs);
+                                let prev =
+                                    ctx.link_poll_ticks_remaining.swap(48, Ordering::Relaxed);
+                                if prev == 0 {
+                                    let _ = SetTimer(hwnd, LINK_POLL_TIMER_ID, 250, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                if synced_clips > 0 {
+                    ctx.panel.trigger_global_feedback();
+                } else if synced_any {
+                    ctx.panel.request_repaint();
+                }
+            }
             if wparam.0 == LINK_POLL_TIMER_ID {
                 let mut applied_any = false;
                 while let Some(res) = ctx.link_fetcher.poll_result() {
@@ -530,8 +571,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     ctx.panel.trigger_global_feedback();
                 }
                 CMD_SYNC_NOW => {
+                    crate::win::trigger_sync_now();
                     if let Ok(mut ctrl) = ctx.controller.lock() {
-                        ctrl.toast_message = Some("Sync triggered".to_string());
+                        ctrl.toast_message = Some("Syncing Tailscale devices...".to_string());
                     }
                     ctx.panel.trigger_global_feedback();
                 }

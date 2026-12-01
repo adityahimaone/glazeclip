@@ -32,10 +32,10 @@ SetCompressorDictSize 16
   !define APP_EXE_NAME "glazeclip.exe"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "0.4.7"
+  !define APP_VERSION "0.4.8"
 !endif
 !ifndef APP_VI_VERSION
-  !define APP_VI_VERSION "0.4.7.0"
+  !define APP_VI_VERSION "0.4.8.0"
 !endif
 !ifndef ROOT_DIR
   !define ROOT_DIR "..\.."

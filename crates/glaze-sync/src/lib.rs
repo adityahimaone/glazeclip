@@ -5,6 +5,7 @@ pub mod error;
 pub mod identity;
 pub mod pairing;
 pub mod protocol;
+pub mod tailscale;
 pub mod transport;
 
 pub use discovery::{dial_endpoints, MdnsDiscovery, MDNS_SERVICE_TYPE};
@@ -18,9 +19,13 @@ pub use protocol::{
     fetch_blob, handle_message, lww_wins, recv_message, send_message, sha256_hex, ApplyStats,
     SyncClip, SyncCollection, SyncCollectionItem, SyncDelta, SyncMessage, SyncStore,
 };
+pub use tailscale::{
+    parse_tailscale_status_json, query_tailscale_status, TailscalePeer, TailscaleSelf,
+    TailscaleSnapshot, DEFAULT_SYNC_PORT,
+};
 pub use transport::{
-    connect_paired_client, connect_paired_server, pair_as_client, pair_as_server, EncryptedChannel,
-    MAX_FRAME_LEN,
+    connect_paired_client, connect_paired_server, pair_as_client, pair_as_server,
+    tailscale_connect_client, tailscale_connect_server, EncryptedChannel, MAX_FRAME_LEN,
 };
 
 #[cfg(test)]
@@ -297,5 +302,44 @@ mod tests {
                 .as_deref(),
             Some("win tie version")
         );
+    }
+
+    #[test]
+    fn tailscale_zero_config_handshake_verifies_trust_token_and_secret_roundtrips() {
+        let mac_id = DeviceIdentity::generate("macos-aabbccdd").unwrap();
+        let saved = mac_id.secret_key_b64u();
+        let parsed = DeviceIdentity::parse_secret_key_b64u(&saved).unwrap();
+        let restored = DeviceIdentity::from_secret_bytes("macos-aabbccdd", *parsed);
+        assert_eq!(mac_id.public_key_bytes(), restored.public_key_bytes());
+
+        let win_id = DeviceIdentity::generate("windows-11223344").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let token = "ts:6801320090601502:example.tailnet".to_string();
+        let server_token = token.clone();
+        let server = thread::spawn(move || {
+            // Attempt 1: wrong token rejected
+            let (s1, _) = listener.accept().unwrap();
+            assert!(tailscale_connect_server(s1, &restored, &server_token).is_err());
+            // Attempt 2: matching token succeeds & exchanges encrypted frame
+            let (s2, _) = listener.accept().unwrap();
+            let (peer, mut chan) = tailscale_connect_server(s2, &restored, &server_token).unwrap();
+            assert_eq!(peer.device_id, "windows-11223344");
+            let msg = chan.recv_frame().unwrap();
+            assert_eq!(msg, b"hello-tailscale");
+            chan.send_frame(b"ack-tailscale").unwrap();
+        });
+
+        let c1 = TcpStream::connect(addr).unwrap();
+        assert!(tailscale_connect_client(c1, &win_id, "ts:999:wrong").is_err());
+
+        let c2 = TcpStream::connect(addr).unwrap();
+        let (peer, mut chan) = tailscale_connect_client(c2, &win_id, &token).unwrap();
+        assert_eq!(peer.device_id, "macos-aabbccdd");
+        chan.send_frame(b"hello-tailscale").unwrap();
+        assert_eq!(chan.recv_frame().unwrap(), b"ack-tailscale");
+
+        server.join().unwrap();
     }
 }

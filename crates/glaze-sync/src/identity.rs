@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SyncError;
 
@@ -52,6 +52,31 @@ impl DeviceIdentity {
     /// Returns the raw 32-byte public key.
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.public.to_bytes()
+    }
+
+    /// Returns a URL-safe unpadded base64 encoding of the 32-byte static secret for local persistence.
+    pub fn secret_key_b64u(&self) -> Zeroizing<String> {
+        let mut raw = self.secret.to_bytes();
+        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw));
+        raw.zeroize();
+        encoded
+    }
+
+    /// Parses a URL-safe unpadded base64 static secret into a zeroizing 32-byte array.
+    pub fn parse_secret_key_b64u(encoded: &str) -> Result<Zeroizing<[u8; 32]>, SyncError> {
+        let mut bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|e| SyncError::Crypto(format!("invalid base64url secret key: {e}")))?;
+        if bytes.len() != 32 {
+            bytes.zeroize();
+            return Err(SyncError::Crypto(
+                "secret key must be exactly 32 bytes".to_string(),
+            ));
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Ok(arr)
     }
 
     /// Returns the URL-safe unpadded base64 encoding of the 32-byte public key.

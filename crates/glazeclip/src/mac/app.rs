@@ -40,6 +40,7 @@ use crate::mac::panel::{
 use crate::mac::settings_window::{
     is_settings_window_open, open_settings_window, refresh_settings_window,
 };
+use crate::sync_engine::{SyncEngine, SyncStatusSnapshot};
 
 thread_local! {
     static PAUSE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
@@ -47,6 +48,36 @@ thread_local! {
     static LOGIN_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static VAULT_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static LAST_CHANGE_TOKEN: Cell<u64> = const { Cell::new(0) };
+    static LAST_SYNC_DIRTY_GEN: Cell<u64> = const { Cell::new(0) };
+    static SYNC_ENGINE: RefCell<Option<SyncEngine>> = const { RefCell::new(None) };
+}
+
+/// Returns the live Tailscale Auto-Sync status snapshot for `Settings → Sync & Updates`.
+pub fn sync_status() -> SyncStatusSnapshot {
+    SYNC_ENGINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(SyncEngine::status)
+            .unwrap_or_default()
+    })
+}
+
+/// Enables or disables live Tailscale Auto-Sync in the running background engine.
+pub fn set_tailscale_sync_enabled(enabled: bool) {
+    SYNC_ENGINE.with(|slot| {
+        if let Some(engine) = slot.borrow().as_ref() {
+            engine.set_enabled(enabled);
+        }
+    });
+}
+
+/// Triggers an immediate Tailscale peer discovery and bidirectional sync pass.
+pub fn trigger_sync_now() {
+    SYNC_ENGINE.with(|slot| {
+        if let Some(engine) = slot.borrow().as_ref() {
+            engine.sync_now();
+        }
+    });
 }
 
 define_class!(
@@ -189,7 +220,7 @@ define_class!(
 
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
-            trigger_copy_feedback(None, Some("GlazeClip v0.4.7 is up to date"));
+            trigger_copy_feedback(None, Some("GlazeClip v0.4.8 is up to date"));
             refresh_strip();
         }
 
@@ -623,6 +654,53 @@ fn start_clipboard_timer(
             sync_login_menu_state(ctrl.settings.launch_at_login);
         });
 
+        // Push newly captured / edited / deleted local clips over Tailscale immediately
+        let cur_dirty = with_controller(|ctrl| ctrl.sync_dirty_gen).unwrap_or(0);
+        if cur_dirty != LAST_SYNC_DIRTY_GEN.get() {
+            LAST_SYNC_DIRTY_GEN.set(cur_dirty);
+            SYNC_ENGINE.with(|slot| {
+                if let Some(engine) = slot.borrow().as_ref() {
+                    engine.notify_local_change();
+                }
+            });
+        }
+
+        // Drain incoming remote Tailscale sync batches and apply via AppController
+        let incoming_batches = SYNC_ENGINE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(SyncEngine::drain_incoming)
+                .unwrap_or_default()
+        });
+        let mut synced_toast: Option<String> = None;
+        for batch in incoming_batches {
+            let applied = with_controller(|ctrl| {
+                ctrl.apply_remote_sync_batch(
+                    &batch.changes,
+                    Some(&batch.peer),
+                    Some(backend.as_ref()),
+                )
+                .ok()
+                .flatten()
+                .map(|(origin, count)| (origin, count, ctrl.toast_message.clone()))
+            })
+            .flatten();
+            if let Some((_, count, toast)) = applied {
+                changed = true;
+                // Refresh change token immediately so Universal Clipboard write isn't re-captured
+                LAST_CHANGE_TOKEN.set(backend.change_token());
+                if count > 0 {
+                    synced_toast = toast;
+                }
+            }
+        }
+        if synced_toast.is_some() {
+            if let Some(msg) = synced_toast {
+                trigger_copy_feedback(None, Some(&msg));
+            }
+            refresh_settings_window();
+        }
+
         if changed {
             refresh_strip();
         }
@@ -643,6 +721,16 @@ pub fn run_app(controller: AppController) -> Result<(), String> {
     let thumbs_dir = controller.data_dir.join("thumbs");
     let fetch_links_on_boot = controller.settings.fetch_link_previews;
     let fetcher = LinkPreviewFetcher::new(Box::new(MacHttpTransport::new()), thumbs_dir);
+
+    // Start Zero-Config Tailscale Auto-Sync Engine (ADR-042)
+    let sync_data_dir = controller.data_dir.clone();
+    let sync_device_id = controller.device_id.clone();
+    let sync_secret = controller.device_identity.secret_key_b64u();
+    let sync_enabled = controller.settings.tailscale_auto_sync;
+    if let Ok(engine) = SyncEngine::start(sync_data_dir, sync_device_id, sync_secret, sync_enabled)
+    {
+        SYNC_ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
+    }
 
     install_controller(controller);
 

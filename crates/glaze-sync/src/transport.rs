@@ -508,3 +508,134 @@ pub fn connect_paired_client(
     let channel = EncryptedChannel::new(stream, keys.c2s_key, keys.s2c_key, true);
     Ok((expected_peer.clone(), channel))
 }
+
+/// Server-side zero-config Tailscale trust handshake (ADR-042).
+///
+/// The caller MUST verify `stream.peer_addr()` against [`crate::TailscaleSnapshot::verify_same_user_peer_ip`]
+/// before invoking this function. Runs ephemeral + static X25519 ECDH (`glazeclip-ts-v1`), binds
+/// mutual HMACs to `trust_token` (`"ts:<user_id>:<tailnet>"`), and returns an `EncryptedChannel`
+/// alongside the peer's authenticated `PeerInfo`.
+pub fn tailscale_connect_server(
+    mut stream: TcpStream,
+    identity: &DeviceIdentity,
+    trust_token: &str,
+) -> Result<(PeerInfo, EncryptedChannel), SyncError> {
+    let client_hello_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?;
+    let client_hello: HelloMsg = serde_json::from_slice(&client_hello_bytes)
+        .map_err(|e| SyncError::Protocol(format!("invalid ts client hello: {e}")))?;
+
+    let (server_eph_secret, server_eph_pub) = generate_ephemeral()?;
+    let server_hello = HelloMsg {
+        device_id: identity.device_id.clone(),
+        static_pk: identity.public_key_bytes(),
+        ephemeral_pk: server_eph_pub.to_bytes(),
+    };
+    let server_hello_bytes = serde_json::to_vec(&server_hello)
+        .map_err(|e| SyncError::Protocol(format!("serialize ts server hello: {e}")))?;
+    write_raw_frame(&mut stream, &server_hello_bytes, MAX_HANDSHAKE_FRAME_LEN)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"glazeclip-ts-v1");
+    hasher.update(&client_hello_bytes);
+    hasher.update(&server_hello_bytes);
+    let transcript_hash: [u8; 32] = hasher.finalize().into();
+
+    let client_eph_pub = PublicKey::from(client_hello.ephemeral_pk);
+    let client_static_pub = PublicKey::from(client_hello.static_pk);
+    let ee = server_eph_secret.diffie_hellman(&client_eph_pub);
+    let ss = identity.secret().diffie_hellman(&client_static_pub);
+
+    let mut ikm = [0u8; 64];
+    ikm[0..32].copy_from_slice(ee.as_bytes());
+    ikm[32..64].copy_from_slice(ss.as_bytes());
+    let keys = derive_keys(&ikm, &transcript_hash, b"glazeclip-ts-keys-v1")?;
+    ikm.zeroize();
+
+    let client_auth_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?;
+    let client_auth: AuthMsg = serde_json::from_slice(&client_auth_bytes)
+        .map_err(|e| SyncError::Protocol(format!("invalid ts client auth: {e}")))?;
+    verify_mac(
+        &keys.transcript_key,
+        b"ts-client",
+        trust_token.as_bytes(),
+        &client_auth.mac,
+    )
+    .map_err(|_| SyncError::Crypto("tailscale trust token mismatch".into()))?;
+
+    let server_mac = compute_mac(&keys.transcript_key, b"ts-server", trust_token.as_bytes())?;
+    let server_auth_bytes = serde_json::to_vec(&AuthMsg { mac: server_mac })
+        .map_err(|e| SyncError::Protocol(format!("serialize ts server auth: {e}")))?;
+    write_raw_frame(&mut stream, &server_auth_bytes, MAX_HANDSHAKE_FRAME_LEN)?;
+
+    let peer_addr = stream.peer_addr().ok();
+    let peer = PeerInfo {
+        device_id: client_hello.device_id,
+        public_key: client_hello.static_pk,
+        endpoints: peer_addr.into_iter().collect(),
+    };
+    let channel = EncryptedChannel::new(stream, keys.s2c_key, keys.c2s_key, false);
+    Ok((peer, channel))
+}
+
+/// Client-side zero-config Tailscale trust handshake (ADR-042).
+pub fn tailscale_connect_client(
+    mut stream: TcpStream,
+    identity: &DeviceIdentity,
+    trust_token: &str,
+) -> Result<(PeerInfo, EncryptedChannel), SyncError> {
+    let (client_eph_secret, client_eph_pub) = generate_ephemeral()?;
+    let client_hello = HelloMsg {
+        device_id: identity.device_id.clone(),
+        static_pk: identity.public_key_bytes(),
+        ephemeral_pk: client_eph_pub.to_bytes(),
+    };
+    let client_hello_bytes = serde_json::to_vec(&client_hello)
+        .map_err(|e| SyncError::Protocol(format!("serialize ts client hello: {e}")))?;
+    write_raw_frame(&mut stream, &client_hello_bytes, MAX_HANDSHAKE_FRAME_LEN)?;
+
+    let server_hello_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?;
+    let server_hello: HelloMsg = serde_json::from_slice(&server_hello_bytes)
+        .map_err(|e| SyncError::Protocol(format!("invalid ts server hello: {e}")))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"glazeclip-ts-v1");
+    hasher.update(&client_hello_bytes);
+    hasher.update(&server_hello_bytes);
+    let transcript_hash: [u8; 32] = hasher.finalize().into();
+
+    let server_eph_pub = PublicKey::from(server_hello.ephemeral_pk);
+    let server_static_pub = PublicKey::from(server_hello.static_pk);
+    let ee = client_eph_secret.diffie_hellman(&server_eph_pub);
+    let ss = identity.secret().diffie_hellman(&server_static_pub);
+
+    let mut ikm = [0u8; 64];
+    ikm[0..32].copy_from_slice(ee.as_bytes());
+    ikm[32..64].copy_from_slice(ss.as_bytes());
+    let keys = derive_keys(&ikm, &transcript_hash, b"glazeclip-ts-keys-v1")?;
+    ikm.zeroize();
+
+    let client_mac = compute_mac(&keys.transcript_key, b"ts-client", trust_token.as_bytes())?;
+    let client_auth_bytes = serde_json::to_vec(&AuthMsg { mac: client_mac })
+        .map_err(|e| SyncError::Protocol(format!("serialize ts client auth: {e}")))?;
+    write_raw_frame(&mut stream, &client_auth_bytes, MAX_HANDSHAKE_FRAME_LEN)?;
+
+    let server_auth_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?;
+    let server_auth: AuthMsg = serde_json::from_slice(&server_auth_bytes)
+        .map_err(|e| SyncError::Protocol(format!("invalid ts server auth: {e}")))?;
+    verify_mac(
+        &keys.transcript_key,
+        b"ts-server",
+        trust_token.as_bytes(),
+        &server_auth.mac,
+    )
+    .map_err(|_| SyncError::Crypto("tailscale server trust token mismatch".into()))?;
+
+    let peer_addr = stream.peer_addr().ok();
+    let peer = PeerInfo {
+        device_id: server_hello.device_id,
+        public_key: server_hello.static_pk,
+        endpoints: peer_addr.into_iter().collect(),
+    };
+    let channel = EncryptedChannel::new(stream, keys.c2s_key, keys.s2c_key, true);
+    Ok((peer, channel))
+}
