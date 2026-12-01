@@ -65,7 +65,7 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let header_size = read_u32_le(dib, 0)? as usize;
-    if header_size < 40 || header_size > dib.len() {
+    if !(40..=dib.len()).contains(&header_size) {
         return None;
     }
 
@@ -118,39 +118,38 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    let w_usize = width as usize;
+    let h_usize = height as usize;
     let bytes_per_pixel = usize::from(bit_count / 8);
-    let raw_stride = (width as usize).checked_mul(bytes_per_pixel)?;
-    let row_stride = (raw_stride + 3) & !3;
-    let needed = row_stride.checked_mul(height as usize)?;
+    let raw_stride = w_usize.checked_mul(bytes_per_pixel)?;
+    let row_stride = raw_stride.checked_next_multiple_of(4)?;
+    let needed = row_stride.checked_mul(h_usize)?;
     let pixels = dib.get(pixel_offset..pixel_offset.checked_add(needed)?)?;
 
-    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let pixel_count = w_usize.checked_mul(h_usize)?;
     let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
     let mut any_nonzero_alpha = false;
 
-    for dst_y in 0..height as usize {
+    for dst_y in 0..h_usize {
         let src_y = if bottom_up {
-            (height as usize) - 1 - dst_y
+            h_usize - 1 - dst_y
         } else {
             dst_y
         };
         let src_row = &pixels[src_y * row_stride..src_y * row_stride + raw_stride];
-        let dst_row = &mut rgba[dst_y * (width as usize) * 4..(dst_y + 1) * (width as usize) * 4];
+        let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
 
         if bit_count == 24 {
-            for x in 0..width as usize {
-                let s = x * 3;
-                let d = x * 4;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = 255;
+            for (src_px, dst_px) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = 255;
             }
             any_nonzero_alpha = true;
         } else if compression == BI_BITFIELDS {
-            for x in 0..width as usize {
-                let s = x * 4;
-                let px = u32::from_le_bytes(src_row[s..s + 4].try_into().ok()?);
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let px = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
                 let a = if a_mask != 0 {
                     extract_masked_channel(px, a_mask)
                 } else {
@@ -159,24 +158,21 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
                 if a != 0 {
                     any_nonzero_alpha = true;
                 }
-                let d = x * 4;
-                dst_row[d] = extract_masked_channel(px, r_mask);
-                dst_row[d + 1] = extract_masked_channel(px, g_mask);
-                dst_row[d + 2] = extract_masked_channel(px, b_mask);
-                dst_row[d + 3] = a;
+                dst_px[0] = extract_masked_channel(px, r_mask);
+                dst_px[1] = extract_masked_channel(px, g_mask);
+                dst_px[2] = extract_masked_channel(px, b_mask);
+                dst_px[3] = a;
             }
         } else {
-            for x in 0..width as usize {
-                let s = x * 4;
-                let d = x * 4;
-                let a = src_row[s + 3];
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let a = src_px[3];
                 if a != 0 {
                     any_nonzero_alpha = true;
                 }
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = a;
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = a;
             }
         }
     }
@@ -301,7 +297,7 @@ mod tests {
         let info = reader.next_frame(&mut out).unwrap();
         assert_eq!((info.width, info.height), (2, 2));
         // Top-left pixel is opaque Red (255, 0, 0, 255)
-        assert_eq!(&out[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&out[..4], &[255, 0, 0, 255]);
         // Bottom-left pixel is opaque Blue (0, 0, 255, 255)
         assert_eq!(&out[8..12], &[0, 0, 255, 255]);
 
