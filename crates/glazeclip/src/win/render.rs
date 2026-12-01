@@ -4838,12 +4838,7 @@ unsafe fn decode_image_file_pbgra(
 unsafe fn decode_via_wic(factory: &IWICImagingFactory, path: &str) -> Option<(u32, u32, Vec<u8>)> {
     let wide = HSTRING::from(path);
     let decoder = factory
-        .CreateDecoderFromFilename(
-            &wide,
-            None,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad,
-        )
+        .CreateDecoderFromFilename(&wide, None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)
         .ok()?;
     let frame = decoder.GetFrame(0).ok()?;
     let converter = factory.CreateFormatConverter().ok()?;

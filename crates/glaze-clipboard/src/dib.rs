@@ -148,12 +148,7 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         } else if compression == BI_BITFIELDS {
             for x in 0..width as usize {
                 let s = x * 4;
-                let px = u32::from_le_bytes([
-                    src_row[s],
-                    src_row[s + 1],
-                    src_row[s + 2],
-                    src_row[s + 3],
-                ]);
+                let px = u32::from_le_bytes(src_row[s..s + 4].try_into().ok()?);
                 let a = if a_mask != 0 {
                     extract_masked_channel(px, a_mask)
                 } else {

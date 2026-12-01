@@ -36,7 +36,7 @@ impl WinHttpHandle {
         }
     }
 
-    fn as_ptr(&self) -> *const c_void {
+    fn as_ptr(&self) -> *mut c_void {
         self.0
     }
 }
@@ -203,7 +203,7 @@ impl WinHttpTransport {
                 PCWSTR::null(),
                 Some((&mut status_code as *mut u32).cast()),
                 &mut status_len,
-                None,
+                std::ptr::null_mut(),
             )
             .map_err(|e| format!("WinHttpQueryHeaders(status) failed: {e}"))?;
 
