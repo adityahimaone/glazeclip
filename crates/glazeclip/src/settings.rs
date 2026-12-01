@@ -99,6 +99,154 @@ const fn default_true() -> bool {
     true
 }
 
+/// Customizable global hotkey for opening the GlazeClip dock on Windows (`RegisterHotKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowsHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    /// Win32 Virtual-Key code (e.g. `0x56` = `'V'`, `0x20` = `Space`, `0x70..=0x7B` = `F1..F12`).
+    pub vk: u32,
+}
+
+impl Default for WindowsHotkey {
+    fn default() -> Self {
+        Self {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            vk: b'V' as u32,
+        }
+    }
+}
+
+impl WindowsHotkey {
+    /// Quick-select hotkey presets exposed in Windows `Settings -> General`.
+    pub const fn presets() -> [(&'static str, Self); 4] {
+        [
+            (
+                "Ctrl+Shift+V",
+                Self {
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                    win: false,
+                    vk: b'V' as u32,
+                },
+            ),
+            (
+                "Alt+Space",
+                Self {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                    vk: 0x20,
+                },
+            ),
+            (
+                "Ctrl+Alt+V",
+                Self {
+                    ctrl: true,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                    vk: b'V' as u32,
+                },
+            ),
+            (
+                "Alt+V",
+                Self {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                    vk: b'V' as u32,
+                },
+            ),
+        ]
+    }
+
+    /// Safe session-only fallback hotkeys attempted on startup if the configured hotkey is busy.
+    pub const fn startup_fallbacks() -> [Self; 2] {
+        [
+            Self {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+                vk: b'V' as u32,
+            },
+            Self {
+                ctrl: false,
+                alt: true,
+                shift: true,
+                win: false,
+                vk: b'V' as u32,
+            },
+        ]
+    }
+
+    /// Returns a human-readable key name for supported Win32 Virtual-Key codes.
+    pub fn key_label(vk: u32) -> Option<String> {
+        match vk {
+            0x41..=0x5A => Some((vk as u8 as char).to_string()),
+            0x30..=0x39 => Some((vk as u8 as char).to_string()),
+            0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
+            0x20 => Some("Space".to_string()),
+            0x2D => Some("Insert".to_string()),
+            0x24 => Some("Home".to_string()),
+            0x23 => Some("End".to_string()),
+            0xC0 => Some("`".to_string()),
+            0xBD => Some("-".to_string()),
+            0xBB => Some("=".to_string()),
+            0xDB => Some("[".to_string()),
+            0xDD => Some("]".to_string()),
+            0xBA => Some(";".to_string()),
+            0xDE => Some("'".to_string()),
+            0xBC => Some(",".to_string()),
+            0xBE => Some(".".to_string()),
+            0xBF => Some("/".to_string()),
+            0xDC => Some("\\".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Validates that the shortcut uses a supported non-modifier key and safe modifier combination.
+    pub fn is_valid(self) -> bool {
+        if Self::key_label(self.vk).is_none() {
+            return false;
+        }
+        let has_primary_mod = self.ctrl || self.alt || self.win;
+        if has_primary_mod {
+            return true;
+        }
+        // Disallow Shift-only bindings on normal typing keys (allow F1..F12 / Insert / Home / End).
+        self.shift && matches!(self.vk, 0x70..=0x7B | 0x2D | 0x24 | 0x23)
+    }
+
+    /// Formats the shortcut as e.g. `"Ctrl+Shift+V"` or `"Alt+Space"`.
+    pub fn display_label(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.win {
+            parts.push("Win".to_string());
+        }
+        parts.push(Self::key_label(self.vk).unwrap_or_else(|| format!("0x{:02X}", self.vk)));
+        parts.join("+")
+    }
+}
+
 /// User-configurable GlazeClip preferences persisted as JSON in `history.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +282,9 @@ pub struct AppSettings {
     /// Automatically write newly arrived remote synced clips to the active OS clipboard for instant paste (ADR-042).
     #[serde(default = "default_true")]
     pub universal_clipboard: bool,
+    /// Customizable Windows global hotkey to toggle the dock (default: `Ctrl+Shift+V`).
+    #[serde(default)]
+    pub windows_hotkey: WindowsHotkey,
 }
 
 impl Default for AppSettings {
@@ -158,6 +309,7 @@ impl Default for AppSettings {
             mask_vault_secrets: true,
             tailscale_auto_sync: true,
             universal_clipboard: true,
+            windows_hotkey: WindowsHotkey::default(),
         }
     }
 }
@@ -224,10 +376,60 @@ mod tests {
             mask_vault_secrets: false,
             tailscale_auto_sync: false,
             universal_clipboard: false,
+            windows_hotkey: WindowsHotkey {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                win: false,
+                vk: 0x20,
+            },
         };
         custom.save_to_store(&store).unwrap();
         let loaded = AppSettings::load_from_store(&store);
         assert_eq!(loaded, custom);
+        assert_eq!(loaded.windows_hotkey.display_label(), "Alt+Space");
+    }
+
+    #[test]
+    fn windows_hotkey_validation_and_labels() {
+        let def = WindowsHotkey::default();
+        assert!(def.is_valid());
+        assert_eq!(def.display_label(), "Ctrl+Shift+V");
+
+        for (label, preset) in WindowsHotkey::presets() {
+            assert!(preset.is_valid());
+            assert_eq!(preset.display_label(), label);
+        }
+
+        // Reject bare key or Shift+letter
+        let shift_a = WindowsHotkey {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            win: false,
+            vk: b'A' as u32,
+        };
+        assert!(!shift_a.is_valid());
+
+        let bare_v = WindowsHotkey {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: b'V' as u32,
+        };
+        assert!(!bare_v.is_valid());
+
+        // Allow Shift+F8 and Ctrl+Alt+`
+        let shift_f8 = WindowsHotkey {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            win: false,
+            vk: 0x77,
+        };
+        assert!(shift_f8.is_valid());
+        assert_eq!(shift_f8.display_label(), "Shift+F8");
     }
 
     #[test]

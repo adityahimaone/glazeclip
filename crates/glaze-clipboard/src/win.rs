@@ -3,7 +3,8 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use glaze_core::model::{PrivacyMarkers, RawClipboardPayload};
 use windows::core::{PCWSTR, PWSTR};
@@ -20,7 +21,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -41,10 +44,21 @@ struct OpenClipboardGuard;
 
 impl OpenClipboardGuard {
     fn open() -> Result<Self, String> {
-        // SAFETY: Opening the clipboard with a null HWND associates it with the current task.
-        unsafe { OpenClipboard(HWND::default()) }
-            .map(|_| Self)
-            .map_err(|e| format!("OpenClipboard failed: {e}"))
+        // Retry briefly when another app (or Windows Clipboard History) momentarily holds the lock.
+        let mut last_err = String::new();
+        for attempt in 0..6 {
+            // SAFETY: Opening the clipboard with a null HWND associates it with the current task.
+            match unsafe { OpenClipboard(HWND::default()) } {
+                Ok(()) => return Ok(Self),
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < 5 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(format!("OpenClipboard failed: {last_err}"))
     }
 }
 
@@ -386,14 +400,23 @@ impl ClipboardBackend for WinClipboardBackend {
             },
         };
 
-        let inputs = [
-            key_event(VK_CONTROL, false),
-            key_event(VK_V, false),
-            key_event(VK_V, true),
-            key_event(VK_CONTROL, true),
+        let mut inputs = Vec::with_capacity(12);
+        // Release any physically held Shift/Alt/Win modifiers (e.g., Shift+Enter or Ctrl+Shift+1..9)
+        // so the target window receives a clean Ctrl+V instead of Ctrl+Shift+V / Ctrl+Alt+V.
+        let conflicting_mods = [
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
         ];
+        for vk in conflicting_mods {
+            if (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0 {
+                inputs.push(key_event(vk, true));
+            }
+        }
+        inputs.push(key_event(VK_CONTROL, false));
+        inputs.push(key_event(VK_V, false));
+        inputs.push(key_event(VK_V, true));
+        inputs.push(key_event(VK_CONTROL, true));
 
-        // SAFETY: `inputs` is a valid contiguous array of `INPUT` structs.
+        // SAFETY: `inputs` is a valid contiguous slice of `INPUT` structs.
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {
             return Err(format!(

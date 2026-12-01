@@ -1162,6 +1162,14 @@ impl AppController {
         self.vault_preview_cache.clear();
     }
 
+    /// Returns the already-decrypted RAM-only safe preview for `item_id` if revealed and cached.
+    pub fn cached_vault_preview(&self, item_id: &str) -> Option<&str> {
+        if !self.is_vault_item_revealed(item_id) {
+            return None;
+        }
+        self.vault_preview_cache.get(item_id).map(|v| v.as_str())
+    }
+
     /// Returns a bounded Smart Safe Preview (`<= 2` lines, `<= 36` chars) for an unlocked and
     /// currently revealed Vault item, decrypting on demand into a RAM-only `Zeroizing<String>`.
     /// Never logs or persists decrypted text to disk.
@@ -1506,6 +1514,11 @@ impl AppController {
 
     pub fn set_haptics_enabled(&mut self, val: bool) {
         self.settings.haptics_enabled = val;
+        let _ = self.save_settings();
+    }
+
+    pub fn set_windows_hotkey(&mut self, hotkey: crate::settings::WindowsHotkey) {
+        self.settings.windows_hotkey = hotkey;
         let _ = self.save_settings();
     }
 

@@ -200,7 +200,8 @@ pub fn run(controller: AppController) -> Result<(), String> {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        // Exit cleanly on both WM_QUIT (0) and Win32 error (-1).
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
 

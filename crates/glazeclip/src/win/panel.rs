@@ -18,6 +18,7 @@ use glaze_core::theme::{
     CornerMask, GlazeTheme, PanelEdge, PanelFrameMode, ShelfDensity, ThemePalette,
 };
 use glaze_core::transform::TextTransform;
+use glaze_crypto::Argon2Params;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -25,8 +26,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor,
-    ValidateRect, HDC, HGDIOBJ,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -37,16 +39,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, GetClientRect, GetForegroundWindow, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_TOPALIGN,
-    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_NOACTIVATE,
+    DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetParent,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA,
+    GWLP_WNDPROC, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_TOPALIGN, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 
@@ -79,6 +81,8 @@ const EDIT_ACTION_INLINE_CANCEL: usize = 4;
 const EDIT_ACTION_RENAME_SAVE: usize = 5;
 const EDIT_ACTION_RENAME_CANCEL: usize = 6;
 const EDIT_ACTION_SEARCH_COPY: usize = 7;
+const EDIT_ACTION_VAULT_UNLOCK: usize = 8;
+const EDIT_ACTION_VAULT_CANCEL: usize = 9;
 
 /// On-demand 8ms (~120 Hz) Win32 timer ID for active springs/shimmer/toast (`KillTimer` on settle).
 const ANIM_TIMER_ID: usize = 9001;
@@ -87,6 +91,7 @@ const ANIM_TIMER_ID: usize = 9001;
 const SEARCH_EDIT_ID: usize = 1001;
 const INLINE_EDIT_ID: usize = 1002;
 const RENAME_EDIT_ID: usize = 1003;
+const VAULT_PASS_EDIT_ID: usize = 1004;
 
 /// PastePal-style card context menu command IDs.
 const CMD_CARD_COPY: usize = 3001;
@@ -267,12 +272,14 @@ pub struct PanelContext {
     pub search_edit: Mutex<Option<HWND>>,
     pub inline_edit: Mutex<Option<HWND>>,
     pub rename_edit: Mutex<Option<HWND>>,
+    pub vault_edit: Mutex<Option<HWND>>,
     pub orig_edit_wndproc: Mutex<Option<isize>>,
     pub edit_bg_brush: Mutex<Option<isize>>,
     pub edit_bg_is_light: AtomicBool,
     pub context_menu_clip_index: Mutex<Option<usize>>,
     pub context_menu_collections: Mutex<Vec<String>>,
     pub context_menu_pinboard_id: Mutex<Option<String>>,
+    pub menu_open: AtomicBool,
     pub anim_timer_active: AtomicBool,
     pub last_anim_tick: Mutex<Option<Instant>>,
     pub mouse_tracking: AtomicBool,
@@ -316,12 +323,14 @@ impl PanelWindow {
             search_edit: Mutex::new(None),
             inline_edit: Mutex::new(None),
             rename_edit: Mutex::new(None),
+            vault_edit: Mutex::new(None),
             orig_edit_wndproc: Mutex::new(None),
             edit_bg_brush: Mutex::new(None),
             edit_bg_is_light: AtomicBool::new(false),
             context_menu_clip_index: Mutex::new(None),
             context_menu_collections: Mutex::new(Vec::new()),
             context_menu_pinboard_id: Mutex::new(None),
+            menu_open: AtomicBool::new(false),
             anim_timer_active: AtomicBool::new(false),
             last_anim_tick: Mutex::new(None),
             mouse_tracking: AtomicBool::new(false),
@@ -343,13 +352,23 @@ impl PanelWindow {
             };
             let _ = RegisterClassW(&wc);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let (x, y, w, h) =
-                compute_dock_rect(screen_w, screen_h, theme, edge, frame_mode, density);
+            let work = active_monitor_work_area();
+            let (rx, ry, w, h) = compute_dock_rect(
+                (work.right - work.left).max(320),
+                (work.bottom - work.top).max(240),
+                theme,
+                edge,
+                frame_mode,
+                density,
+            );
+            let x = work.left + rx;
+            let y = work.top + ry;
 
+            // Omit WS_EX_NOACTIVATE so keyboard navigation, Ctrl+1..9, Search, Vault input,
+            // and WM_ACTIVATE(WA_INACTIVE) click-outside dismiss work natively on Windows.
+            // Direct Auto-Paste cleanly restores `prev_foreground` before sending Ctrl+V.
             let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name,
                 w!("GlazeClip"),
                 WS_POPUP,
@@ -444,6 +463,31 @@ impl PanelWindow {
                 *guard = Some(rename_hwnd);
             }
 
+            // 4. Masked native Win32 EDIT for Vault Master Password / Recovery Passkey unlock
+            let vault_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WINDOW_STYLE((ES_AUTOHSCROLL | ES_PASSWORD) as u32),
+                40,
+                60,
+                260,
+                22,
+                hwnd,
+                HMENU(VAULT_PASS_EDIT_ID as *mut c_void),
+                hinstance,
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW(vault EDIT) failed: {e}"))?;
+            SetWindowLongPtrW(
+                vault_hwnd,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            );
+            if let Ok(mut guard) = context.vault_edit.lock() {
+                *guard = Some(vault_hwnd);
+            }
+
             let (_, _, corner_mask) = ThemePalette::resolve_geometry(theme, edge, frame_mode);
             apply_dwm_corner_preference(hwnd, corner_mask == CornerMask::all());
             let acrylic_ok = apply_dwm_glass(hwnd, true, false);
@@ -498,17 +542,18 @@ impl PanelWindow {
         }
     }
 
-    /// Shows the panel without stealing focus from the target application.
+    /// Shows and activates the panel so keyboard shortcuts and click-outside dismiss work natively,
+    /// while preserving `prev_foreground` for Direct Auto-Paste.
     pub fn show(&self) {
         self.apply_dock_layout();
         unsafe {
             let fg = GetForegroundWindow();
-            if !fg.0.is_null() && fg != self.hwnd {
+            if !is_ignorable_foreground(fg, self.hwnd) {
                 if let Ok(mut prev) = self.context.prev_foreground.lock() {
                     *prev = Some(fg);
                 }
             }
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND(-1isize as *mut c_void), // HWND_TOPMOST
@@ -516,8 +561,10 @@ impl PanelWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE,
             );
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
         }
         self.request_repaint();
     }
@@ -608,16 +655,63 @@ unsafe fn maybe_hide_after_copy(hwnd: HWND, ctx: &PanelContext) {
     }
 }
 
-unsafe fn hide_overlay_edits(ctx: &PanelContext) {
-    if let Ok(g) = ctx.inline_edit.lock() {
-        if let Some(h) = *g {
-            let _ = ShowWindow(h, SW_HIDE);
+/// Returns the taskbar-excluded work area (`rcWork`) of the monitor containing the mouse cursor.
+unsafe fn active_monitor_work_area() -> RECT {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_ok() {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
         }
     }
-    if let Ok(g) = ctx.rename_edit.lock() {
-        if let Some(h) = *g {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+    RECT {
+        left: 0,
+        top: 0,
+        right: GetSystemMetrics(SM_CXSCREEN),
+        bottom: GetSystemMetrics(SM_CYSCREEN),
+    }
+}
+
+/// Returns `true` for GlazeClip's own windows or Windows Taskbar/Tray shell windows that should
+/// never overwrite the user's real paste target in `prev_foreground`.
+unsafe fn is_ignorable_foreground(fg: HWND, panel_hwnd: HWND) -> bool {
+    if fg.0.is_null() || fg == panel_hwnd {
+        return true;
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(fg, &mut buf) as usize;
+    if len == 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len]);
+    matches!(
+        class.as_str(),
+        "GlazeClipPanelClass"
+            | "GlazeClipSettingsClass"
+            | "GlazeClipTrayClass"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+unsafe fn hide_overlay_edits(ctx: &PanelContext) {
+    let inline = ctx.inline_edit.lock().ok().and_then(|g| *g);
+    let rename = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    let vault = ctx.vault_edit.lock().ok().and_then(|g| *g);
+    if let Some(h) = inline {
+        let _ = ShowWindow(h, SW_HIDE);
+    }
+    if let Some(h) = rename {
+        let _ = ShowWindow(h, SW_HIDE);
+    }
+    if let Some(h) = vault {
+        let _ = ShowWindow(h, SW_HIDE);
     }
 }
 
@@ -633,78 +727,108 @@ unsafe fn sync_search_edit_hwnd(ctx: &PanelContext) {
         .map(|r| (r.search_edit_rect(), r.search_width_progress()))
         .unwrap_or((None, 0.0));
 
-    if let Ok(guard) = ctx.search_edit.lock() {
-        if let Some(edit) = *guard {
-            if let Some(r) = edit_rect {
-                let w = (r.right - r.left).max(16.0) as i32;
-                let h = (r.bottom - r.top).max(16.0) as i32;
-                let _ = SetWindowPos(
-                    edit,
-                    None,
-                    r.left as i32,
-                    r.top as i32,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            let show = search_expanded || progress >= 0.25;
-            let _ = ShowWindow(edit, if show { SW_SHOW } else { SW_HIDE });
+    let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        if let Some(r) = edit_rect {
+            let w = (r.right - r.left).max(16.0) as i32;
+            let h = (r.bottom - r.top).max(16.0) as i32;
+            let _ = SetWindowPos(
+                edit,
+                None,
+                r.left as i32,
+                r.top as i32,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
+        let show = search_expanded || progress >= 0.25;
+        let _ = ShowWindow(edit, if show { SW_SHOW } else { SW_HIDE });
     }
 }
 
 unsafe fn sync_overlay_edits_hwnd(ctx: &PanelContext) {
-    let edit_open = ctx
+    let (edit_open, vault_locked_open) = ctx
         .controller
         .lock()
-        .map(|c| c.edit_clip_id.is_some())
-        .unwrap_or(false);
-    let (rename_open, overlay_rect) = ctx
+        .map(|c| {
+            (
+                c.edit_clip_id.is_some(),
+                c.active_tab == ActiveTab::Vault && c.vault_session.is_locked(),
+            )
+        })
+        .unwrap_or((false, false));
+    let (rename_open, overlay_rect, vault_rect) = ctx
         .renderer
         .lock()
-        .map(|r| (r.pinboard_rename_id.is_some(), r.overlay_edit_rect()))
-        .unwrap_or((false, None));
+        .map(|r| {
+            (
+                r.pinboard_rename_id.is_some(),
+                r.overlay_edit_rect(),
+                r.vault_edit_rect(),
+            )
+        })
+        .unwrap_or((false, None, None));
 
-    if let Ok(g) = ctx.inline_edit.lock() {
-        if let Some(h) = *g {
-            if edit_open && !rename_open {
-                if let Some(r) = overlay_rect {
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        r.left as i32,
-                        r.top as i32,
-                        (r.right - r.left).max(40.0) as i32,
-                        (r.bottom - r.top).max(24.0) as i32,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                let _ = ShowWindow(h, SW_SHOW);
-            } else {
-                let _ = ShowWindow(h, SW_HIDE);
+    let inline_hwnd = ctx.inline_edit.lock().ok().and_then(|g| *g);
+    if let Some(h) = inline_hwnd {
+        if edit_open && !rename_open {
+            if let Some(r) = overlay_rect {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    r.left as i32,
+                    r.top as i32,
+                    (r.right - r.left).max(40.0) as i32,
+                    (r.bottom - r.top).max(24.0) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
+            let _ = ShowWindow(h, SW_SHOW);
+        } else {
+            let _ = ShowWindow(h, SW_HIDE);
         }
     }
 
-    if let Ok(g) = ctx.rename_edit.lock() {
-        if let Some(h) = *g {
-            if rename_open {
-                if let Some(r) = overlay_rect {
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        r.left as i32,
-                        r.top as i32,
-                        (r.right - r.left).max(60.0) as i32,
-                        (r.bottom - r.top).max(18.0) as i32,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
+    let rename_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    if let Some(h) = rename_hwnd {
+        if rename_open {
+            if let Some(r) = overlay_rect {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    r.left as i32,
+                    r.top as i32,
+                    (r.right - r.left).max(60.0) as i32,
+                    (r.bottom - r.top).max(18.0) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(h, SW_SHOW);
+        } else {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+
+    let vault_hwnd = ctx.vault_edit.lock().ok().and_then(|g| *g);
+    if let Some(h) = vault_hwnd {
+        if vault_locked_open && !rename_open && !edit_open {
+            if let Some(r) = vault_rect {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    r.left as i32,
+                    r.top as i32,
+                    (r.right - r.left).max(80.0) as i32,
+                    (r.bottom - r.top).max(20.0) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 let _ = ShowWindow(h, SW_SHOW);
             } else {
                 let _ = ShowWindow(h, SW_HIDE);
             }
+        } else {
+            let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
@@ -806,13 +930,12 @@ unsafe fn open_inline_edit_for_index(hwnd: HWND, ctx: &PanelContext, idx: usize)
         if let Ok(mut r) = ctx.renderer.lock() {
             r.pinboard_rename_id = None;
         }
-        if let Ok(g) = ctx.inline_edit.lock() {
-            if let Some(edit) = *g {
-                let wide = HSTRING::from(text.as_str());
-                let _ = SetWindowTextW(edit, &wide);
-                let _ = ShowWindow(edit, SW_SHOW);
-                let _ = SetFocus(edit);
-            }
+        let edit_hwnd = ctx.inline_edit.lock().ok().and_then(|g| *g);
+        if let Some(edit) = edit_hwnd {
+            let wide = HSTRING::from(text.as_str());
+            let _ = SetWindowTextW(edit, &wide);
+            let _ = ShowWindow(edit, SW_SHOW);
+            let _ = SetFocus(edit);
         }
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -873,15 +996,53 @@ unsafe fn open_pinboard_rename(hwnd: HWND, ctx: &PanelContext, col_id: String) {
     if let Ok(mut r) = ctx.renderer.lock() {
         r.pinboard_rename_id = Some(col_id);
     }
-    if let Ok(g) = ctx.rename_edit.lock() {
-        if let Some(edit) = *g {
-            let wide = HSTRING::from(current_name.as_str());
-            let _ = SetWindowTextW(edit, &wide);
-            let _ = ShowWindow(edit, SW_SHOW);
-            let _ = SetFocus(edit);
-        }
+    let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        let wide = HSTRING::from(current_name.as_str());
+        let _ = SetWindowTextW(edit, &wide);
+        let _ = ShowWindow(edit, SW_SHOW);
+        let _ = SetFocus(edit);
     }
     let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn attempt_vault_unlock(hwnd: HWND, ctx: &PanelContext) {
+    let vault_hwnd = ctx.vault_edit.lock().ok().and_then(|g| *g);
+    let Some(edit) = vault_hwnd else {
+        return;
+    };
+    let secret = read_window_text(edit);
+    let _ = SetWindowTextW(edit, w!(""));
+    if secret.trim().is_empty() {
+        return;
+    }
+
+    let result = if let Ok(mut ctrl) = ctx.controller.lock() {
+        let res = ctrl.unlock_vault_with_secret_input(&secret, Argon2Params::default());
+        match res {
+            Ok(_) => {
+                // Populate safe previews if Reveal All is enabled by default
+                if ctrl.vault_reveal_all {
+                    for i in 0..ctrl.vault_items.len() {
+                        let _ = ctrl.vault_item_safe_preview(i);
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                ctrl.toast_message = Some(err.clone());
+                Err(err)
+            }
+        }
+    } else {
+        Err("controller lock unavailable".to_string())
+    };
+
+    if result.is_ok() {
+        let _ = ShowWindow(edit, SW_HIDE);
+        let _ = SetFocus(hwnd);
+    }
+    trigger_panel_celebration(hwnd, ctx, None, None);
 }
 
 unsafe fn save_pinboard_rename(hwnd: HWND, ctx: &PanelContext) {
@@ -961,8 +1122,13 @@ unsafe extern "system" fn edit_subclass_proc(
                 );
                 return LRESULT(0);
             }
+            // Allow instant Ctrl+1..Ctrl+9 quick-paste even while typing inside Search
+            if ctrl_down && (b'1' as u16..=b'9' as u16).contains(&vk) {
+                let _ = PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
+                return LRESULT(0);
+            }
             // Smart Search-Aware Ctrl+C (ADR-038): when no text is selected in Search, copy active clip.
-            if vk == b'C' as u16 && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+            if vk == b'C' as u16 && ctrl_down {
                 const EM_GETSEL: u32 = 0x00B0;
                 let mut sel_start: u32 = 0;
                 let mut sel_end: u32 = 0;
@@ -1020,6 +1186,25 @@ unsafe extern "system" fn edit_subclass_proc(
                 );
                 return LRESULT(0);
             }
+        } else if ctrl_id == VAULT_PASS_EDIT_ID {
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_VAULT_CANCEL),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                let _ = PostMessageW(
+                    parent,
+                    WM_GLAZE_EDIT_ACTION,
+                    WPARAM(EDIT_ACTION_VAULT_UNLOCK),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
         }
     }
 
@@ -1058,9 +1243,17 @@ unsafe fn apply_dock_layout_hwnd(hwnd: HWND, ctx: &PanelContext) {
             PanelEdge::Bottom.docked_corners(),
         ));
 
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
-    let (x, y, w, h) = compute_dock_rect(screen_w, screen_h, theme, edge, frame_mode, density);
+    let work = active_monitor_work_area();
+    let (rx, ry, w, h) = compute_dock_rect(
+        (work.right - work.left).max(320),
+        (work.bottom - work.top).max(240),
+        theme,
+        edge,
+        frame_mode,
+        density,
+    );
+    let x = work.left + rx;
+    let y = work.top + ry;
     let _ = SetWindowPos(
         hwnd,
         HWND(-1isize as *mut c_void),
@@ -1251,6 +1444,8 @@ unsafe fn show_pinboard_context_menu(
         y: client_y,
     };
     let _ = ClientToScreen(hwnd, &mut pt);
+    ctx.menu_open.store(true, Ordering::Relaxed);
+    let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -1260,6 +1455,8 @@ unsafe fn show_pinboard_context_menu(
         hwnd,
         None,
     );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    ctx.menu_open.store(false, Ordering::Relaxed);
     let _ = DestroyMenu(menu);
 }
 
@@ -1446,6 +1643,8 @@ unsafe fn show_card_context_menu(
         y: client_y,
     };
     let _ = ClientToScreen(hwnd, &mut pt);
+    ctx.menu_open.store(true, Ordering::Relaxed);
+    let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -1455,7 +1654,29 @@ unsafe fn show_card_context_menu(
         hwnd,
         None,
     );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    ctx.menu_open.store(false, Ordering::Relaxed);
     let _ = DestroyMenu(menu);
+}
+
+/// Restores focus to the previous target window and waits briefly until Windows completes the
+/// foreground switch so `SendInput(Ctrl+V)` lands reliably in the target app.
+unsafe fn restore_foreground_for_paste(ctx: &PanelContext) {
+    let prev = ctx.prev_foreground.lock().ok().and_then(|g| *g);
+    let Some(target) = prev else {
+        return;
+    };
+    if target.0.is_null() {
+        return;
+    }
+    let _ = SetForegroundWindow(target);
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(10));
+        if GetForegroundWindow() == target {
+            thread::sleep(Duration::from_millis(15));
+            return;
+        }
+    }
 }
 
 /// Pastes clip at `slot` immediately via `AppController::paste_clip_by_index`.
@@ -1478,11 +1699,7 @@ unsafe fn perform_paste_index(hwnd: HWND, ctx: &PanelContext, slot: usize, shift
     if should_hide {
         hide_panel_hwnd(hwnd, ctx);
     }
-    if let Some(prev) = ctx.prev_foreground.lock().ok().and_then(|g| *g) {
-        if !prev.0.is_null() {
-            let _ = SetForegroundWindow(prev);
-        }
-    }
+    restore_foreground_for_paste(ctx);
 
     if let Ok(mut ctrl) = ctx.controller.lock() {
         let _ = ctrl.paste_clip_by_index(slot, shift_held, ctx.clipboard.as_ref());
@@ -1509,11 +1726,7 @@ unsafe fn perform_paste_next_queue(hwnd: HWND, ctx: &PanelContext, shift_held: b
     if should_hide {
         hide_panel_hwnd(hwnd, ctx);
     }
-    if let Some(prev) = ctx.prev_foreground.lock().ok().and_then(|g| *g) {
-        if !prev.0.is_null() {
-            let _ = SetForegroundWindow(prev);
-        }
-    }
+    restore_foreground_for_paste(ctx);
     if let Ok(mut ctrl) = ctx.controller.lock() {
         let _ = ctrl.paste_next_in_queue(shift_held, ctx.clipboard.as_ref());
     }
@@ -1532,21 +1745,20 @@ unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
     if let Ok(mut r) = ctx.renderer.lock() {
         r.set_search_expanded(true, reduce_motion);
     }
-    if let Ok(guard) = ctx.search_edit.lock() {
-        if let Some(edit) = *guard {
-            let _ = ShowWindow(edit, SW_SHOW);
-            let _ = SetFocus(edit);
-        }
+    let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        let _ = ShowWindow(edit, SW_SHOW);
+        let _ = SetFocus(edit);
     }
     wake_anim_timer(hwnd, ctx);
 }
 
 unsafe fn collapse_search(hwnd: HWND, ctx: &PanelContext, clear_text: bool) {
     if clear_text {
-        if let Ok(guard) = ctx.search_edit.lock() {
-            if let Some(edit) = *guard {
-                let _ = SetWindowTextW(edit, w!(""));
-            }
+        // Drop `search_edit` lock BEFORE `SetWindowTextW` (which synchronously fires EN_CHANGE).
+        let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+        if let Some(edit) = edit_hwnd {
+            let _ = SetWindowTextW(edit, w!(""));
         }
     }
     let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -1606,10 +1818,10 @@ unsafe extern "system" fn panel_wnd_proc(
                         .map(|c| !c.search_query.is_empty())
                         .unwrap_or(false);
                     if has_query {
-                        if let Ok(guard) = ctx.search_edit.lock() {
-                            if let Some(edit) = *guard {
-                                let _ = SetWindowTextW(edit, w!(""));
-                            }
+                        // Drop `search_edit` lock BEFORE `SetWindowTextW` to avoid EN_CHANGE deadlock.
+                        let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+                        if let Some(edit) = edit_hwnd {
+                            let _ = SetWindowTextW(edit, w!(""));
                         }
                         if let Ok(mut ctrl) = ctx.controller.lock() {
                             let _ = ctrl.set_search_query(String::new());
@@ -1639,6 +1851,15 @@ unsafe extern "system" fn panel_wnd_proc(
                 EDIT_ACTION_INLINE_CANCEL => cancel_inline_edit(hwnd, ctx),
                 EDIT_ACTION_RENAME_SAVE => save_pinboard_rename(hwnd, ctx),
                 EDIT_ACTION_RENAME_CANCEL => cancel_pinboard_rename(hwnd, ctx),
+                EDIT_ACTION_VAULT_UNLOCK => attempt_vault_unlock(hwnd, ctx),
+                EDIT_ACTION_VAULT_CANCEL => {
+                    let vault_hwnd = ctx.vault_edit.lock().ok().and_then(|g| *g);
+                    if let Some(edit) = vault_hwnd {
+                        let _ = SetWindowTextW(edit, w!(""));
+                    }
+                    let _ = SetFocus(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1721,20 +1942,22 @@ unsafe extern "system" fn panel_wnd_proc(
                         wake_anim_timer(hwnd, ctx);
                     }
                 }
-                let should_hide = ctx
-                    .controller
-                    .lock()
-                    .map(|mut c| {
-                        if !c.settings.panel_pinned && c.panel_visible {
-                            c.panel_visible = false;
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if should_hide {
-                    hide_panel_hwnd(hwnd, ctx);
+                if !ctx.menu_open.load(Ordering::Relaxed) {
+                    let should_hide = ctx
+                        .controller
+                        .lock()
+                        .map(|mut c| {
+                            if !c.settings.panel_pinned && !c.settings_open && c.panel_visible {
+                                c.panel_visible = false;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_hide {
+                        hide_panel_hwnd(hwnd, ctx);
+                    }
                 }
             }
             LRESULT(0)
@@ -1791,16 +2014,7 @@ unsafe extern "system" fn panel_wnd_proc(
             wake_anim_timer(hwnd, ctx);
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let card_hit = ctx.renderer.lock().ok().and_then(|r| r.hit_test_card(x, y));
-            if let Some(idx) = card_hit {
-                perform_paste_index(hwnd, ctx, idx, shift_down);
-            }
-            LRESULT(0)
-        }
+        WM_LBUTTONDBLCLK => LRESULT(0),
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1942,6 +2156,57 @@ unsafe extern "system" fn panel_wnd_proc(
                         cancel_pinboard_rename(hwnd, ctx);
                         return LRESULT(0);
                     }
+                    ChromeAction::SaveSecretToVault => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let _ = ctrl.save_ephemeral_secret_to_vault();
+                        }
+                        trigger_panel_celebration(hwnd, ctx, None, None);
+                    }
+                    ChromeAction::UnlockVault => {
+                        attempt_vault_unlock(hwnd, ctx);
+                        return LRESULT(0);
+                    }
+                    ChromeAction::LockVault => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.lock_vault();
+                        }
+                        trigger_panel_celebration(hwnd, ctx, None, None);
+                    }
+                    ChromeAction::ToggleVaultRevealAll => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let revealed = ctrl.toggle_vault_reveal_all();
+                            if revealed {
+                                for i in 0..ctrl.vault_items.len() {
+                                    let _ = ctrl.vault_item_safe_preview(i);
+                                }
+                            }
+                        }
+                    }
+                    ChromeAction::ToggleVaultItemReveal(item_id) => {
+                        if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let revealed = ctrl.toggle_vault_item_reveal(&item_id);
+                            if revealed {
+                                if let Some(idx) =
+                                    ctrl.vault_items.iter().position(|it| it.id == item_id)
+                                {
+                                    let _ = ctrl.vault_item_safe_preview(idx);
+                                }
+                            }
+                        }
+                    }
+                    ChromeAction::CopyVaultItem(idx) => {
+                        let copied = if let Ok(mut ctrl) = ctx.controller.lock() {
+                            ctrl.selected_index = idx;
+                            ctrl.copy_vault_item_by_index(idx, ctx.clipboard.as_ref())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if copied {
+                            trigger_panel_celebration(hwnd, ctx, None, None);
+                            maybe_hide_after_copy(hwnd, ctx);
+                        }
+                    }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -1964,6 +2229,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
+            // Single-click on a clip card selects and pastes immediately (matching macOS & README).
+            let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
             let card_hit = ctx.renderer.lock().ok().and_then(|r| r.hit_test_card(x, y));
             if let Some(idx) = card_hit {
                 if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -1971,7 +2238,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         ctrl.selected_index = idx;
                     }
                 }
-                ensure_selected_visible_and_wake(hwnd, ctx);
+                perform_paste_index(hwnd, ctx, idx, shift_down);
             }
             LRESULT(0)
         }
@@ -2010,20 +2277,19 @@ unsafe extern "system" fn panel_wnd_proc(
             let control_id = wparam.0 & 0xFFFF;
             let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if control_id == SEARCH_EDIT_ID && notify_code == EN_CHANGE {
-                if let Ok(guard) = ctx.search_edit.lock() {
-                    if let Some(edit) = *guard {
-                        let query = read_window_text(edit);
-                        let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
-                            let _ = ctrl.set_search_query(query);
-                            ctrl.reduce_motion
-                        } else {
-                            false
-                        };
-                        if let Ok(mut renderer) = ctx.renderer.lock() {
-                            renderer.reset_scroll(reduce_motion);
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
+                let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+                if let Some(edit) = edit_hwnd {
+                    let query = read_window_text(edit);
+                    let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let _ = ctrl.set_search_query(query);
+                        ctrl.reduce_motion
+                    } else {
+                        false
+                    };
+                    if let Ok(mut renderer) = ctx.renderer.lock() {
+                        renderer.reset_scroll(reduce_motion);
                     }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
             }
@@ -2316,9 +2582,28 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Enter / Shift+Enter pastes selected clip.
+            // Enter / Shift+Enter pastes selected clip (or copies selected Vault secret).
             if vk == VK_RETURN.0 {
-                perform_paste(hwnd, ctx, shift_down);
+                let vault_copy = ctx
+                    .controller
+                    .lock()
+                    .map(|c| c.active_tab == ActiveTab::Vault && c.vault_session.is_unlocked())
+                    .unwrap_or(false);
+                if vault_copy {
+                    let copied = if let Ok(mut ctrl) = ctx.controller.lock() {
+                        let idx = ctrl.selected_index;
+                        ctrl.copy_vault_item_by_index(idx, ctx.clipboard.as_ref())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if copied {
+                        trigger_panel_celebration(hwnd, ctx, None, None);
+                        maybe_hide_after_copy(hwnd, ctx);
+                    }
+                } else {
+                    perform_paste(hwnd, ctx, shift_down);
+                }
                 return LRESULT(0);
             }
 
@@ -2479,23 +2764,35 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let width = (rc.right - rc.left).max(1) as u32;
             let height = (rc.bottom - rc.top).max(1) as u32;
+            let mut render_err = false;
             if let (Ok(ctrl), Ok(mut renderer)) = (ctx.controller.lock(), ctx.renderer.lock()) {
-                let _ = renderer.render(
-                    hwnd,
-                    width,
-                    height,
-                    &ctrl,
-                    ctx.system_dark.load(Ordering::Relaxed),
-                    ctx.dwm_acrylic_active.load(Ordering::Relaxed),
-                );
+                if renderer
+                    .render(
+                        hwnd,
+                        width,
+                        height,
+                        &ctrl,
+                        ctx.system_dark.load(Ordering::Relaxed),
+                        ctx.dwm_acrylic_active.load(Ordering::Relaxed),
+                    )
+                    .is_err()
+                {
+                    render_err = true;
+                }
             }
             sync_search_edit_hwnd(ctx);
             sync_overlay_edits_hwnd(ctx);
-            let _ = ValidateRect(hwnd, None);
+            let _ = EndPaint(hwnd, &ps);
+            // Recover immediately if D2D render target was lost (sleep/RDP/UAC/GPU reset).
+            if render_err {
+                let _ = PostMessageW(hwnd, WM_GLAZE_FRAME_TICK, WPARAM(0), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

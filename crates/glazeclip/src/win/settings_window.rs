@@ -33,10 +33,12 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
@@ -44,12 +46,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, CREATESTRUCTW, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, SM_CXSCREEN, SM_CYSCREEN,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::controller::AppController;
-use crate::settings::SettingsSection;
+use crate::settings::{SettingsSection, WindowsHotkey};
 use crate::win::icons::{
     create_directional_rounded_rect, create_round_stroke_style, draw_chevron_up, draw_icon,
 };
@@ -58,7 +61,7 @@ use crate::win::render::{
     create_hwnd_render_target, create_solid_brush, create_text_format, draw_text, parse_hex_rgba,
     rgba_to_d2d, HitRect,
 };
-use crate::win::tray::set_launch_at_login;
+use crate::win::tray::{apply_windows_hotkey, hotkey_status, set_launch_at_login};
 
 /// Fixed Oyenza `Advanced settings` dimensions (`840×580`).
 pub const SETTINGS_WIDTH: i32 = 840;
@@ -81,6 +84,8 @@ enum SettingsAction {
     ToggleAutoStripUrl,
     ToggleAlwaysShowShortcuts,
     ToggleFetchLinkPreviews,
+    ToggleHotkeyRecording,
+    SetWindowsHotkey(WindowsHotkey),
     SetMaxHistory(usize),
     ClearUnpinnedHistory,
     SetTheme(GlazeTheme),
@@ -122,6 +127,8 @@ struct SettingsRenderer {
     needs_anim: bool,
     renaming_pinboard_id: Option<String>,
     rename_edit_rect: Option<D2D_RECT_F>,
+    recording_hotkey: bool,
+    hotkey_feedback: Option<String>,
 }
 
 impl SettingsRenderer {
@@ -190,6 +197,8 @@ impl SettingsRenderer {
             needs_anim: false,
             renaming_pinboard_id: None,
             rename_edit_rect: None,
+            recording_hotkey: false,
+            hotkey_feedback: None,
         })
     }
 
@@ -941,26 +950,26 @@ impl SettingsRenderer {
         fg_muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
         white_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     ) {
-        // 1. Oyenza Hero Card: GlazeClip v0.4.0 + Check now
+        // 1. Oyenza Hero Card: GlazeClip version + Check now
         let hero_rect = D2D_RECT_F {
             left,
-            top: 56.0,
+            top: 50.0,
             right,
-            bottom: 122.0,
+            bottom: 108.0,
         };
         self.draw_group_card(target, hero_rect, group_bg, edge_brush);
 
         let badge_rect = D2D_RECT_F {
-            left: hero_rect.left + 16.0,
-            top: hero_rect.top + 11.0,
-            right: hero_rect.left + 60.0,
-            bottom: hero_rect.top + 55.0,
+            left: hero_rect.left + 14.0,
+            top: hero_rect.top + 9.0,
+            right: hero_rect.left + 54.0,
+            bottom: hero_rect.top + 49.0,
         };
         target.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: badge_rect,
-                radiusX: 11.0,
-                radiusY: 11.0,
+                radiusX: 10.0,
+                radiusY: 10.0,
             },
             blue_brush,
         );
@@ -969,10 +978,10 @@ impl SettingsRenderer {
             target,
             GlazeIcon::Sparkles,
             D2D_RECT_F {
-                left: badge_rect.left + 10.0,
-                top: badge_rect.top + 10.0,
-                right: badge_rect.right - 10.0,
-                bottom: badge_rect.bottom - 10.0,
+                left: badge_rect.left + 9.0,
+                top: badge_rect.top + 9.0,
+                right: badge_rect.right - 9.0,
+                bottom: badge_rect.bottom - 9.0,
             },
             white_brush,
             self.stroke_style.as_ref(),
@@ -984,9 +993,9 @@ impl SettingsRenderer {
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
-                top: hero_rect.top + 12.0,
+                top: hero_rect.top + 9.0,
                 right: hero_rect.right - 124.0,
-                bottom: hero_rect.top + 34.0,
+                bottom: hero_rect.top + 31.0,
             },
             fg_primary,
         );
@@ -1000,9 +1009,9 @@ impl SettingsRenderer {
             &self.font_sub,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
-                top: hero_rect.top + 36.0,
+                top: hero_rect.top + 32.0,
                 right: hero_rect.right - 124.0,
-                bottom: hero_rect.bottom - 8.0,
+                bottom: hero_rect.bottom - 6.0,
             },
             fg_secondary,
         );
@@ -1011,9 +1020,9 @@ impl SettingsRenderer {
             target,
             D2D_RECT_F {
                 left: hero_rect.right - 110.0,
-                top: hero_rect.top + 19.0,
+                top: hero_rect.top + 15.0,
                 right: hero_rect.right - 16.0,
-                bottom: hero_rect.top + 47.0,
+                bottom: hero_rect.top + 43.0,
             },
             "Check now",
             false,
@@ -1026,9 +1035,129 @@ impl SettingsRenderer {
             SettingsAction::CheckForUpdates,
         );
 
-        // 2. Grouped Toggles Card (5 animated Oyenza capsule toggle switches)
-        let card2_top = 136.0;
-        let row_h = 46.0;
+        // 2. Open Dock Hotkey Card (interactive key recorder + quick presets + Reset)
+        let hk_top = 118.0;
+        let hk_rect = D2D_RECT_F {
+            left,
+            top: hk_top,
+            right,
+            bottom: hk_top + 86.0,
+        };
+        self.draw_group_card(target, hk_rect, group_bg, edge_brush);
+
+        let hk_status = hotkey_status();
+        let active_hk = hk_status.active.unwrap_or(ctrl.settings.windows_hotkey);
+        let hk_subtitle = if self.recording_hotkey {
+            "Press a new shortcut now (e.g. Alt+Space, Ctrl+Alt+V) · Esc to cancel".to_string()
+        } else if let Some(ref fb) = self.hotkey_feedback {
+            fb.clone()
+        } else if let Some(ref conflict) = hk_status.conflict_message {
+            conflict.clone()
+        } else {
+            "Global Windows shortcut to toggle the GlazeClip dock from any app".to_string()
+        };
+
+        draw_text(
+            target,
+            "Open Dock Hotkey",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: hk_top + 8.0,
+                right: right - 236.0,
+                bottom: hk_top + 25.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            &hk_subtitle,
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: hk_top + 26.0,
+                right: right - 236.0,
+                bottom: hk_top + 43.0,
+            },
+            if self.recording_hotkey || hk_status.conflict_message.is_some() {
+                blue_brush
+            } else {
+                fg_muted
+            },
+        );
+
+        let record_label = if self.recording_hotkey {
+            "Listening… (Esc)".to_string()
+        } else {
+            format!("Record: {}", active_hk.display_label())
+        };
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 228.0,
+                top: hk_top + 11.0,
+                right: right - 82.0,
+                bottom: hk_top + 37.0,
+            },
+            &record_label,
+            self.recording_hotkey,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::ToggleHotkeyRecording,
+        );
+        self.draw_action_button(
+            target,
+            D2D_RECT_F {
+                left: right - 74.0,
+                top: hk_top + 11.0,
+                right: right - 16.0,
+                bottom: hk_top + 37.0,
+            },
+            "Reset",
+            false,
+            hover_bg,
+            edge_brush,
+            blue_brush,
+            fg_primary,
+            white_brush,
+            surfaces,
+            SettingsAction::SetWindowsHotkey(WindowsHotkey::default()),
+        );
+
+        let presets = WindowsHotkey::presets();
+        let preset_items: Vec<(&str, bool, SettingsAction)> = presets
+            .iter()
+            .map(|(label, hk)| {
+                (
+                    *label,
+                    active_hk == *hk && !self.recording_hotkey,
+                    SettingsAction::SetWindowsHotkey(*hk),
+                )
+            })
+            .collect();
+        self.draw_segmented_picker(
+            target,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: hk_top + 48.0,
+                right: right - 16.0,
+                bottom: hk_top + 76.0,
+            },
+            &preset_items,
+            surfaces,
+            blue_brush,
+            edge_brush,
+            fg_secondary,
+            white_brush,
+        );
+
+        // 3. Grouped Toggles Card (5 animated Oyenza capsule toggle switches)
+        let card2_top = hk_rect.bottom + 10.0;
+        let row_h = 39.0;
         let card2_rect = D2D_RECT_F {
             left,
             top: card2_top,
@@ -1095,9 +1224,9 @@ impl SettingsRenderer {
                 &self.font_label,
                 D2D_RECT_F {
                     left: left + 16.0,
-                    top: ry + 6.0,
+                    top: ry + 4.0,
                     right: right - 72.0,
-                    bottom: ry + 24.0,
+                    bottom: ry + 20.0,
                 },
                 fg_primary,
             );
@@ -1107,9 +1236,9 @@ impl SettingsRenderer {
                 &self.font_sub,
                 D2D_RECT_F {
                     left: left + 16.0,
-                    top: ry + 24.0,
+                    top: ry + 20.0,
                     right: right - 72.0,
-                    bottom: ry + row_h - 3.0,
+                    bottom: ry + row_h - 2.0,
                 },
                 fg_muted,
             );
@@ -1126,13 +1255,13 @@ impl SettingsRenderer {
             );
         }
 
-        // 3. History Retention & Cleanup Grouped Card
-        let card3_top = card2_rect.bottom + 14.0;
+        // 4. History Retention & Cleanup Grouped Card
+        let card3_top = card2_rect.bottom + 10.0;
         let card3_rect = D2D_RECT_F {
             left,
             top: card3_top,
             right,
-            bottom: card3_top + 96.0,
+            bottom: card3_top + 88.0,
         };
         self.draw_group_card(target, card3_rect, group_bg, edge_brush);
 
@@ -2862,22 +2991,21 @@ unsafe fn stop_settings_anim_timer(hwnd: HWND, ctx: &SettingsWindowContext) {
 
 unsafe fn sync_settings_rename_edit(ctx: &SettingsWindowContext) {
     let edit_rect = ctx.renderer.lock().ok().and_then(|r| r.rename_edit_rect);
-    if let Ok(g) = ctx.rename_edit.lock() {
-        if let Some(edit) = *g {
-            if let Some(r) = edit_rect {
-                let _ = SetWindowPos(
-                    edit,
-                    None,
-                    r.left as i32,
-                    r.top as i32,
-                    (r.right - r.left).max(60.0) as i32,
-                    (r.bottom - r.top).max(20.0) as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(edit, SW_SHOW);
-            } else {
-                let _ = ShowWindow(edit, SW_HIDE);
-            }
+    let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        if let Some(r) = edit_rect {
+            let _ = SetWindowPos(
+                edit,
+                None,
+                r.left as i32,
+                r.top as i32,
+                (r.right - r.left).max(60.0) as i32,
+                (r.bottom - r.top).max(20.0) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(edit, SW_SHOW);
+        } else {
+            let _ = ShowWindow(edit, SW_HIDE);
         }
     }
 }
@@ -3103,12 +3231,127 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let is_recording = ctx
+                .renderer
+                .lock()
+                .map(|r| r.recording_hotkey)
+                .unwrap_or(false);
+            if is_recording {
+                let vk = wparam.0 as u16;
+                // Ignore bare modifier presses until a primary key is pressed.
+                let is_modifier_only = matches!(
+                    vk,
+                    x if x == VK_CONTROL.0
+                        || x == VK_LCONTROL.0
+                        || x == VK_RCONTROL.0
+                        || x == VK_SHIFT.0
+                        || x == VK_LSHIFT.0
+                        || x == VK_RSHIFT.0
+                        || x == VK_MENU.0
+                        || x == VK_LMENU.0
+                        || x == VK_RMENU.0
+                        || x == VK_LWIN.0
+                        || x == VK_RWIN.0
+                );
+                if is_modifier_only {
+                    return LRESULT(0);
+                }
+
+                let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                let win = ((GetKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0)
+                    || ((GetKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0);
+
+                if vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win {
+                    if let Ok(mut r) = ctx.renderer.lock() {
+                        r.recording_hotkey = false;
+                        r.hotkey_feedback = None;
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+
+                let candidate = WindowsHotkey {
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                    vk: u32::from(vk),
+                };
+                if !candidate.is_valid() {
+                    if let Ok(mut r) = ctx.renderer.lock() {
+                        r.hotkey_feedback = Some(
+                            "Hold Ctrl, Alt, or Win + a key (e.g. Alt+Space, Ctrl+Alt+V)"
+                                .to_string(),
+                        );
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+
+                match apply_windows_hotkey(candidate) {
+                    Ok(_) => {
+                        if let Ok(mut ctrl_guard) = ctx.controller.lock() {
+                            ctrl_guard.set_windows_hotkey(candidate);
+                        }
+                        let lbl = candidate.display_label();
+                        if let Ok(mut r) = ctx.renderer.lock() {
+                            r.recording_hotkey = false;
+                            r.hotkey_feedback = Some(format!("Open Dock Hotkey set to {lbl}"));
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut r) = ctx.renderer.lock() {
+                            r.recording_hotkey = false;
+                            r.hotkey_feedback = Some(err);
+                        }
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let action = ctx.renderer.lock().ok().and_then(|r| r.hit_test(x, y));
             if let Some(action) = action {
                 match action {
+                    SettingsAction::ToggleHotkeyRecording => {
+                        if let Ok(mut r) = ctx.renderer.lock() {
+                            r.recording_hotkey = !r.recording_hotkey;
+                            if r.recording_hotkey {
+                                r.hotkey_feedback = None;
+                            }
+                        }
+                        let _ = SetFocus(hwnd);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    SettingsAction::SetWindowsHotkey(hk) => {
+                        match apply_windows_hotkey(hk) {
+                            Ok(_) => {
+                                if let Ok(mut ctrl) = ctx.controller.lock() {
+                                    ctrl.set_windows_hotkey(hk);
+                                }
+                                let lbl = hk.display_label();
+                                if let Ok(mut r) = ctx.renderer.lock() {
+                                    r.recording_hotkey = false;
+                                    r.hotkey_feedback =
+                                        Some(format!("Open Dock Hotkey set to {lbl}"));
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut r) = ctx.renderer.lock() {
+                                    r.recording_hotkey = false;
+                                    r.hotkey_feedback = Some(err);
+                                }
+                            }
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                     SettingsAction::StartRenamePinboard(col_id) => {
                         let existing_name = ctx
                             .controller
@@ -3124,13 +3367,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         if let Ok(mut r) = ctx.renderer.lock() {
                             r.renaming_pinboard_id = Some(col_id);
                         }
-                        if let Ok(g) = ctx.rename_edit.lock() {
-                            if let Some(edit) = *g {
-                                let wide = HSTRING::from(existing_name.as_str());
-                                let _ = SetWindowTextW(edit, &wide);
-                                let _ = ShowWindow(edit, SW_SHOW);
-                                let _ = SetFocus(edit);
-                            }
+                        let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+                        if let Some(edit) = edit_hwnd {
+                            let wide = HSTRING::from(existing_name.as_str());
+                            let _ = SetWindowTextW(edit, &wide);
+                            let _ = ShowWindow(edit, SW_SHOW);
+                            let _ = SetFocus(edit);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -3140,11 +3382,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             .lock()
                             .ok()
                             .and_then(|mut r| r.renaming_pinboard_id.take());
-                        let new_name = ctx
-                            .rename_edit
-                            .lock()
-                            .ok()
-                            .and_then(|g| *g)
+                        let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+                        let new_name = edit_hwnd
                             .map(|edit| {
                                 let len = GetWindowTextLengthW(edit);
                                 if len <= 0 {
@@ -3155,10 +3394,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 String::from_utf16_lossy(&buf[..copied as usize])
                             })
                             .unwrap_or_default();
-                        if let Ok(g) = ctx.rename_edit.lock() {
-                            if let Some(edit) = *g {
-                                let _ = ShowWindow(edit, SW_HIDE);
-                            }
+                        if let Some(edit) = edit_hwnd {
+                            let _ = ShowWindow(edit, SW_HIDE);
                         }
                         if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
                             let _ = ctrl.rename_collection(&id, &new_name);
@@ -3175,11 +3412,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         if matches!(other, SettingsAction::SelectSection(_)) {
                             if let Ok(mut r) = ctx.renderer.lock() {
                                 r.renaming_pinboard_id = None;
+                                r.recording_hotkey = false;
                             }
-                            if let Ok(g) = ctx.rename_edit.lock() {
-                                if let Some(edit) = *g {
-                                    let _ = ShowWindow(edit, SW_HIDE);
-                                }
+                            let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+                            if let Some(edit) = edit_hwnd {
+                                let _ = ShowWindow(edit, SW_HIDE);
                             }
                         }
                         let is_light = if let Ok(mut ctrl) = ctx.controller.lock() {
@@ -3204,20 +3441,31 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let width = (rc.right - rc.left).max(1) as u32;
             let height = (rc.bottom - rc.top).max(1) as u32;
             let mut needs_anim = false;
+            let mut render_err = false;
             if let (Ok(ctrl), Ok(mut renderer)) = (ctx.controller.lock(), ctx.renderer.lock()) {
-                let _ = renderer.render(hwnd, width, height, &ctrl, ctx.system_dark);
+                if renderer
+                    .render(hwnd, width, height, &ctrl, ctx.system_dark)
+                    .is_err()
+                {
+                    render_err = true;
+                }
                 needs_anim = renderer.take_needs_anim();
             }
             if needs_anim {
                 wake_settings_anim_timer(hwnd, ctx);
             }
             sync_settings_rename_edit(ctx);
-            let _ = ValidateRect(hwnd, None);
+            let _ = EndPaint(hwnd, &ps);
+            if render_err {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -3275,6 +3523,7 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
             let next = !ctrl.settings.fetch_link_previews;
             ctrl.set_fetch_link_previews(next);
         }
+        SettingsAction::ToggleHotkeyRecording | SettingsAction::SetWindowsHotkey(_) => {}
         SettingsAction::SetMaxHistory(limit) => {
             ctrl.set_max_history_clips(limit);
         }

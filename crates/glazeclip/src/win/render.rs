@@ -92,6 +92,12 @@ pub enum ChromeAction {
     CloseDetail,
     SavePinboardRename,
     CancelPinboardRename,
+    SaveSecretToVault,
+    UnlockVault,
+    LockVault,
+    ToggleVaultRevealAll,
+    ToggleVaultItemReveal(String),
+    CopyVaultItem(usize),
 }
 
 /// Hit-test region recorded during rendering.
@@ -190,8 +196,9 @@ pub struct PanelRenderer {
     // Joyful celebration state
     celebration: JoyfulFeedbackState,
 
-    // Inline overlay geometry for Win32 EDIT hosting (Edit Clip / Rename Pinboard)
+    // Inline overlay geometry for Win32 EDIT hosting (Edit Clip / Rename Pinboard / Vault Unlock)
     overlay_edit_rect: Option<D2D_RECT_F>,
+    vault_edit_rect: Option<D2D_RECT_F>,
     pub pinboard_rename_id: Option<String>,
 
     // Pointer hover & hit-test registries
@@ -294,6 +301,7 @@ impl PanelRenderer {
             ctrl_held_elapsed_ms: 0.0,
             celebration: JoyfulFeedbackState::default(),
             overlay_edit_rect: None,
+            vault_edit_rect: None,
             pinboard_rename_id: None,
             hover_pos: None,
             chrome_hits: Vec::new(),
@@ -705,6 +713,11 @@ impl PanelRenderer {
         }
     }
 
+    /// Returns the vault password input rect when the Vault tab is locked.
+    pub fn vault_edit_rect(&self) -> Option<D2D_RECT_F> {
+        self.vault_edit_rect
+    }
+
     /// Hit-tests chrome bar and overlay buttons from the most recent render pass.
     pub fn hit_test_chrome(&self, x: f32, y: f32) -> Option<ChromeAction> {
         // Iterate in reverse so topmost overlays take precedence over background chrome.
@@ -784,6 +797,7 @@ impl PanelRenderer {
         self.card_gear_hits.clear();
         self.search_edit_rect = None;
         self.overlay_edit_rect = None;
+        self.vault_edit_rect = None;
 
         let w = width as f32;
         let h = height as f32;
@@ -1830,7 +1844,7 @@ impl PanelRenderer {
     }
 
     unsafe fn draw_secret_guard_banner(
-        &self,
+        &mut self,
         target: &ID2D1HwndRenderTarget,
         width: f32,
         top: f32,
@@ -1840,7 +1854,7 @@ impl PanelRenderer {
         let rect = D2D_RECT_F {
             left: STRIP_PADDING_X,
             top,
-            right: width - STRIP_PADDING_X,
+            right: (width - STRIP_PADDING_X).max(STRIP_PADDING_X + 120.0),
             bottom: top + 34.0,
         };
         let rr = D2D1_ROUNDED_RECT {
@@ -1853,6 +1867,21 @@ impl PanelRenderer {
         }
         if let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.danger, Some(0.65))) {
             target.DrawRoundedRectangle(&rr, &border, 1.0, None);
+        }
+        let btn_rect = D2D_RECT_F {
+            left: (rect.right - 118.0).max(rect.left + 120.0),
+            top: rect.top + 5.0,
+            right: rect.right - 6.0,
+            bottom: rect.bottom - 5.0,
+        };
+        let btn_rr = D2D1_ROUNDED_RECT {
+            rect: btn_rect,
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        if let Ok(accent_bg) = create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.92)))
+        {
+            target.FillRoundedRectangle(&btn_rr, &accent_bg);
         }
         if let Ok(fg) = create_solid_brush(target, &rgba_to_d2d(palette.text_primary, None)) {
             draw_icon(
@@ -1869,7 +1898,7 @@ impl PanelRenderer {
                 self.stroke_style.as_ref(),
             );
             let msg = format!(
-                "Secret Guard: {secret_label} kept in RAM only — Press Ctrl+S to Save to Vault"
+                "Secret Guard: {secret_label} kept in RAM only — Ctrl+S or click Save to Vault"
             );
             draw_text(
                 target,
@@ -1878,12 +1907,28 @@ impl PanelRenderer {
                 D2D_RECT_F {
                     left: rect.left + 32.0,
                     top: rect.top + 9.0,
-                    right: rect.right - 10.0,
+                    right: btn_rect.left - 8.0,
                     bottom: rect.bottom - 4.0,
                 },
                 &fg,
             );
+            draw_text(
+                target,
+                "Save to Vault",
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: btn_rect.left + 14.0,
+                    top: btn_rect.top + 4.0,
+                    right: btn_rect.right - 6.0,
+                    bottom: btn_rect.bottom - 2.0,
+                },
+                &fg,
+            );
         }
+        self.chrome_hits.push(HitRect {
+            rect: btn_rect,
+            target: ChromeAction::SaveSecretToVault,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3694,7 +3739,7 @@ impl PanelRenderer {
     }
 
     unsafe fn draw_vault_tab(
-        &self,
+        &mut self,
         target: &ID2D1HwndRenderTarget,
         width: f32,
         top: f32,
@@ -3709,45 +3754,198 @@ impl PanelRenderer {
         else {
             return;
         };
+        let Ok(card_bg) = create_solid_brush(target, &rgba_to_d2d(palette.card_bg, None)) else {
+            return;
+        };
+        let Ok(border) = create_solid_brush(target, &rgba_to_d2d(palette.card_border, None)) else {
+            return;
+        };
+        let Ok(accent) = create_solid_brush(target, &rgba_to_d2d(palette.accent, None)) else {
+            return;
+        };
 
         if controller.vault_session.is_locked() {
+            let box_w = (width - STRIP_PADDING_X * 2.0).clamp(240.0, 520.0);
+            let box_h = (bottom - top - 16.0).clamp(112.0, 148.0);
+            let box_left = ((width - box_w) * 0.5).max(STRIP_PADDING_X);
+            let box_top = top + ((bottom - top - box_h).max(8.0) * 0.5);
+            let card_rect = D2D_RECT_F {
+                left: box_left,
+                top: box_top,
+                right: box_left + box_w,
+                bottom: box_top + box_h,
+            };
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: card_rect,
+                radiusX: palette.card_radius,
+                radiusY: palette.card_radius,
+            };
+            target.FillRoundedRectangle(&card_rr, &card_bg);
+            target.DrawRoundedRectangle(&card_rr, &border, 1.0, None);
+
             draw_icon(
                 &self.d2d_factory,
                 target,
                 GlazeIcon::Lock,
                 D2D_RECT_F {
-                    left: STRIP_PADDING_X,
-                    top: top + 19.0,
-                    right: STRIP_PADDING_X + 18.0,
-                    bottom: top + 37.0,
+                    left: card_rect.left + 16.0,
+                    top: card_rect.top + 14.0,
+                    right: card_rect.left + 34.0,
+                    bottom: card_rect.top + 32.0,
                 },
-                &fg,
+                &accent,
                 self.stroke_style.as_ref(),
             );
             draw_text(
                 target,
-                "Vault is Locked — Unlock with Master Password or Windows Hello (Ctrl+L to lock)",
+                "Encrypted Vault is Locked",
                 &self.font_title,
                 D2D_RECT_F {
-                    left: STRIP_PADDING_X + 24.0,
-                    top: top + 20.0,
-                    right: width - STRIP_PADDING_X,
-                    bottom,
+                    left: card_rect.left + 42.0,
+                    top: card_rect.top + 14.0,
+                    right: card_rect.right - 16.0,
+                    bottom: card_rect.top + 34.0,
                 },
                 &fg,
             );
+            draw_text(
+                target,
+                "Enter Master Password or Recovery Passkey and press Enter (first unlock initializes Vault)",
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: card_rect.left + 16.0,
+                    top: card_rect.top + 38.0,
+                    right: card_rect.right - 16.0,
+                    bottom: card_rect.top + 56.0,
+                },
+                &fg_sub,
+            );
+
+            let input_top = card_rect.top + 62.0;
+            let input_bottom = (input_top + 32.0).min(card_rect.bottom - 14.0);
+            let btn_w = 104.0;
+            let input_outer = D2D_RECT_F {
+                left: card_rect.left + 16.0,
+                top: input_top,
+                right: (card_rect.right - 16.0 - btn_w - 10.0).max(card_rect.left + 120.0),
+                bottom: input_bottom,
+            };
+            let input_rr = D2D1_ROUNDED_RECT {
+                rect: input_outer,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.DrawRoundedRectangle(&input_rr, &accent, 1.2, None);
+            self.vault_edit_rect = Some(D2D_RECT_F {
+                left: input_outer.left + 8.0,
+                top: input_outer.top + 6.0,
+                right: input_outer.right - 8.0,
+                bottom: input_outer.bottom - 5.0,
+            });
+
+            let btn_rect = D2D_RECT_F {
+                left: input_outer.right + 10.0,
+                top: input_top,
+                right: card_rect.right - 16.0,
+                bottom: input_bottom,
+            };
+            let btn_rr = D2D1_ROUNDED_RECT {
+                rect: btn_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&btn_rr, &accent);
+            draw_text(
+                target,
+                "Unlock Vault",
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: btn_rect.left + 14.0,
+                    top: btn_rect.top + 8.0,
+                    right: btn_rect.right - 6.0,
+                    bottom: btn_rect.bottom - 4.0,
+                },
+                &fg,
+            );
+            self.chrome_hits.push(HitRect {
+                rect: btn_rect,
+                target: ChromeAction::UnlockVault,
+            });
             return;
         }
 
-        let mut y = top + 8.0;
+        // Unlocked Vault header strip: Reveal/Mask toggle + Lock Vault button
+        let header_h = 30.0;
+        let lock_btn = D2D_RECT_F {
+            left: (width - STRIP_PADDING_X - 88.0).max(STRIP_PADDING_X + 120.0),
+            top: top + 2.0,
+            right: width - STRIP_PADDING_X,
+            bottom: top + 26.0,
+        };
+        let reveal_btn = D2D_RECT_F {
+            left: (lock_btn.left - 102.0).max(STRIP_PADDING_X + 60.0),
+            top: top + 2.0,
+            right: lock_btn.left - 8.0,
+            bottom: top + 26.0,
+        };
+        for (btn_rect, label, action) in [
+            (
+                reveal_btn,
+                if controller.vault_reveal_all {
+                    "Mask All"
+                } else {
+                    "Reveal All"
+                },
+                ChromeAction::ToggleVaultRevealAll,
+            ),
+            (lock_btn, "Lock Vault", ChromeAction::LockVault),
+        ] {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: btn_rect,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            target.FillRoundedRectangle(&rr, &card_bg);
+            target.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            draw_text(
+                target,
+                label,
+                &self.font_badge,
+                D2D_RECT_F {
+                    left: btn_rect.left + 10.0,
+                    top: btn_rect.top + 4.0,
+                    right: btn_rect.right - 6.0,
+                    bottom: btn_rect.bottom - 2.0,
+                },
+                &fg,
+            );
+            self.chrome_hits.push(HitRect {
+                rect: btn_rect,
+                target: action,
+            });
+        }
+        draw_text(
+            target,
+            "Vault Unlocked — Click an item to copy (auto-clears in 20s) · Ctrl+Shift+L to lock",
+            &self.font_badge,
+            D2D_RECT_F {
+                left: STRIP_PADDING_X,
+                top: top + 6.0,
+                right: reveal_btn.left - 8.0,
+                bottom: top + header_h,
+            },
+            &fg_sub,
+        );
+
+        let mut y = top + header_h + 6.0;
         if controller.vault_items.is_empty() {
             draw_text(
                 target,
-                "Vault unlocked. No encrypted items yet.",
+                "Vault unlocked. Save secrets via card menu -> Save to Vault or Ctrl+S on Secret Guard.",
                 &self.font_body,
                 D2D_RECT_F {
                     left: STRIP_PADDING_X,
-                    top: y,
+                    top: y + 8.0,
                     right: width - STRIP_PADDING_X,
                     bottom,
                 },
@@ -3757,28 +3955,82 @@ impl PanelRenderer {
         }
 
         for (idx, item) in controller.vault_items.iter().enumerate() {
-            if y + 32.0 > bottom {
+            if y + 36.0 > bottom {
                 break;
             }
-            let prefix = if idx == controller.selected_index {
-                "> "
-            } else {
-                "  "
+            let row_rect = D2D_RECT_F {
+                left: STRIP_PADDING_X,
+                top: y,
+                right: width - STRIP_PADDING_X,
+                bottom: y + 34.0,
             };
-            let line = format!("{prefix}[{}] {}", item.kind, item.label);
+            let row_rr = D2D1_ROUNDED_RECT {
+                rect: row_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&row_rr, &card_bg);
+            if idx == controller.selected_index {
+                target.DrawRoundedRectangle(&row_rr, &accent, 1.2, None);
+            } else {
+                target.DrawRoundedRectangle(&row_rr, &border, 1.0, None);
+            }
+
+            let eye_rect = D2D_RECT_F {
+                left: row_rect.right - 34.0,
+                top: row_rect.top + 5.0,
+                right: row_rect.right - 6.0,
+                bottom: row_rect.bottom - 5.0,
+            };
+            let revealed = controller.is_vault_item_revealed(&item.id);
+            let preview_str = if revealed {
+                controller
+                    .cached_vault_preview(&item.id)
+                    .unwrap_or("(click to copy)")
+            } else {
+                "••••••••••••"
+            };
+            let line = format!("[{}] {} — {preview_str}", item.kind, item.label);
             draw_text(
                 target,
                 &line,
                 &self.font_body,
                 D2D_RECT_F {
-                    left: STRIP_PADDING_X,
-                    top: y,
-                    right: width - STRIP_PADDING_X,
-                    bottom: y + 28.0,
+                    left: row_rect.left + 12.0,
+                    top: row_rect.top + 8.0,
+                    right: eye_rect.left - 8.0,
+                    bottom: row_rect.bottom - 4.0,
                 },
                 &fg,
             );
-            y += 30.0;
+            draw_icon(
+                &self.d2d_factory,
+                target,
+                GlazeIcon::Eye,
+                D2D_RECT_F {
+                    left: eye_rect.left + 6.0,
+                    top: eye_rect.top + 4.0,
+                    right: eye_rect.right - 6.0,
+                    bottom: eye_rect.bottom - 4.0,
+                },
+                if revealed { &accent } else { &fg_sub },
+                self.stroke_style.as_ref(),
+            );
+
+            self.chrome_hits.push(HitRect {
+                rect: D2D_RECT_F {
+                    left: row_rect.left,
+                    top: row_rect.top,
+                    right: eye_rect.left,
+                    bottom: row_rect.bottom,
+                },
+                target: ChromeAction::CopyVaultItem(idx),
+            });
+            self.chrome_hits.push(HitRect {
+                rect: eye_rect,
+                target: ChromeAction::ToggleVaultItemReveal(item.id.clone()),
+            });
+            y += 40.0;
         }
     }
 
@@ -4663,7 +4915,13 @@ pub(crate) unsafe fn create_hwnd_render_target(
     let vtbl = *(raw as *const *const usize);
     // ID2D1Factory::CreateHwndRenderTarget is COM vtable slot 14.
     let func: CreateHwndRtFn = std::mem::transmute(*vtbl.add(14));
-    let rt_props = RawD2D1RenderTargetProperties::default();
+    // Lock D2D target DPI to 96.0 so 1 DIP == 1 Win32 client pixel, keeping Direct2D drawing,
+    // child EDIT controls, and WM_MOUSEMOVE/WM_LBUTTONUP hit-testing 1:1 aligned on 125%-200% displays.
+    let rt_props = RawD2D1RenderTargetProperties {
+        dpi_x: 96.0,
+        dpi_y: 96.0,
+        ..RawD2D1RenderTargetProperties::default()
+    };
     let mut out: *mut c_void = std::ptr::null_mut();
     let hr = func(raw, &rt_props, hwnd_props, &mut out);
     hr.ok()

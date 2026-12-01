@@ -2,6 +2,7 @@
 //! (`Ctrl+Shift+V`), Clipboard listener (`WM_CLIPBOARDUPDATE`), and Session Lock
 //! (`WTSRegisterSessionNotification` / `WM_WTSSESSION_CHANGE`).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::time::Instant;
 
 use glaze_clipboard::ClipboardBackend;
 use glaze_core::theme::PanelEdge;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -20,23 +21,26 @@ use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON,
-    IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WTS_SESSION_LOCK,
+    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+    GWLP_USERDATA, HICON, IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
 };
 
 use crate::controller::AppController;
 use crate::link_fetcher::LinkPreviewFetcher;
+use crate::settings::WindowsHotkey;
 use crate::win::panel::PanelWindow;
 
 /// Global hotkey ID for `Ctrl+Shift+V`.
@@ -89,6 +93,122 @@ const CMD_DOCK_RIGHT: usize = 2013;
 /// Registry path for Windows Launch-at-Login.
 const RUN_REG_SUBKEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: windows::core::PCWSTR = w!("GlazeClip");
+
+/// Live registration state for the Windows global Open-Dock hotkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyStatusSnapshot {
+    pub configured: WindowsHotkey,
+    pub active: Option<WindowsHotkey>,
+    pub conflict_message: Option<String>,
+}
+
+impl Default for HotkeyStatusSnapshot {
+    fn default() -> Self {
+        let def = WindowsHotkey::default();
+        Self {
+            configured: def,
+            active: Some(def),
+            conflict_message: None,
+        }
+    }
+}
+
+struct LiveTrayHotkeyState {
+    hwnd: HWND,
+    status: HotkeyStatusSnapshot,
+}
+
+thread_local! {
+    static WIN_TRAY_HOTKEY: RefCell<Option<LiveTrayHotkeyState>> = const { RefCell::new(None) };
+}
+
+fn hotkey_to_win32_mods(hk: WindowsHotkey) -> HOT_KEY_MODIFIERS {
+    let mut mods = MOD_NOREPEAT;
+    if hk.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if hk.alt {
+        mods |= MOD_ALT;
+    }
+    if hk.shift {
+        mods |= MOD_SHIFT;
+    }
+    if hk.win {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
+/// Returns the current global hotkey registration status for Windows Settings & tray UI.
+pub fn hotkey_status() -> HotkeyStatusSnapshot {
+    WIN_TRAY_HOTKEY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|s| s.status.clone())
+            .unwrap_or_default()
+    })
+}
+
+unsafe fn update_tray_tooltip(hwnd: HWND, status: &HotkeyStatusSnapshot) {
+    let label = status
+        .active
+        .map(WindowsHotkey::display_label)
+        .unwrap_or_else(|| "Hotkey conflict".to_string());
+    let tip = format!("GlazeClip — Clipboard Manager ({label})");
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn register_hotkey_hwnd(hwnd: HWND, hk: WindowsHotkey) -> bool {
+    let mods = hotkey_to_win32_mods(hk);
+    RegisterHotKey(hwnd, HOTKEY_TOGGLE_PANEL, mods, hk.vk).is_ok()
+}
+
+/// Live-updates the registered Windows global hotkey with conflict detection and rollback.
+///
+/// If Windows rejects `new_hotkey` (already claimed by another app), the previous working hotkey
+/// is immediately re-registered and an actionable error message is returned.
+pub fn apply_windows_hotkey(new_hotkey: WindowsHotkey) -> Result<HotkeyStatusSnapshot, String> {
+    if !new_hotkey.is_valid() {
+        return Err("Shortcut must include Ctrl, Alt, or Win with a key".to_string());
+    }
+
+    WIN_TRAY_HOTKEY.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return Err("Tray window is not initialized".to_string());
+        };
+        let prev_active = state.status.active;
+        unsafe {
+            let _ = UnregisterHotKey(state.hwnd, HOTKEY_TOGGLE_PANEL);
+            if register_hotkey_hwnd(state.hwnd, new_hotkey) {
+                state.status = HotkeyStatusSnapshot {
+                    configured: new_hotkey,
+                    active: Some(new_hotkey),
+                    conflict_message: None,
+                };
+                update_tray_tooltip(state.hwnd, &state.status);
+                Ok(state.status.clone())
+            } else {
+                // Roll back to previous working hotkey so the user never loses dock access.
+                if let Some(prev) = prev_active {
+                    let _ = register_hotkey_hwnd(state.hwnd, prev);
+                }
+                let lbl = new_hotkey.display_label();
+                Err(format!("{lbl} is already used by another app"))
+            }
+        }
+    })
+}
 
 /// Shared context owned by the hidden tray helper window.
 pub struct TrayContext {
@@ -153,13 +273,57 @@ impl TrayWindow {
             )
             .map_err(|e| format!("CreateWindowExW(tray) failed: {e}"))?;
 
-            // Register global hotkey: Ctrl+Shift+V
-            let _ = RegisterHotKey(
-                hwnd,
-                HOTKEY_TOGGLE_PANEL,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                b'V' as u32,
-            );
+            // Register configured global hotkey with safe session-only startup fallback if busy.
+            let configured = context
+                .controller
+                .lock()
+                .map(|c| c.settings.windows_hotkey)
+                .unwrap_or_default();
+            let hotkey_to_try = if configured.is_valid() {
+                configured
+            } else {
+                WindowsHotkey::default()
+            };
+            let status = if register_hotkey_hwnd(hwnd, hotkey_to_try) {
+                HotkeyStatusSnapshot {
+                    configured: hotkey_to_try,
+                    active: Some(hotkey_to_try),
+                    conflict_message: None,
+                }
+            } else {
+                let mut fallback_active = None;
+                for candidate in WindowsHotkey::startup_fallbacks() {
+                    if candidate == hotkey_to_try {
+                        continue;
+                    }
+                    if register_hotkey_hwnd(hwnd, candidate) {
+                        fallback_active = Some(candidate);
+                        break;
+                    }
+                }
+                let cfg_lbl = hotkey_to_try.display_label();
+                let msg = match fallback_active {
+                    Some(fb) => {
+                        let fb_lbl = fb.display_label();
+                        format!("{cfg_lbl} is busy — using {fb_lbl} for this session")
+                    }
+                    None => {
+                        format!("{cfg_lbl} is busy — choose another hotkey in Settings")
+                    }
+                };
+                HotkeyStatusSnapshot {
+                    configured: hotkey_to_try,
+                    active: fallback_active,
+                    conflict_message: Some(msg),
+                }
+            };
+
+            WIN_TRAY_HOTKEY.with(|slot| {
+                *slot.borrow_mut() = Some(LiveTrayHotkeyState {
+                    hwnd,
+                    status: status.clone(),
+                });
+            });
 
             // Register clipboard format listener (`WM_CLIPBOARDUPDATE`).
             let _ = add_clipboard_format_listener(hwnd);
@@ -180,8 +344,12 @@ impl TrayWindow {
                 hIcon: app_icon,
                 ..Default::default()
             };
-            let tip = "GlazeClip — Clipboard Manager (Ctrl+Shift+V)";
-            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            let tip_lbl = status
+                .active
+                .map(WindowsHotkey::display_label)
+                .unwrap_or_else(|| "Hotkey conflict".to_string());
+            let tip = format!("GlazeClip — Clipboard Manager ({tip_lbl})");
+            for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
                 *dst = src;
             }
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -215,8 +383,10 @@ impl TrayWindow {
 
 impl Drop for TrayWindow {
     fn drop(&mut self) {
+        WIN_TRAY_HOTKEY.with(|slot| *slot.borrow_mut() = None);
         unsafe {
             let _ = KillTimer(self.hwnd, LINK_POLL_TIMER_ID);
+            let _ = KillTimer(self.hwnd, SYNC_POLL_TIMER_ID);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
             let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = remove_clipboard_format_listener(self.hwnd);
@@ -280,12 +450,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         })
         .unwrap_or((false, false, false, PanelEdge::Bottom));
 
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_SHOW_PANEL,
-        w!("Show GlazeClip\tCtrl+Shift+V"),
-    );
+    let hotkey_label = hotkey_status()
+        .active
+        .map(WindowsHotkey::display_label)
+        .unwrap_or_else(|| "Not set".to_string());
+    let show_label = HSTRING::from(format!("Show GlazeClip\t{hotkey_label}"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_PANEL, &show_label);
     let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings…\tCtrl+,"));
     let _ = AppendMenuW(
         menu,
@@ -382,6 +552,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         hwnd,
         None,
     );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
@@ -585,9 +756,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 CMD_LAUNCH_AT_LOGIN => {
                     if let Ok(mut ctrl) = ctx.controller.lock() {
-                        let next = !ctrl.launch_at_login;
+                        let next = !ctrl.settings.launch_at_login;
                         if set_launch_at_login(next).is_ok() {
-                            ctrl.launch_at_login = next;
+                            ctrl.set_launch_at_login(next);
                             ctrl.toast_message = Some(if next {
                                 "Launch at Login enabled".to_string()
                             } else {
