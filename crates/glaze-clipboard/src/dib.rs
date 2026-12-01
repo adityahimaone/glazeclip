@@ -195,14 +195,14 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let buf_size = reader.output_buffer_size();
-    if buf_size == 0 || buf_size > 128 * 1024 * 1024 {
+    if !(1..=128 * 1024 * 1024).contains(&buf_size) {
         return None;
     }
     let mut raw = vec![0u8; buf_size];
     let info = reader.next_frame(&mut raw).ok()?;
     let w = info.width;
     let h = info.height;
-    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+    if !(1..=MAX_IMAGE_DIM).contains(&w) || !(1..=MAX_IMAGE_DIM).contains(&h) {
         return None;
     }
     let src = &raw[..info.buffer_size()];
@@ -226,8 +226,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     let h_usize = h as usize;
     match info.color_type {
         png::ColorType::Rgba => {
-            for dst_y in 0..h_usize {
-                let src_y = h_usize - 1 - dst_y;
+            for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 4..(src_y + 1) * w_usize * 4];
                 for px in row.chunks_exact(4) {
                     dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
@@ -235,8 +234,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         png::ColorType::Rgb => {
-            for dst_y in 0..h_usize {
-                let src_y = h_usize - 1 - dst_y;
+            for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 3..(src_y + 1) * w_usize * 3];
                 for px in row.chunks_exact(3) {
                     dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
@@ -244,8 +242,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for dst_y in 0..h_usize {
-                let src_y = h_usize - 1 - dst_y;
+            for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 2..(src_y + 1) * w_usize * 2];
                 for px in row.chunks_exact(2) {
                     dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
@@ -253,8 +250,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         png::ColorType::Grayscale => {
-            for dst_y in 0..h_usize {
-                let src_y = h_usize - 1 - dst_y;
+            for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize..(src_y + 1) * w_usize];
                 for &g in row {
                     dib.extend_from_slice(&[g, g, g, 255]);
@@ -291,7 +287,7 @@ mod tests {
         let png_bytes = dib_to_png(&dib).expect("32-bit DIB should convert to PNG");
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-        let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+        let decoder = png::Decoder::new(Cursor::new(png_bytes.as_slice()));
         let mut reader = decoder.read_info().unwrap();
         let mut out = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut out).unwrap();

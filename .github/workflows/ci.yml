@@ -22,7 +22,31 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --message-format=json -- -D warnings \
+            | python3 -c '
+          import json, sys
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except Exception:
+                  continue
+              if msg.get("reason") == "compiler-message":
+                  m = msg["message"]
+                  rendered = m.get("rendered", "")
+                  if rendered:
+                      sys.stderr.write(rendered)
+                  level = m.get("level")
+                  if level in ("error", "warning"):
+                      spans = [s for s in m.get("spans", []) if s.get("is_primary")]
+                      if spans:
+                          s = spans[0]
+                          fn = s["file_name"]
+                          ln = s["line_start"]
+                          text = m.get("message", "").replace("\n", " ")
+                          print(f"::{level} file={fn},line={ln}::{text}")
+          '
 
   test-macos:
     name: Test & Size Gate (macOS)
