@@ -1,6 +1,7 @@
 //! GlazeClip native OS clipboard watcher, privacy guard, and pasteboard layer.
 
 pub mod backend;
+pub mod dib;
 pub mod guard;
 
 #[cfg(target_os = "macos")]

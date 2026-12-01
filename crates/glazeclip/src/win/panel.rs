@@ -46,10 +46,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA,
     GWLP_WNDPROC, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
+    TPM_TOPALIGN, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 
 /// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, triggered by `TrackMouseEvent(TME_LEAVE)`).
@@ -1097,13 +1097,42 @@ unsafe extern "system" fn edit_subclass_proc(
         None
     };
 
+    let ctrl_id =
+        GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_ID) as usize;
+
+    // Suppress Windows single-line EDIT beep for intercepted control characters.
+    if msg == WM_CHAR && !parent.0.is_null() {
+        let ch = wparam.0 as u32;
+        let suppress = match ctrl_id {
+            SEARCH_EDIT_ID | RENAME_EDIT_ID | VAULT_PASS_EDIT_ID => {
+                matches!(ch, 0x09 | 0x0A | 0x0D | 0x1B)
+            }
+            INLINE_EDIT_ID => ch == 0x1B,
+            _ => false,
+        };
+        if suppress {
+            return LRESULT(0);
+        }
+    }
+
+    // Forward Ctrl release from Search so Ctrl+1..9 badges dismiss cleanly (1:1 macOS parity).
+    if msg == WM_KEYUP && ctrl_id == SEARCH_EDIT_ID && !parent.0.is_null() {
+        if wparam.0 as u16 == VK_CONTROL.0 {
+            let _ = PostMessageW(parent, WM_KEYUP, wparam, lparam);
+        }
+    }
+
     if msg == WM_KEYDOWN && !parent.0.is_null() {
         let vk = wparam.0 as u16;
         let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let ctrl_id =
-            GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_ID) as usize;
 
         if ctrl_id == SEARCH_EDIT_ID {
+            let search_empty = GetWindowTextLengthW(hwnd) == 0;
+
+            if vk == VK_CONTROL.0 {
+                let _ = PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
+                return LRESULT(0);
+            }
             if vk == VK_ESCAPE.0 {
                 let _ = PostMessageW(
                     parent,
@@ -1122,29 +1151,70 @@ unsafe extern "system" fn edit_subclass_proc(
                 );
                 return LRESULT(0);
             }
-            // Allow instant Ctrl+1..Ctrl+9 quick-paste even while typing inside Search
-            if ctrl_down && (b'1' as u16..=b'9' as u16).contains(&vk) {
+            // Exact macOS 1:1 parity: Up/Down always step filtered clips; Left/Right & Home step
+            // clips when Search is empty; Tab always switches tabs; Backspace/Del delete when empty.
+            if vk == VK_UP.0
+                || vk == VK_DOWN.0
+                || vk == VK_TAB.0
+                || (search_empty
+                    && (vk == VK_LEFT.0
+                        || vk == VK_RIGHT.0
+                        || vk == VK_HOME.0
+                        || vk == VK_BACK.0
+                        || vk == VK_DELETE.0))
+            {
                 let _ = PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
                 return LRESULT(0);
             }
-            // Smart Search-Aware Ctrl+C (ADR-038): when no text is selected in Search, copy active clip.
-            if vk == b'C' as u16 && ctrl_down {
-                const EM_GETSEL: u32 = 0x00B0;
-                let mut sel_start: u32 = 0;
-                let mut sel_end: u32 = 0;
-                let _ = SendMessageW(
-                    hwnd,
-                    EM_GETSEL,
-                    WPARAM((&mut sel_start as *mut u32) as usize),
-                    LPARAM((&mut sel_end as *mut u32) as isize),
-                );
-                if sel_start == sel_end {
-                    let _ = PostMessageW(
-                        parent,
-                        WM_GLAZE_EDIT_ACTION,
-                        WPARAM(EDIT_ACTION_SEARCH_COPY),
-                        LPARAM(0),
+            if ctrl_down {
+                // Ctrl+F selects existing search text for instant replacement (macOS Cmd+F parity)
+                if vk == b'F' as u16 {
+                    const EM_SETSEL: u32 = 0x00B1;
+                    let _ = SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                    return LRESULT(0);
+                }
+                // Smart Search-Aware Ctrl+C / Ctrl+Shift+C (ADR-038):
+                // When no text is highlighted in Search, copy the selected clip directly without Esc.
+                if vk == b'C' as u16 {
+                    const EM_GETSEL: u32 = 0x00B0;
+                    let mut sel_start: u32 = 0;
+                    let mut sel_end: u32 = 0;
+                    let _ = SendMessageW(
+                        hwnd,
+                        EM_GETSEL,
+                        WPARAM((&mut sel_start as *mut u32) as usize),
+                        LPARAM((&mut sel_end as *mut u32) as isize),
                     );
+                    if sel_start == sel_end {
+                        let _ = PostMessageW(
+                            parent,
+                            WM_GLAZE_EDIT_ACTION,
+                            WPARAM(EDIT_ACTION_SEARCH_COPY),
+                            LPARAM(0),
+                        );
+                        return LRESULT(0);
+                    }
+                }
+                // Forward all dock Ctrl shortcuts directly so users never need to Esc out of Search
+                let forward_ctrl = (b'1' as u16..=b'9' as u16).contains(&vk)
+                    || matches!(
+                        vk,
+                        x if x == b'L' as u16
+                            || x == b'P' as u16
+                            || x == b'I' as u16
+                            || x == b'E' as u16
+                            || x == b'Q' as u16
+                            || x == b'U' as u16
+                            || x == b'S' as u16
+                            || x == b'0' as u16
+                            || x == VK_OEM_COMMA.0
+                            || x == VK_OEM_4.0
+                            || x == VK_OEM_6.0
+                    )
+                    || (search_empty
+                        && (vk == b'Z' as u16 || vk == VK_LEFT.0 || vk == VK_RIGHT.0));
+                if forward_ctrl {
+                    let _ = PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
                     return LRESULT(0);
                 }
             }
@@ -1747,8 +1817,10 @@ unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
     }
     let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
     if let Some(edit) = edit_hwnd {
+        const EM_SETSEL: u32 = 0x00B1;
         let _ = ShowWindow(edit, SW_SHOW);
         let _ = SetFocus(edit);
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
     }
     wake_anim_timer(hwnd, ctx);
 }
@@ -1812,12 +1884,22 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_GLAZE_EDIT_ACTION => {
             match wparam.0 {
                 EDIT_ACTION_SEARCH_ESCAPE => {
-                    let has_query = ctx
-                        .controller
-                        .lock()
-                        .map(|c| !c.search_query.is_empty())
-                        .unwrap_or(false);
-                    if has_query {
+                    let (closed_overlay, has_query) = if let Ok(mut ctrl) = ctx.controller.lock() {
+                        if ctrl.detail_clip_id.is_some() {
+                            ctrl.detail_clip_id = None;
+                            (true, false)
+                        } else if ctrl.quick_look_open {
+                            ctrl.quick_look_open = false;
+                            (true, false)
+                        } else {
+                            (false, !ctrl.search_query.is_empty())
+                        }
+                    } else {
+                        (false, false)
+                    };
+                    if closed_overlay {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else if has_query {
                         // Drop `search_edit` lock BEFORE `SetWindowTextW` to avoid EN_CHANGE deadlock.
                         let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
                         if let Some(edit) = edit_hwnd {
@@ -1833,19 +1915,49 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 EDIT_ACTION_SEARCH_ENTER => {
                     let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    perform_paste(hwnd, ctx, shift_down);
+                    let is_vault = ctx
+                        .controller
+                        .lock()
+                        .map(|c| c.active_tab == ActiveTab::Vault && c.vault_session.is_unlocked())
+                        .unwrap_or(false);
+                    if is_vault {
+                        let copied = if let Ok(mut ctrl) = ctx.controller.lock() {
+                            let i = ctrl.selected_index;
+                            ctrl.copy_vault_item_by_index(i, ctx.clipboard.as_ref())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if copied {
+                            trigger_panel_celebration(hwnd, ctx, None, None);
+                            maybe_hide_after_copy(hwnd, ctx);
+                        }
+                    } else {
+                        perform_paste(hwnd, ctx, shift_down);
+                    }
                 }
                 EDIT_ACTION_SEARCH_COPY => {
                     let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
+                    let (copied, idx) = if let Ok(mut ctrl) = ctx.controller.lock() {
                         let i = ctrl.selected_index;
-                        let _ = ctrl.copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref());
-                        Some(i)
+                        if ctrl.active_tab == ActiveTab::Vault {
+                            let ok = ctrl
+                                .copy_vault_item_by_index(i, ctx.clipboard.as_ref())
+                                .unwrap_or(false);
+                            (ok, None)
+                        } else {
+                            let ok = ctrl
+                                .copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref())
+                                .is_ok();
+                            (ok, Some(i))
+                        }
                     } else {
-                        None
+                        (false, None)
                     };
-                    trigger_panel_celebration(hwnd, ctx, idx, None);
-                    maybe_hide_after_copy(hwnd, ctx);
+                    if copied {
+                        trigger_panel_celebration(hwnd, ctx, idx, None);
+                        maybe_hide_after_copy(hwnd, ctx);
+                    }
                 }
                 EDIT_ACTION_INLINE_SAVE => save_inline_edit(hwnd, ctx),
                 EDIT_ACTION_INLINE_CANCEL => cancel_inline_edit(hwnd, ctx),
@@ -2663,13 +2775,19 @@ unsafe extern "system" fn panel_wnd_proc(
             let mut celebrate_card: Option<Option<usize>> = None;
 
             if let Ok(mut ctrl) = ctx.controller.lock() {
-                if vk == VK_HOME.0 {
+                if vk == VK_HOME.0 || (ctrl_down && vk == VK_LEFT.0) {
                     ctrl.select_first();
                     let rm = ctrl.reduce_motion;
                     if let Ok(mut renderer) = ctx.renderer.lock() {
                         renderer.reset_scroll(rm);
                     }
                     wake_anim_timer(hwnd, ctx);
+                } else if ctrl_down && vk == VK_RIGHT.0 {
+                    let len = ctrl.visible_clips.len();
+                    if len > 0 {
+                        ctrl.selected_index = len - 1;
+                    }
+                    needs_scroll_sync = true;
                 } else if vk == VK_LEFT.0 || vk == VK_UP.0 {
                     ctrl.select_prev();
                     needs_scroll_sync = true;

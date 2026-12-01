@@ -16,7 +16,9 @@
 //! - Detail Inspector (`Ctrl+I`), Inline Text Editor (`Ctrl+E`), Quick Look (`Space`), and
 //!   Pinboard Rename overlay. Zero emojis anywhere in the rendered UI.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::path::Path;
 
 use glaze_core::classify::CodeLanguage;
@@ -30,13 +32,15 @@ use glaze_core::theme::{
 };
 use glaze_storage::{read_png_dimensions, StoredClip};
 use windows::core::{w, Interface, HRESULT, HSTRING};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GENERIC_READ, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_ROUNDED_RECT,
@@ -45,6 +49,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 
 use crate::controller::{ActiveTab, AppController};
@@ -206,6 +218,10 @@ pub struct PanelRenderer {
     chrome_hits: Vec<HitRect<ChromeAction>>,
     card_hits: Vec<HitRect<usize>>,
     card_gear_hits: Vec<HitRect<usize>>,
+
+    // WIC image decoder & device-dependent Direct2D bitmap cache (cleared on discard_target)
+    wic_factory: Option<IWICImagingFactory>,
+    bitmap_cache: HashMap<String, ID2D1Bitmap>,
 }
 
 impl PanelRenderer {
@@ -273,6 +289,16 @@ impl PanelRenderer {
             11.0,
         )?;
 
+        let wic_factory = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance::<_, IWICImagingFactory>(
+                &CLSID_WICImagingFactory,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()
+        };
+
         Ok(Self {
             d2d_factory,
             _dwrite_factory: dwrite_factory,
@@ -307,6 +333,8 @@ impl PanelRenderer {
             chrome_hits: Vec::new(),
             card_hits: Vec::new(),
             card_gear_hits: Vec::new(),
+            wic_factory,
+            bitmap_cache: HashMap::new(),
         })
     }
 
@@ -776,9 +804,44 @@ impl PanelRenderer {
         Ok(())
     }
 
-    /// Discards the device-dependent render target (e.g., on `D2DERR_RECREATE_TARGET`).
+    /// Discards the device-dependent render target & cached bitmaps (e.g., on `D2DERR_RECREATE_TARGET`).
     pub fn discard_target(&mut self) {
+        self.bitmap_cache.clear();
         self.target = None;
+    }
+
+    /// Loads (or fetches from the bounded cache) a Direct2D bitmap for a local PNG/JPEG/WebP/ICO file.
+    unsafe fn get_or_load_bitmap(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        path: &str,
+    ) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.bitmap_cache.get(path) {
+            return Some(cached.clone());
+        }
+        let (width, height, pbgra) = decode_image_file_pbgra(self.wic_factory.as_ref(), path)?;
+        let stride = width.checked_mul(4)?;
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bmp = target
+            .CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pbgra.as_ptr().cast()),
+                stride,
+                &props,
+            )
+            .ok()?;
+        if self.bitmap_cache.len() >= 96 {
+            self.bitmap_cache.clear();
+        }
+        self.bitmap_cache.insert(path.to_string(), bmp.clone());
+        Some(bmp)
     }
 
     /// Renders the full GlazeClip v0.4 ("Kinetic Prism") panel.
@@ -2646,18 +2709,38 @@ impl PanelRenderer {
                 self.draw_code_card_body(target, body_rect, stored, &fg_primary);
             }
             ClipKind::Image => {
-                // ADR-032: Exact centered aspect-fit rect inside `body_rect` (never stretch
-                // wide screenshots!), clipped to an 8px rounded rect + 1px inner border.
-                let dims = match (stored.clip.image_width, stored.clip.image_height) {
-                    (Some(iw), Some(ih)) if iw > 0 && ih > 0 => Some((iw, ih)),
-                    _ => stored
-                        .thumb_path
-                        .as_deref()
-                        .or(stored.blob_path.as_deref())
-                        .and_then(|p| read_png_dimensions(Path::new(p))),
+                // ADR-032: Load real thumbnail/blob bitmap and render centered aspect-fit inside
+                // `body_rect` (never stretch wide screenshots!), clipped cleanly + 1px inner border.
+                let img_bmp = stored
+                    .thumb_path
+                    .as_deref()
+                    .and_then(|p| self.get_or_load_bitmap(target, p))
+                    .or_else(|| {
+                        stored
+                            .blob_path
+                            .as_deref()
+                            .and_then(|p| self.get_or_load_bitmap(target, p))
+                    });
+                let dims = if let Some(ref bmp) = img_bmp {
+                    let sz = bmp.GetSize();
+                    if sz.width > 0.0 && sz.height > 0.0 {
+                        Some((sz.width, sz.height))
+                    } else {
+                        None
+                    }
+                } else {
+                    match (stored.clip.image_width, stored.clip.image_height) {
+                        (Some(iw), Some(ih)) if iw > 0 && ih > 0 => Some((iw as f32, ih as f32)),
+                        _ => stored
+                            .thumb_path
+                            .as_deref()
+                            .or(stored.blob_path.as_deref())
+                            .and_then(|p| read_png_dimensions(Path::new(p)))
+                            .map(|(iw, ih)| (iw as f32, ih as f32)),
+                    }
                 };
                 let fit_rect = match dims {
-                    Some((iw, ih)) => compute_aspect_fit_rect(body_rect, iw as f32, ih as f32),
+                    Some((iw, ih)) => compute_aspect_fit_rect(body_rect, iw, ih),
                     None => body_rect,
                 };
                 let fit_w = (fit_rect.right - fit_rect.left).max(1.0);
@@ -2670,56 +2753,66 @@ impl PanelRenderer {
                 };
 
                 target.PushAxisAlignedClip(&fit_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                if let Some(grad) = create_linear_gradient(
-                    target,
-                    D2D_POINT_2F {
-                        x: fit_rect.left,
-                        y: fit_rect.top,
-                    },
-                    D2D_POINT_2F {
-                        x: fit_rect.right,
-                        y: fit_rect.bottom,
-                    },
-                    &[
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: rgba_to_d2d(
-                                kind_accent,
-                                Some(if palette.is_light { 0.14 } else { 0.22 }),
-                            ),
+                if let Some(bmp) = img_bmp {
+                    target.DrawBitmap(
+                        &bmp,
+                        Some(&fit_rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    if let Some(grad) = create_linear_gradient(
+                        target,
+                        D2D_POINT_2F {
+                            x: fit_rect.left,
+                            y: fit_rect.top,
                         },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: rgba_to_d2d(
-                                palette.accent,
-                                Some(if palette.is_light { 0.08 } else { 0.14 }),
-                            ),
+                        D2D_POINT_2F {
+                            x: fit_rect.right,
+                            y: fit_rect.bottom,
                         },
-                    ],
-                ) {
-                    target.FillRoundedRectangle(&thumb_rr, &grad);
-                } else if let Ok(thumb_bg) =
-                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.18)))
-                {
-                    target.FillRoundedRectangle(&thumb_rr, &thumb_bg);
-                }
+                        &[
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba_to_d2d(
+                                    kind_accent,
+                                    Some(if palette.is_light { 0.14 } else { 0.22 }),
+                                ),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba_to_d2d(
+                                    palette.accent,
+                                    Some(if palette.is_light { 0.08 } else { 0.14 }),
+                                ),
+                            },
+                        ],
+                    ) {
+                        target.FillRoundedRectangle(&thumb_rr, &grad);
+                    } else if let Ok(thumb_bg) =
+                        create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.18)))
+                    {
+                        target.FillRoundedRectangle(&thumb_rr, &thumb_bg);
+                    }
 
-                let cx = (fit_rect.left + fit_rect.right) * 0.5;
-                let cy = (fit_rect.top + fit_rect.bottom) * 0.5;
-                let icon_half = (fit_w.min(fit_h) * 0.24).clamp(6.0, 13.0);
-                draw_icon(
-                    &self.d2d_factory,
-                    target,
-                    GlazeIcon::Image,
-                    D2D_RECT_F {
-                        left: cx - icon_half,
-                        top: cy - icon_half,
-                        right: cx + icon_half,
-                        bottom: cy + icon_half,
-                    },
-                    &fg_secondary,
-                    self.stroke_style.as_ref(),
-                );
+                    let cx = (fit_rect.left + fit_rect.right) * 0.5;
+                    let cy = (fit_rect.top + fit_rect.bottom) * 0.5;
+                    let icon_half = (fit_w.min(fit_h) * 0.24).clamp(6.0, 13.0);
+                    draw_icon(
+                        &self.d2d_factory,
+                        target,
+                        GlazeIcon::Image,
+                        D2D_RECT_F {
+                            left: cx - icon_half,
+                            top: cy - icon_half,
+                            right: cx + icon_half,
+                            bottom: cy + icon_half,
+                        },
+                        &fg_secondary,
+                        self.stroke_style.as_ref(),
+                    );
+                }
                 target.PopAxisAlignedClip();
 
                 if let Ok(img_border) =
@@ -2896,7 +2989,12 @@ impl PanelRenderer {
                 create_solid_brush(target, &rgba_to_d2d(palette.accent, Some(0.95))).ok();
             let icon_brush = accent_brush.as_ref().unwrap_or(&fg_muted);
 
-            if stored.favicon_path.is_some() {
+            let fav_bmp = stored
+                .favicon_path
+                .as_deref()
+                .and_then(|p| self.get_or_load_bitmap(target, p));
+
+            if let Some(bmp) = fav_bmp {
                 let fav_rr = D2D1_ROUNDED_RECT {
                     rect: fav_rect,
                     radiusX: 3.0,
@@ -2913,24 +3011,24 @@ impl PanelRenderer {
                 ) {
                     target.FillRoundedRectangle(&fav_rr, &light_tile);
                 }
+                let inner_fav = D2D_RECT_F {
+                    left: fav_rect.left + 1.0,
+                    top: fav_rect.top + 1.0,
+                    right: fav_rect.right - 1.0,
+                    bottom: fav_rect.bottom - 1.0,
+                };
+                target.DrawBitmap(
+                    &bmp,
+                    Some(&inner_fav),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
                 if let Ok(tile_border) =
                     create_solid_brush(target, &rgba_to_d2d(palette.image_inner_border, None))
                 {
                     target.DrawRoundedRectangle(&fav_rr, &tile_border, 0.75, None);
                 }
-                draw_icon(
-                    &self.d2d_factory,
-                    target,
-                    GlazeIcon::Link,
-                    D2D_RECT_F {
-                        left: fav_rect.left + 2.0,
-                        top: fav_rect.top + 2.0,
-                        right: fav_rect.right - 2.0,
-                        bottom: fav_rect.bottom - 2.0,
-                    },
-                    icon_brush,
-                    self.stroke_style.as_ref(),
-                );
             } else {
                 draw_icon(
                     &self.d2d_factory,
@@ -3036,7 +3134,7 @@ impl PanelRenderer {
     /// - When metadata has not arrived yet: clean plain URL in primary text.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_link_card_body(
-        &self,
+        &mut self,
         target: &ID2D1HwndRenderTarget,
         body_rect: D2D_RECT_F,
         stored: &StoredClip,
@@ -3053,7 +3151,11 @@ impl PanelRenderer {
             .unwrap_or(stored.clip.preview.as_str())
             .trim();
         let body_h = (body_rect.bottom - body_rect.top).max(20.0);
-        let has_og = stored.thumb_path.is_some();
+        let og_bmp = stored
+            .thumb_path
+            .as_deref()
+            .and_then(|p| self.get_or_load_bitmap(target, p));
+        let has_og = og_bmp.is_some() || stored.thumb_path.is_some();
         let has_title = stored
             .link_title
             .as_deref()
@@ -3088,84 +3190,51 @@ impl PanelRenderer {
                     target.FillRoundedRectangle(&og_rr, &light_bg);
                 }
 
-                // Subtle prism wash over the light backing so the preview frame feels tactile.
-                let cyan = Rgba::rgb(0x06, 0xB6, 0xD4);
-                let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
-                if let Some(grad) = create_linear_gradient(
-                    target,
-                    D2D_POINT_2F {
-                        x: og_rect.left,
-                        y: og_rect.top,
-                    },
-                    D2D_POINT_2F {
-                        x: og_rect.right,
-                        y: og_rect.bottom,
-                    },
-                    &[
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: rgba_to_d2d(cyan, Some(0.11)),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: rgba_to_d2d(violet, Some(0.11)),
-                        },
-                    ],
-                ) {
-                    target.FillRoundedRectangle(&og_rr, &grad);
-                } else if let Ok(tint) =
-                    create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.10)))
-                {
-                    target.FillRoundedRectangle(&og_rr, &tint);
-                }
-
-                // Crisp dark-on-light emblem & host pill inside the light-backed OG preview frame.
-                let cx = (og_rect.left + og_rect.right) * 0.5;
-                let cy = (og_rect.top + og_rect.bottom) * 0.5;
-                if let Ok(dark_ink) = create_solid_brush(
-                    target,
-                    &D2D1_COLOR_F {
-                        r: 0.14,
-                        g: 0.18,
-                        b: 0.26,
-                        a: 0.84,
-                    },
-                ) {
-                    let icon_y = if stored.clip.domain.is_some() && og_h >= 54.0 {
-                        cy - 7.0
-                    } else {
-                        cy
-                    };
-                    draw_icon(
-                        &self.d2d_factory,
-                        target,
-                        GlazeIcon::Image,
-                        D2D_RECT_F {
-                            left: cx - 10.0,
-                            top: icon_y - 10.0,
-                            right: cx + 10.0,
-                            bottom: icon_y + 10.0,
-                        },
-                        &dark_ink,
-                        self.stroke_style.as_ref(),
+                if let Some(bmp) = og_bmp {
+                    let sz = bmp.GetSize();
+                    let fit = compute_aspect_fit_rect(og_rect, sz.width, sz.height);
+                    target.PushAxisAlignedClip(&og_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    target.DrawBitmap(
+                        &bmp,
+                        Some(&fit),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
                     );
-                    if let Some(host) = stored.clip.domain.as_deref() {
-                        if og_h >= 54.0 {
-                            draw_text(
-                                target,
-                                host,
-                                &self.font_badge,
-                                D2D_RECT_F {
-                                    left: og_rect.left + 8.0,
-                                    top: icon_y + 11.0,
-                                    right: og_rect.right - 8.0,
-                                    bottom: og_rect.bottom - 4.0,
-                                },
-                                &dark_ink,
-                            );
-                        }
-                    }
+                    target.PopAxisAlignedClip();
                 } else {
+                    // Fallback subtle prism wash + icon if thumbnail image couldn't decode
+                    let cyan = Rgba::rgb(0x06, 0xB6, 0xD4);
+                    let violet = Rgba::rgb(0x8B, 0x5C, 0xF6);
+                    if let Some(grad) = create_linear_gradient(
+                        target,
+                        D2D_POINT_2F {
+                            x: og_rect.left,
+                            y: og_rect.top,
+                        },
+                        D2D_POINT_2F {
+                            x: og_rect.right,
+                            y: og_rect.bottom,
+                        },
+                        &[
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba_to_d2d(cyan, Some(0.11)),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba_to_d2d(violet, Some(0.11)),
+                            },
+                        ],
+                    ) {
+                        target.FillRoundedRectangle(&og_rr, &grad);
+                    } else if let Ok(tint) =
+                        create_solid_brush(target, &rgba_to_d2d(kind_accent, Some(0.10)))
+                    {
+                        target.FillRoundedRectangle(&og_rr, &tint);
+                    }
+                    let cx = (og_rect.left + og_rect.right) * 0.5;
+                    let cy = (og_rect.top + og_rect.bottom) * 0.5;
                     draw_icon(
                         &self.d2d_factory,
                         target,
@@ -4645,7 +4714,7 @@ impl PanelRenderer {
     }
 
     unsafe fn draw_quick_look_overlay(
-        &self,
+        &mut self,
         target: &ID2D1HwndRenderTarget,
         width: f32,
         height: f32,
@@ -4711,20 +4780,144 @@ impl PanelRenderer {
                 },
                 &fg,
             );
-            draw_text(
-                target,
-                body,
-                &self.font_mono,
-                D2D_RECT_F {
-                    left: modal.left + 14.0,
-                    top: modal.top + 38.0,
-                    right: modal.right - 14.0,
-                    bottom: modal.bottom - 12.0,
-                },
-                &fg,
-            );
+            let content_rect = D2D_RECT_F {
+                left: modal.left + 14.0,
+                top: modal.top + 38.0,
+                right: modal.right - 14.0,
+                bottom: modal.bottom - 12.0,
+            };
+            let ql_bmp = if stored.clip.kind == ClipKind::Image {
+                stored
+                    .blob_path
+                    .as_deref()
+                    .and_then(|p| self.get_or_load_bitmap(target, p))
+                    .or_else(|| {
+                        stored
+                            .thumb_path
+                            .as_deref()
+                            .and_then(|p| self.get_or_load_bitmap(target, p))
+                    })
+            } else {
+                None
+            };
+            if let Some(bmp) = ql_bmp {
+                let sz = bmp.GetSize();
+                let fit = compute_aspect_fit_rect(content_rect, sz.width, sz.height);
+                target.DrawBitmap(
+                    &bmp,
+                    Some(&fit),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                draw_text(target, body, &self.font_mono, content_rect, &fg);
+            }
         }
     }
+}
+
+/// Decodes a local PNG, JPEG, WebP, GIF, or ICO image into premultiplied 32-bit BGRA pixels
+/// (`DXGI_FORMAT_B8G8R8A8_UNORM`, `D2D1_ALPHA_MODE_PREMULTIPLIED`) via WIC with a pure-Rust
+/// `png` fallback for PNG files.
+unsafe fn decode_image_file_pbgra(
+    wic: Option<&IWICImagingFactory>,
+    path: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !Path::new(path).is_file() {
+        return None;
+    }
+    if let Some(factory) = wic {
+        if let Some(decoded) = decode_via_wic(factory, path) {
+            return Some(decoded);
+        }
+    }
+    decode_png_pbgra(path)
+}
+
+unsafe fn decode_via_wic(factory: &IWICImagingFactory, path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let wide = HSTRING::from(path);
+    let decoder = factory
+        .CreateDecoderFromFilename(
+            &wide,
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+        .ok()?;
+    let frame = decoder.GetFrame(0).ok()?;
+    let converter = factory.CreateFormatConverter().ok()?;
+    converter
+        .Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    converter.GetSize(&mut width, &mut height).ok()?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let stride = width.checked_mul(4)?;
+    let buf_len = (stride as usize).checked_mul(height as usize)?;
+    let mut pixels = vec![0u8; buf_len];
+    converter
+        .CopyPixels(std::ptr::null(), stride, &mut pixels)
+        .ok()?;
+    Some((width, height, pixels))
+}
+
+fn decode_png_pbgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let raw_bytes = std::fs::read(path).ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(raw_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size();
+    if buf_size == 0 || buf_size > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let w = info.width;
+    let h = info.height;
+    let src = &raw[..info.buffer_size()];
+    let mut out = Vec::with_capacity((w as usize).checked_mul(h as usize)?.checked_mul(4)?);
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in src.chunks_exact(4) {
+                let a = u16::from(px[3]);
+                let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+                let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                out.extend_from_slice(&[b, g, r, px[3]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in src.chunks_exact(3) {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in src.chunks_exact(2) {
+                let a = u16::from(px[1]);
+                let v = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                out.extend_from_slice(&[v, v, v, px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in src {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+    Some((w, h, out))
 }
 
 /// Computes the exact centered aspect-fit rectangle inside `bounds` for an image with natural

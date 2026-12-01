@@ -372,7 +372,7 @@ impl TrayWindow {
         let prev = self
             ._context
             .link_poll_ticks_remaining
-            .swap(64, Ordering::Relaxed);
+            .swap(80, Ordering::Relaxed);
         if prev == 0 {
             unsafe {
                 let _ = SetTimer(self.hwnd, LINK_POLL_TIMER_ID, 250, None);
@@ -594,7 +594,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 crate::win::notify_if_sync_dirty(dirty_gen);
                 if !jobs.is_empty() {
                     ctx.link_fetcher.enqueue_all(jobs);
-                    let prev = ctx.link_poll_ticks_remaining.swap(48, Ordering::Relaxed);
+                    let prev = ctx.link_poll_ticks_remaining.swap(80, Ordering::Relaxed);
                     if prev == 0 {
                         let _ = SetTimer(hwnd, LINK_POLL_TIMER_ID, 250, None);
                     }

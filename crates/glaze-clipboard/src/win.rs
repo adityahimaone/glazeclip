@@ -9,6 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use glaze_core::model::{PrivacyMarkers, RawClipboardPayload};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -16,7 +20,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -268,6 +272,102 @@ fn set_clipboard_drop_files(file_paths: &[String]) -> Result<(), String> {
     set_clipboard_bytes(u32::from(CF_HDROP.0), &buf)
 }
 
+/// Reads a `CF_BITMAP` handle via GDI `GetDIBits` and encodes it to PNG bytes.
+fn read_hbitmap_as_png() -> Option<Vec<u8>> {
+    // SAFETY: Caller holds `OpenClipboardGuard`.
+    let handle = unsafe { GetClipboardData(u32::from(CF_BITMAP.0)) }.ok()?;
+    let hbm = HBITMAP(handle.0);
+    if hbm.0.is_null() {
+        return None;
+    }
+
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbm.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        )
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight as u32;
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut bgra = vec![0u8; byte_len];
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bm.bmWidth,
+            biHeight: -bm.bmHeight, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            biSizeImage: byte_len as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.0.is_null() {
+        return None;
+    }
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    let _ = unsafe { DeleteDC(hdc) };
+    if lines == 0 {
+        return None;
+    }
+
+    let mut any_nonzero_alpha = false;
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2); // BGRA -> RGBA
+        if px[3] != 0 {
+            any_nonzero_alpha = true;
+        }
+    }
+    if !any_nonzero_alpha {
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    crate::dib::encode_rgba_to_png(w, h, &bgra)
+}
+
+/// Reads clipboard image bytes from `PNG`, `CF_DIBV5`, `CF_DIB`, or `CF_BITMAP`
+/// (ensuring screenshots from Lightshot, Greenshot, Snipping Tool, Paint, and browsers all work).
+fn read_clipboard_image_png() -> Option<Vec<u8>> {
+    if let Some(png_bytes) = register_format("PNG").and_then(read_global_bytes) {
+        if png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(png_bytes);
+        }
+    }
+    if let Some(dib5) = read_global_bytes(u32::from(CF_DIBV5.0)) {
+        if let Some(png_bytes) = crate::dib::dib_to_png(&dib5) {
+            return Some(png_bytes);
+        }
+    }
+    if let Some(dib) = read_global_bytes(u32::from(CF_DIB.0)) {
+        if let Some(png_bytes) = crate::dib::dib_to_png(&dib) {
+            return Some(png_bytes);
+        }
+    }
+    read_hbitmap_as_png()
+}
+
 impl ClipboardBackend for WinClipboardBackend {
     fn change_token(&self) -> u64 {
         // SAFETY: Thread-safe Win32 query.
@@ -288,7 +388,7 @@ impl ClipboardBackend for WinClipboardBackend {
             .map(|s| s.trim_end_matches('\0').to_string());
 
         let rtf = register_format("Rich Text Format").and_then(read_global_bytes);
-        let image_bytes = register_format("PNG").and_then(read_global_bytes);
+        let image_bytes = read_clipboard_image_png();
 
         if plain_text.is_none()
             && html.is_none()
@@ -352,6 +452,9 @@ impl ClipboardBackend for WinClipboardBackend {
             if let Some(png) = image_png {
                 if let Some(fmt) = register_format("PNG") {
                     set_clipboard_bytes(fmt, png)?;
+                }
+                if let Some(dib) = crate::dib::png_to_dib(png) {
+                    let _ = set_clipboard_bytes(u32::from(CF_DIB.0), &dib);
                 }
             }
             if !file_paths.is_empty() {
