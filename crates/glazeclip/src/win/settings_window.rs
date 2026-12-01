@@ -989,7 +989,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.8",
+            "GlazeClip v0.4.9",
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
@@ -2903,7 +2903,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.8",
+            "GlazeClip v0.4.9",
             &self.font_heading,
             D2D_RECT_F {
                 left: badge.right + 16.0,
@@ -3613,7 +3613,7 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
             let _ = ctrl.ensure_pairing_offer(glaze_sync::DEFAULT_SYNC_PORT);
         }
         SettingsAction::CheckForUpdates => {
-            ctrl.toast_message = Some("GlazeClip v0.4.8 is up to date".to_string());
+            ctrl.toast_message = Some("GlazeClip v0.4.9 is up to date".to_string());
         }
     }
 }
