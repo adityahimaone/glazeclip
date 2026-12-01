@@ -30,12 +30,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
-    GWLP_USERDATA, HICON, IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    TrackPopupMenu, GWLP_USERDATA, HICON, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCCREATE,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
 };
 
 use crate::controller::AppController;
@@ -252,6 +252,7 @@ impl TrayWindow {
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: hinstance.into(),
                 hIcon: app_icon,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: TRAY_WND_CLASS,
                 ..Default::default()
             };
@@ -437,7 +438,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         return;
     };
 
-    let (paused, launch_at_login, panel_pinned, panel_edge) = ctx
+    let (paused, launch_at_login, panel_pinned, panel_edge, vault_unlocked) = ctx
         .controller
         .lock()
         .map(|c| {
@@ -446,9 +447,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
                 c.launch_at_login,
                 c.settings.panel_pinned,
                 c.settings.panel_edge,
+                c.vault_session.is_unlocked(),
             )
         })
-        .unwrap_or((false, false, false, PanelEdge::Bottom));
+        .unwrap_or((false, false, false, PanelEdge::Bottom, false));
 
     let hotkey_label = hotkey_status()
         .active
@@ -523,7 +525,20 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayContext) {
         CMD_PAUSE_RECORDING,
         w!("Pause Recording"),
     );
-    let _ = AppendMenuW(menu, MF_STRING, CMD_LOCK_VAULT, w!("Lock Vault"));
+    let _ = AppendMenuW(
+        menu,
+        if vault_unlocked {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        CMD_LOCK_VAULT,
+        if vault_unlocked {
+            w!("Lock Vault")
+        } else {
+            w!("Vault Locked")
+        },
+    );
     let _ = AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, w!("Sync Now"));
     let update_menu_label = match crate::win::update_state() {
         crate::updater::UpdateState::Available { version, .. } => {
@@ -638,7 +653,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             if !link_jobs.is_empty() {
                                 ctx.link_fetcher.enqueue_all(link_jobs);
                                 let prev =
-                                    ctx.link_poll_ticks_remaining.swap(48, Ordering::Relaxed);
+                                    ctx.link_poll_ticks_remaining.swap(80, Ordering::Relaxed);
                                 if prev == 0 {
                                     let _ = SetTimer(hwnd, LINK_POLL_TIMER_ID, 250, None);
                                 }
@@ -704,7 +719,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     .unwrap_or_default();
                 if !extra_jobs.is_empty() {
                     ctx.link_fetcher.enqueue_all(extra_jobs);
-                    ctx.link_poll_ticks_remaining.store(48, Ordering::Relaxed);
+                    ctx.link_poll_ticks_remaining.store(80, Ordering::Relaxed);
                 } else {
                     let rem = ctx.link_poll_ticks_remaining.load(Ordering::Relaxed);
                     if rem <= 1 {
@@ -736,7 +751,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_SHOW_PANEL => {
-            ctx.panel.toggle();
+            ctx.panel.show();
             LRESULT(0)
         }
         WM_COMMAND => {

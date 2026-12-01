@@ -26,11 +26,16 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
-    InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, SetBkColor, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL,
+    HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, SetFocus, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
@@ -40,16 +45,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetParent,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, CS_DBLCLKS, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA,
-    GWLP_WNDPROC, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN,
+    WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 
 /// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, triggered by `TrackMouseEvent(TME_LEAVE)`).
@@ -274,8 +281,10 @@ pub struct PanelContext {
     pub rename_edit: Mutex<Option<HWND>>,
     pub vault_edit: Mutex<Option<HWND>>,
     pub orig_edit_wndproc: Mutex<Option<isize>>,
-    pub edit_bg_brush: Mutex<Option<isize>>,
+    pub edit_font: Mutex<Option<isize>>,
+    pub edit_bg_brush: Mutex<Option<(bool, isize)>>,
     pub edit_bg_is_light: AtomicBool,
+    pub last_search_rect: Mutex<Option<(i32, i32, i32, i32)>>,
     pub context_menu_clip_index: Mutex<Option<usize>>,
     pub context_menu_collections: Mutex<Vec<String>>,
     pub context_menu_pinboard_id: Mutex<Option<String>>,
@@ -314,6 +323,7 @@ impl PanelWindow {
             })
             .unwrap_or_default();
 
+        let initial_dark = detect_windows_dark_mode();
         let mut context = Box::new(PanelContext {
             controller,
             clipboard,
@@ -325,8 +335,10 @@ impl PanelWindow {
             rename_edit: Mutex::new(None),
             vault_edit: Mutex::new(None),
             orig_edit_wndproc: Mutex::new(None),
+            edit_font: Mutex::new(None),
             edit_bg_brush: Mutex::new(None),
             edit_bg_is_light: AtomicBool::new(false),
+            last_search_rect: Mutex::new(None),
             context_menu_clip_index: Mutex::new(None),
             context_menu_collections: Mutex::new(Vec::new()),
             context_menu_pinboard_id: Mutex::new(None),
@@ -335,7 +347,7 @@ impl PanelWindow {
             last_anim_tick: Mutex::new(None),
             mouse_tracking: AtomicBool::new(false),
             dwm_acrylic_active: AtomicBool::new(false),
-            system_dark: AtomicBool::new(true),
+            system_dark: AtomicBool::new(initial_dark),
         });
 
         unsafe {
@@ -347,6 +359,8 @@ impl PanelWindow {
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(panel_wnd_proc),
                 hInstance: hinstance.into(),
+                hIcon: crate::win::tray::load_app_icon(hinstance),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -366,12 +380,13 @@ impl PanelWindow {
 
             // Omit WS_EX_NOACTIVATE so keyboard navigation, Ctrl+1..9, Search, Vault input,
             // and WM_ACTIVATE(WA_INACTIVE) click-outside dismiss work natively on Windows.
+            // Include WS_CLIPCHILDREN so Direct2D never paints over visible child EDIT controls.
             // Direct Auto-Paste cleanly restores `prev_foreground` before sending Ctrl+V.
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name,
                 w!("GlazeClip"),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 x,
                 y,
                 w,
@@ -383,13 +398,21 @@ impl PanelWindow {
             )
             .map_err(|e| format!("CreateWindowExW(panel) failed: {e}"))?;
 
+            let ui_font = create_ui_edit_font(15);
+            let font_wp = WPARAM(ui_font.0 as usize);
+            if !ui_font.0.is_null() {
+                if let Ok(mut slot) = context.edit_font.lock() {
+                    *slot = Some(ui_font.0 as isize);
+                }
+            }
+
             // 1. Borderless native Win32 EDIT for Morphing Search Capsule
             let edit_hwnd = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
                 w!(""),
                 WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                STRIP_PADDING_X as i32,
+                (w - 220).max(STRIP_PADDING_X as i32),
                 12,
                 160,
                 18,
@@ -399,6 +422,9 @@ impl PanelWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW(search EDIT) failed: {e}"))?;
+            if !ui_font.0.is_null() {
+                let _ = SendMessageW(edit_hwnd, WM_SETFONT, font_wp, LPARAM(0));
+            }
             let orig_proc = SetWindowLongPtrW(
                 edit_hwnd,
                 GWLP_WNDPROC,
@@ -429,6 +455,9 @@ impl PanelWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW(inline EDIT) failed: {e}"))?;
+            if !ui_font.0.is_null() {
+                let _ = SendMessageW(inline_hwnd, WM_SETFONT, font_wp, LPARAM(0));
+            }
             SetWindowLongPtrW(
                 inline_hwnd,
                 GWLP_WNDPROC,
@@ -454,6 +483,9 @@ impl PanelWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW(rename EDIT) failed: {e}"))?;
+            if !ui_font.0.is_null() {
+                let _ = SendMessageW(rename_hwnd, WM_SETFONT, font_wp, LPARAM(0));
+            }
             SetWindowLongPtrW(
                 rename_hwnd,
                 GWLP_WNDPROC,
@@ -479,6 +511,9 @@ impl PanelWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW(vault EDIT) failed: {e}"))?;
+            if !ui_font.0.is_null() {
+                let _ = SendMessageW(vault_hwnd, WM_SETFONT, font_wp, LPARAM(0));
+            }
             SetWindowLongPtrW(
                 vault_hwnd,
                 GWLP_WNDPROC,
@@ -550,6 +585,15 @@ impl PanelWindow {
     /// Shows and activates the panel so keyboard shortcuts and click-outside dismiss work natively,
     /// while preserving `prev_foreground` for Direct Auto-Paste.
     pub fn show(&self) {
+        self.context
+            .system_dark
+            .store(detect_windows_dark_mode(), Ordering::Relaxed);
+        let search_expanded = if let Ok(mut ctrl) = self.context.controller.lock() {
+            ctrl.panel_visible = true;
+            ctrl.search_expanded
+        } else {
+            false
+        };
         self.apply_dock_layout();
         unsafe {
             let fg = GetForegroundWindow();
@@ -569,7 +613,16 @@ impl PanelWindow {
                 SWP_NOMOVE | SWP_NOSIZE,
             );
             let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.hwnd);
+            if search_expanded {
+                let edit_hwnd = self.context.search_edit.lock().ok().and_then(|g| *g);
+                if let Some(edit) = edit_hwnd {
+                    let _ = SetFocus(edit);
+                } else {
+                    let _ = SetFocus(self.hwnd);
+                }
+            } else {
+                let _ = SetFocus(self.hwnd);
+            }
         }
         self.request_repaint();
     }
@@ -660,8 +713,57 @@ unsafe fn maybe_hide_after_copy(hwnd: HWND, ctx: &PanelContext) {
     }
 }
 
+/// Detects whether Windows Apps are currently configured in Dark Mode via
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
+pub fn detect_windows_dark_mode() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return true;
+        }
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut data: u32 = 0;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        let err = RegQueryValueExW(
+            hkey,
+            w!("AppsUseLightTheme"),
+            None,
+            Some(&mut val_type),
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut data_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if err.is_ok() && val_type == REG_DWORD {
+            data == 0
+        } else {
+            true
+        }
+    }
+}
+
+/// Creates a crisp ClearType `Segoe UI` GDI font for native Win32 child `EDIT` controls.
+pub(crate) unsafe fn create_ui_edit_font(height_px: i32) -> HFONT {
+    CreateFontW(
+        -height_px,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        u32::from(DEFAULT_CHARSET.0),
+        u32::from(OUT_DEFAULT_PRECIS.0),
+        u32::from(CLIP_DEFAULT_PRECIS.0),
+        u32::from(CLEARTYPE_QUALITY.0),
+        u32::from(DEFAULT_PITCH.0) | u32::from(FF_SWISS.0),
+        w!("Segoe UI"),
+    )
+}
+
 /// Returns the taskbar-excluded work area (`rcWork`) of the monitor containing the mouse cursor.
-unsafe fn active_monitor_work_area() -> RECT {
+pub(crate) unsafe fn active_monitor_work_area() -> RECT {
     let mut pt = POINT::default();
     if GetCursorPos(&mut pt).is_ok() {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -726,29 +828,55 @@ unsafe fn sync_search_edit_hwnd(ctx: &PanelContext) {
         .lock()
         .map(|c| c.search_expanded)
         .unwrap_or(false);
-    let (edit_rect, progress) = ctx
-        .renderer
-        .lock()
-        .map(|r| (r.search_edit_rect(), r.search_width_progress()))
-        .unwrap_or((None, 0.0));
+    let edit_rect = ctx.renderer.lock().ok().and_then(|r| r.search_edit_rect());
 
     let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
-    if let Some(edit) = edit_hwnd {
+    let Some(edit) = edit_hwnd else {
+        return;
+    };
+
+    if search_expanded {
         if let Some(r) = edit_rect {
-            let w = (r.right - r.left).max(16.0) as i32;
-            let h = (r.bottom - r.top).max(16.0) as i32;
-            let _ = SetWindowPos(
-                edit,
-                None,
+            let next = (
                 r.left as i32,
                 r.top as i32,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                (r.right - r.left).max(16.0) as i32,
+                (r.bottom - r.top).max(16.0) as i32,
             );
+            let changed = ctx
+                .last_search_rect
+                .lock()
+                .map(|mut slot| {
+                    if *slot != Some(next) {
+                        *slot = Some(next);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            if changed {
+                let _ = SetWindowPos(
+                    edit,
+                    None,
+                    next.0,
+                    next.1,
+                    next.2,
+                    next.3,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if !IsWindowVisible(edit).as_bool() {
+                let _ = ShowWindow(edit, SW_SHOW);
+            }
         }
-        let show = search_expanded || progress >= 0.25;
-        let _ = ShowWindow(edit, if show { SW_SHOW } else { SW_HIDE });
+    } else {
+        if let Ok(mut slot) = ctx.last_search_rect.lock() {
+            *slot = None;
+        }
+        if IsWindowVisible(edit).as_bool() {
+            let _ = ShowWindow(edit, SW_HIDE);
+        }
     }
 }
 
@@ -1822,6 +1950,33 @@ unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
     let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
     if let Some(edit) = edit_hwnd {
         const EM_SETSEL: u32 = 0x00B1;
+        // Pre-position inside the right chrome region if `search_edit_rect` hasn't painted yet
+        // so the EDIT never flashes at dummy coordinates while still accepting immediate focus.
+        let known_rect = ctx.renderer.lock().ok().and_then(|r| r.search_edit_rect());
+        if let Some(r) = known_rect {
+            let _ = SetWindowPos(
+                edit,
+                None,
+                r.left as i32,
+                r.top as i32,
+                (r.right - r.left).max(16.0) as i32,
+                (r.bottom - r.top).max(16.0) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        } else {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let right_x = (rc.right - 220).max(STRIP_PADDING_X as i32 + 26);
+            let _ = SetWindowPos(
+                edit,
+                None,
+                right_x,
+                14,
+                120,
+                18,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         let _ = ShowWindow(edit, SW_SHOW);
         let _ = SetFocus(edit);
         let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
@@ -1830,12 +1985,16 @@ unsafe fn expand_and_focus_search(hwnd: HWND, ctx: &PanelContext) {
 }
 
 unsafe fn collapse_search(hwnd: HWND, ctx: &PanelContext, clear_text: bool) {
-    if clear_text {
-        // Drop `search_edit` lock BEFORE `SetWindowTextW` (which synchronously fires EN_CHANGE).
-        let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
-        if let Some(edit) = edit_hwnd {
+    // Drop `search_edit` lock BEFORE `SetWindowTextW` (which synchronously fires EN_CHANGE).
+    let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        if clear_text {
             let _ = SetWindowTextW(edit, w!(""));
         }
+        let _ = ShowWindow(edit, SW_HIDE);
+    }
+    if let Ok(mut slot) = ctx.last_search_rect.lock() {
+        *slot = None;
     }
     let reduce_motion = if let Ok(mut ctrl) = ctx.controller.lock() {
         if clear_text && !ctrl.search_query.is_empty() {
@@ -1853,6 +2012,9 @@ unsafe fn collapse_search(hwnd: HWND, ctx: &PanelContext, clear_text: bool) {
         r.set_search_expanded(false, reduce_motion);
     }
     let _ = SetFocus(hwnd);
+    if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+        let _ = SetCursor(arrow);
+    }
     wake_anim_timer(hwnd, ctx);
 }
 
@@ -2031,6 +2193,37 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            let hit_code = (lparam.0 & 0xFFFF) as u32;
+            let target_hwnd = HWND(wparam.0 as *mut c_void);
+            if hit_code == HTCLIENT && target_hwnd == hwnd {
+                let mut pt = POINT::default();
+                let interactive = if GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                {
+                    ctx.renderer
+                        .lock()
+                        .map(|r| r.is_interactive_at(pt.x as f32, pt.y as f32))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
+                if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                    let _ = SetCursor(cursor);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
+            let dark = detect_windows_dark_mode();
+            if ctx.system_dark.swap(dark, Ordering::Relaxed) != dark {
+                apply_dock_layout_hwnd(hwnd, ctx);
+            }
+            LRESULT(0)
+        }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut c_void);
             let is_light = ctx.edit_bg_is_light.load(Ordering::Relaxed);
@@ -2042,11 +2235,14 @@ unsafe extern "system" fn panel_wnd_proc(
             SetTextColor(hdc, fg_rgb);
             SetBkColor(hdc, bg_rgb);
             if let Ok(mut slot) = ctx.edit_bg_brush.lock() {
-                if let Some(old) = slot.take() {
-                    let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+                if let Some((cached_light, cached_brush)) = *slot {
+                    if cached_light == is_light && cached_brush != 0 {
+                        return LRESULT(cached_brush);
+                    }
+                    let _ = DeleteObject(HGDIOBJ(cached_brush as *mut c_void));
                 }
                 let brush = CreateSolidBrush(bg_rgb);
-                *slot = Some(brush.0 as isize);
+                *slot = Some((is_light, brush.0 as isize));
                 return LRESULT(brush.0 as isize);
             }
             LRESULT(0)
@@ -2741,17 +2937,28 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Ctrl+C / Ctrl+Shift+C copies selected clip + celebration and auto-closes (unless pinned).
+            // Ctrl+C / Ctrl+Shift+C copies selected clip (or unlocked Vault secret) and auto-closes.
             if ctrl_down && vk == b'C' as u16 {
-                let idx = if let Ok(mut ctrl) = ctx.controller.lock() {
+                let (copied, idx) = if let Ok(mut ctrl) = ctx.controller.lock() {
                     let i = ctrl.selected_index;
-                    let _ = ctrl.copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref());
-                    Some(i)
+                    if ctrl.active_tab == ActiveTab::Vault {
+                        let ok = ctrl
+                            .copy_vault_item_by_index(i, ctx.clipboard.as_ref())
+                            .unwrap_or(false);
+                        (ok, None)
+                    } else {
+                        let ok = ctrl
+                            .copy_clip_by_index(i, shift_down, ctx.clipboard.as_ref())
+                            .is_ok();
+                        (ok, Some(i))
+                    }
                 } else {
-                    None
+                    (false, None)
                 };
-                trigger_panel_celebration(hwnd, ctx, idx, None);
-                maybe_hide_after_copy(hwnd, ctx);
+                if copied {
+                    trigger_panel_celebration(hwnd, ctx, idx, None);
+                    maybe_hide_after_copy(hwnd, ctx);
+                }
                 return LRESULT(0);
             }
 
@@ -2812,23 +3019,45 @@ unsafe extern "system" fn panel_wnd_proc(
                         return LRESULT(0);
                     }
                     let was_search_expanded = ctrl.search_expanded;
+                    let had_search_query = !ctrl.search_query.is_empty();
                     let was_edit_open = ctrl.edit_clip_id.is_some();
                     let _ = ctrl.handle_escape();
+                    let cleared_query = had_search_query && ctrl.search_query.is_empty();
+                    let collapsed_search = was_search_expanded && !ctrl.search_expanded;
                     let rm = ctrl.reduce_motion;
+                    let now_hidden = !ctrl.panel_visible;
                     if was_edit_open && ctrl.edit_clip_id.is_none() {
                         hide_overlay_edits(ctx);
                     }
-                    if was_search_expanded && !ctrl.search_expanded {
+                    if collapsed_search {
                         if let Ok(mut r) = ctx.renderer.lock() {
                             r.set_search_expanded(false, rm);
                         }
-                        wake_anim_timer(hwnd, ctx);
                     }
-                    if !ctrl.panel_visible {
-                        drop(ctrl);
+                    drop(ctrl);
+                    if cleared_query || collapsed_search {
+                        let edit_hwnd = ctx.search_edit.lock().ok().and_then(|g| *g);
+                        if let Some(edit) = edit_hwnd {
+                            if cleared_query {
+                                let _ = SetWindowTextW(edit, w!(""));
+                            }
+                            if collapsed_search {
+                                let _ = ShowWindow(edit, SW_HIDE);
+                            }
+                        }
+                        if collapsed_search {
+                            if let Ok(mut slot) = ctx.last_search_rect.lock() {
+                                *slot = None;
+                            }
+                            wake_anim_timer(hwnd, ctx);
+                        }
+                    }
+                    if now_hidden {
                         hide_panel_hwnd(hwnd, ctx);
                         return LRESULT(0);
                     }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
                 } else if vk == VK_DELETE.0 || vk == VK_BACK.0 {
                     let _ = ctrl.delete_selected();
                     celebrate_card = Some(None);
@@ -2920,8 +3149,13 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_DESTROY => {
             stop_anim_timer(hwnd, ctx);
             if let Ok(mut slot) = ctx.edit_bg_brush.lock() {
-                if let Some(old) = slot.take() {
+                if let Some((_, old)) = slot.take() {
                     let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+                }
+            }
+            if let Ok(mut slot) = ctx.edit_font.lock() {
+                if let Some(old_font) = slot.take() {
+                    let _ = DeleteObject(HGDIOBJ(old_font as *mut c_void));
                 }
             }
             LRESULT(0)

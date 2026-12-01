@@ -356,6 +356,14 @@ impl PanelRenderer {
         prev_chrome != next_chrome || prev_card != next_card || prev_gear != next_gear
     }
 
+    /// Returns `true` when `(x, y)` in client DIPs is over an interactive dock target
+    /// (chrome button/tab/pill, card, or card gear) so `WM_SETCURSOR` can show `IDC_HAND`.
+    pub fn is_interactive_at(&self, x: f32, y: f32) -> bool {
+        self.hit_test_chrome(x, y).is_some()
+            || self.hit_test_card_gear(x, y).is_some()
+            || self.hit_test_card(x, y).is_some()
+    }
+
     /// Updates `ScrollPhysics` exact bounds for the current clip count, viewport, edge, and density.
     pub fn update_scroll_bounds(
         &mut self,
@@ -1691,6 +1699,12 @@ impl PanelRenderer {
 
         // Leading GlazeIcon::Search spatially continuous with collapsed icon
         let cy = (rect.top + rect.bottom) * 0.5;
+        let leading_hit = D2D_RECT_F {
+            left: rect.left,
+            top: rect.top,
+            right: (rect.left + 24.0).min(rect.right),
+            bottom: rect.bottom,
+        };
         draw_icon(
             &self.d2d_factory,
             target,
@@ -1708,6 +1722,10 @@ impl PanelRenderer {
             },
             self.stroke_style.as_ref(),
         );
+        self.chrome_hits.push(HitRect {
+            rect: leading_hit,
+            target: ChromeAction::ToggleSearch,
+        });
 
         let mut trailing_reserve = 26.0;
 

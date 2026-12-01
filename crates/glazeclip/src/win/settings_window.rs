@@ -20,7 +20,7 @@ use glaze_core::theme::{
     ShelfDensity, ThemePalette,
 };
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -33,22 +33,25 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DeleteObject, EndPaint, InvalidateRect, ScreenToClient, HGDIOBJ, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, CREATESTRUCTW, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+    GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WNDPROC,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::controller::AppController;
@@ -56,7 +59,10 @@ use crate::settings::{SettingsSection, WindowsHotkey};
 use crate::win::icons::{
     create_directional_rounded_rect, create_round_stroke_style, draw_chevron_up, draw_icon,
 };
-use crate::win::panel::{apply_dwm_glass, PINBOARD_COLOR_PRESETS, WM_GLAZE_SETTINGS_CHANGED};
+use crate::win::panel::{
+    active_monitor_work_area, apply_dwm_glass, create_ui_edit_font, PINBOARD_COLOR_PRESETS,
+    WM_GLAZE_SETTINGS_CHANGED,
+};
 use crate::win::render::{
     create_hwnd_render_target, create_solid_brush, create_text_format, draw_text, parse_hex_rgba,
     rgba_to_d2d, HitRect,
@@ -3096,16 +3102,118 @@ impl SettingsRenderer {
     }
 }
 
+const WM_SETTINGS_EDIT_ACTION: u32 = WM_APP + 55;
+const SETTINGS_EDIT_COMMIT: usize = 1;
+const SETTINGS_EDIT_CANCEL: usize = 2;
+
 struct SettingsWindowContext {
     controller: Arc<Mutex<AppController>>,
     panel_hwnd: HWND,
     host_slot: Arc<Mutex<Option<isize>>>,
     renderer: Mutex<SettingsRenderer>,
     rename_edit: Mutex<Option<HWND>>,
+    orig_edit_wndproc: Mutex<Option<isize>>,
+    edit_font: Mutex<Option<isize>>,
     anim_timer_active: AtomicBool,
     last_anim_tick: Mutex<Option<Instant>>,
     mouse_tracking: AtomicBool,
     system_dark: bool,
+}
+
+unsafe extern "system" fn settings_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let parent = GetParent(hwnd).unwrap_or_default();
+    let ctx_ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const SettingsWindowContext;
+    let orig_raw = if !ctx_ptr.is_null() {
+        (*ctx_ptr).orig_edit_wndproc.lock().ok().and_then(|g| *g)
+    } else {
+        None
+    };
+
+    if msg == WM_CHAR && !parent.0.is_null() {
+        let ch = wparam.0 as u32;
+        if ch == 0x0D || ch == 0x1B {
+            return LRESULT(0);
+        }
+    }
+    if msg == WM_KEYDOWN && !parent.0.is_null() {
+        let vk = wparam.0 as u16;
+        if vk == VK_RETURN.0 {
+            let _ = PostMessageW(
+                parent,
+                WM_SETTINGS_EDIT_ACTION,
+                WPARAM(SETTINGS_EDIT_COMMIT),
+                LPARAM(0),
+            );
+            return LRESULT(0);
+        }
+        if vk == VK_ESCAPE.0 {
+            let _ = PostMessageW(
+                parent,
+                WM_SETTINGS_EDIT_ACTION,
+                WPARAM(SETTINGS_EDIT_CANCEL),
+                LPARAM(0),
+            );
+            return LRESULT(0);
+        }
+    }
+
+    if let Some(raw) = orig_raw {
+        let orig: WNDPROC = std::mem::transmute(raw);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn commit_settings_pinboard_rename(hwnd: HWND, ctx: &SettingsWindowContext) {
+    let col_id = ctx
+        .renderer
+        .lock()
+        .ok()
+        .and_then(|mut r| r.renaming_pinboard_id.take());
+    let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    let new_name = edit_hwnd
+        .map(|edit| {
+            let len = GetWindowTextLengthW(edit);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(edit, &mut buf);
+            String::from_utf16_lossy(&buf[..copied as usize])
+        })
+        .unwrap_or_default();
+    if let Some(edit) = edit_hwnd {
+        let _ = ShowWindow(edit, SW_HIDE);
+    }
+    if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
+        let _ = ctrl.rename_collection(&id, &new_name);
+    }
+    let _ = SetFocus(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+    let _ = PostMessageW(
+        ctx.panel_hwnd,
+        WM_GLAZE_SETTINGS_CHANGED,
+        WPARAM(0),
+        LPARAM(0),
+    );
+}
+
+unsafe fn cancel_settings_pinboard_rename(hwnd: HWND, ctx: &SettingsWindowContext) {
+    if let Ok(mut r) = ctx.renderer.lock() {
+        r.renaming_pinboard_id = None;
+    }
+    let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
+    if let Some(edit) = edit_hwnd {
+        let _ = ShowWindow(edit, SW_HIDE);
+    }
+    let _ = SetFocus(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn wake_settings_anim_timer(hwnd: HWND, ctx: &SettingsWindowContext) {
@@ -3206,6 +3314,8 @@ impl SettingsWindowHost {
             host_slot: Arc::clone(&self.hwnd_slot),
             renderer: Mutex::new(renderer),
             rename_edit: Mutex::new(None),
+            orig_edit_wndproc: Mutex::new(None),
+            edit_font: Mutex::new(None),
             anim_timer_active: AtomicBool::new(false),
             last_anim_tick: Mutex::new(None),
             mouse_tracking: AtomicBool::new(false),
@@ -3213,30 +3323,46 @@ impl SettingsWindowHost {
         });
         let ctx_ptr = Box::into_raw(ctx);
 
+        // Mark `settings_open = true` BEFORE creating/activating the Settings window so the dock's
+        // `WM_ACTIVATE(WA_INACTIVE)` handler keeps the dock visible while Settings is open.
+        if let Ok(mut ctrl) = controller.lock() {
+            ctrl.settings_open = true;
+        }
+
         unsafe {
-            let hinstance =
-                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let hinstance = match GetModuleHandleW(None) {
+                Ok(h) => h,
+                Err(e) => {
+                    if let Ok(mut ctrl) = controller.lock() {
+                        ctrl.settings_open = false;
+                    }
+                    drop(Box::from_raw(ctx_ptr));
+                    return Err(format!("GetModuleHandleW failed: {e}"));
+                }
+            };
             let class_name = w!("GlazeClipSettingsClass");
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(settings_wnd_proc),
                 hInstance: hinstance.into(),
                 hIcon: crate::win::tray::load_app_icon(hinstance),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            let x = ((screen_w - SETTINGS_WIDTH) / 2).max(0);
-            let y = ((screen_h - SETTINGS_HEIGHT) / 2).max(0);
+            let work = active_monitor_work_area();
+            let work_w = (work.right - work.left).max(SETTINGS_WIDTH);
+            let work_h = (work.bottom - work.top).max(SETTINGS_HEIGHT);
+            let x = work.left + (work_w - SETTINGS_WIDTH) / 2;
+            let y = work.top + (work_h - SETTINGS_HEIGHT) / 2;
 
             let hwnd = match CreateWindowExW(
                 Default::default(),
                 class_name,
                 w!("Advanced settings"),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                 x,
                 y,
                 SETTINGS_WIDTH,
@@ -3248,10 +3374,20 @@ impl SettingsWindowHost {
             ) {
                 Ok(h) => h,
                 Err(e) => {
+                    if let Ok(mut ctrl) = controller.lock() {
+                        ctrl.settings_open = false;
+                    }
                     drop(Box::from_raw(ctx_ptr));
                     return Err(format!("CreateWindowExW(settings) failed: {e}"));
                 }
             };
+
+            let ui_font = create_ui_edit_font(15);
+            if !ui_font.0.is_null() {
+                if let Ok(mut slot) = (*ctx_ptr).edit_font.lock() {
+                    *slot = Some(ui_font.0 as isize);
+                }
+            }
 
             // Hidden inline EDIT box for Pinboard renaming inside Settings
             if let Ok(edit) = CreateWindowExW(
@@ -3268,6 +3404,17 @@ impl SettingsWindowHost {
                 hinstance,
                 None,
             ) {
+                if !ui_font.0.is_null() {
+                    let _ = SendMessageW(edit, WM_SETFONT, WPARAM(ui_font.0 as usize), LPARAM(0));
+                }
+                let orig_proc = SetWindowLongPtrW(
+                    edit,
+                    GWLP_WNDPROC,
+                    settings_edit_subclass_proc as *const () as isize,
+                );
+                if let Ok(mut slot) = (*ctx_ptr).orig_edit_wndproc.lock() {
+                    *slot = Some(orig_proc);
+                }
                 if let Ok(mut g) = (*ctx_ptr).rename_edit.lock() {
                     *g = Some(edit);
                 }
@@ -3275,9 +3422,6 @@ impl SettingsWindowHost {
 
             if let Ok(mut slot) = self.hwnd_slot.lock() {
                 *slot = Some(hwnd.0 as isize);
-            }
-            if let Ok(mut ctrl) = controller.lock() {
-                ctrl.settings_open = true;
             }
             let _ = apply_dwm_glass(hwnd, !is_light, true);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -3316,6 +3460,39 @@ unsafe extern "system" fn settings_wnd_proc(
     let ctx = &*ctx_ptr;
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            let hit_code = (lparam.0 & 0xFFFF) as u32;
+            let target_hwnd = HWND(wparam.0 as *mut c_void);
+            if hit_code == HTCLIENT && target_hwnd == hwnd {
+                let mut pt = POINT::default();
+                let interactive = if GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                {
+                    ctx.renderer
+                        .lock()
+                        .ok()
+                        .and_then(|r| r.hit_test(pt.x as f32, pt.y as f32))
+                        .is_some()
+                } else {
+                    false
+                };
+                let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
+                if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                    let _ = SetCursor(cursor);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETTINGS_EDIT_ACTION => {
+            match wparam.0 {
+                SETTINGS_EDIT_COMMIT => commit_settings_pinboard_rename(hwnd, ctx),
+                SETTINGS_EDIT_CANCEL => cancel_settings_pinboard_rename(hwnd, ctx),
+                _ => {}
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == SETTINGS_ANIM_TIMER_ID {
                 let now = Instant::now();
@@ -3463,6 +3640,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONUP => {
@@ -3528,36 +3709,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     SettingsAction::CommitRenamePinboard => {
-                        let col_id = ctx
-                            .renderer
-                            .lock()
-                            .ok()
-                            .and_then(|mut r| r.renaming_pinboard_id.take());
-                        let edit_hwnd = ctx.rename_edit.lock().ok().and_then(|g| *g);
-                        let new_name = edit_hwnd
-                            .map(|edit| {
-                                let len = GetWindowTextLengthW(edit);
-                                if len <= 0 {
-                                    return String::new();
-                                }
-                                let mut buf = vec![0u16; (len as usize) + 1];
-                                let copied = GetWindowTextW(edit, &mut buf);
-                                String::from_utf16_lossy(&buf[..copied as usize])
-                            })
-                            .unwrap_or_default();
-                        if let Some(edit) = edit_hwnd {
-                            let _ = ShowWindow(edit, SW_HIDE);
-                        }
-                        if let (Some(id), Ok(mut ctrl)) = (col_id, ctx.controller.lock()) {
-                            let _ = ctrl.rename_collection(&id, &new_name);
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                        let _ = PostMessageW(
-                            ctx.panel_hwnd,
-                            WM_GLAZE_SETTINGS_CHANGED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        commit_settings_pinboard_rename(hwnd, ctx);
                     }
                     other => {
                         if matches!(other, SettingsAction::SelectSection(_)) {
@@ -3625,6 +3777,11 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             stop_settings_anim_timer(hwnd, ctx);
+            if let Ok(mut slot) = ctx.edit_font.lock() {
+                if let Some(old_font) = slot.take() {
+                    let _ = DeleteObject(HGDIOBJ(old_font as *mut c_void));
+                }
+            }
             if let Ok(mut r) = ctx.renderer.lock() {
                 r.switch_springs.clear();
             }
