@@ -2199,16 +2199,15 @@ unsafe extern "system" fn panel_wnd_proc(
             let target_hwnd = HWND(wparam.0 as *mut c_void);
             if hit_code == HTCLIENT && target_hwnd == hwnd {
                 let mut pt = POINT::default();
-                let interactive = if GetCursorPos(&mut pt).is_ok()
-                    && ScreenToClient(hwnd, &mut pt).as_bool()
-                {
-                    ctx.renderer
-                        .lock()
-                        .map(|r| r.is_interactive_at(pt.x as f32, pt.y as f32))
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
+                let interactive =
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                        ctx.renderer
+                            .lock()
+                            .map(|r| r.is_interactive_at(pt.x as f32, pt.y as f32))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
                 let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cursor) = LoadCursorW(None, cursor_id) {
                     let _ = SetCursor(cursor);
