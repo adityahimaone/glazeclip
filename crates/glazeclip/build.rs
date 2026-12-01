@@ -101,13 +101,15 @@ END
 
     match status {
         Ok(s) if s.success() && res_path.exists() => {
-            println!("cargo:rustc-link-arg-bin=glazeclip={}", res_path.display());
+            let res_display = res_path.display();
+            println!("cargo:rustc-link-arg-bin=glazeclip={res_display}");
         }
         Ok(s) => {
             println!("cargo:warning=rc.exe exited with status {s}; skipping resource embedding");
         }
         Err(err) => {
-            println!("cargo:warning=Failed to run rc.exe ({}): {err}", rc_exe.display());
+            let rc_display = rc_exe.display();
+            println!("cargo:warning=Failed to run rc.exe ({rc_display}): {err}");
         }
     }
 }

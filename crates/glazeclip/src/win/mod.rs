@@ -61,7 +61,8 @@ pub fn attach_parent_console() {
 /// already running (after signaling the running tray window to toggle/show the panel).
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Local\\GlazeClipSingleInstance")) else {
+        let mutex_name = w!("Local\\GlazeClipSingleInstance");
+        let Ok(handle) = CreateMutexW(None, false, mutex_name) else {
             return Some(SingleInstanceGuard(None));
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
