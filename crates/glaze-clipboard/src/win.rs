@@ -333,14 +333,14 @@ fn read_hbitmap_as_png() -> Option<Vec<u8>> {
     }
 
     let mut any_nonzero_alpha = false;
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // BGRA -> RGBA
         if px[3] != 0 {
             any_nonzero_alpha = true;
         }
     }
     if !any_nonzero_alpha {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }

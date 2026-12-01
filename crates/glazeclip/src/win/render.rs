@@ -4885,7 +4885,7 @@ fn decode_png_pbgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 
     match info.color_type {
         png::ColorType::Rgba => {
-            for px in src.chunks_exact(4) {
+            for px in src.as_chunks::<4>().0 {
                 let a = u16::from(px[3]);
                 let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
                 let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
@@ -4894,12 +4894,12 @@ fn decode_png_pbgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         png::ColorType::Rgb => {
-            for px in src.chunks_exact(3) {
+            for px in src.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in src.chunks_exact(2) {
+            for px in src.as_chunks::<2>().0 {
                 let a = u16::from(px[1]);
                 let v = ((u16::from(px[0]) * a + 127) / 255) as u8;
                 out.extend_from_slice(&[v, v, v, px[1]]);

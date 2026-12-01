@@ -140,7 +140,9 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
 
         if bit_count == 24 {
-            for (src_px, dst_px) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+            let (src_chunks, _) = src_row.as_chunks::<3>();
+            let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
+            for (src_px, dst_px) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
                 dst_px[0] = src_px[2];
                 dst_px[1] = src_px[1];
                 dst_px[2] = src_px[0];
@@ -148,8 +150,10 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
             }
             any_nonzero_alpha = true;
         } else if compression == BI_BITFIELDS {
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                let px = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+            let (src_chunks, _) = src_row.as_chunks::<4>();
+            let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
+            for (src_px, dst_px) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                let px = u32::from_le_bytes(*src_px);
                 let a = if a_mask != 0 {
                     extract_masked_channel(px, a_mask)
                 } else {
@@ -164,7 +168,9 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
                 dst_px[3] = a;
             }
         } else {
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let (src_chunks, _) = src_row.as_chunks::<4>();
+            let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
+            for (src_px, dst_px) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
                 let a = src_px[3];
                 if a != 0 {
                     any_nonzero_alpha = true;
@@ -180,7 +186,7 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     // GDI / Lightshot / PrintScreen often emit 32-bit opaque BGRX bitmaps with alpha=0x00.
     // Promote alpha to 255 when every pixel has zero alpha so screenshots render visibly.
     if !any_nonzero_alpha {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -228,7 +234,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
         png::ColorType::Rgba => {
             for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 4..(src_y + 1) * w_usize * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             }
@@ -236,7 +242,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
         png::ColorType::Rgb => {
             for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 3..(src_y + 1) * w_usize * 3];
-                for px in row.chunks_exact(3) {
+                for px in row.as_chunks::<3>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             }
@@ -244,7 +250,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
         png::ColorType::GrayscaleAlpha => {
             for src_y in (0..h_usize).rev() {
                 let row = &src[src_y * w_usize * 2..(src_y + 1) * w_usize * 2];
-                for px in row.chunks_exact(2) {
+                for px in row.as_chunks::<2>().0 {
                     dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
             }
