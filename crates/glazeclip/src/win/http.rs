@@ -22,8 +22,7 @@ use windows::Win32::Networking::WinHttp::{
 pub const WIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 GlazeClip/0.4.10";
 
 /// Browser-compatible `Accept` & `Accept-Language` headers for HTML `<head>`, OG images, and favicons.
-const WIN_REQUEST_HEADERS: &str =
-    "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
+const WIN_REQUEST_HEADERS: &str = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
 
 struct WinHttpHandle(*mut c_void);
 
@@ -85,22 +84,24 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     let default_port = if is_https { 443 } else { 80 };
     let (host, port) = if authority.starts_with('[') {
         // IPv6 literal `[::1]:port`
-        let end = authority
-            .find(']')
-            .ok_or_else(|| format!("malformed IPv6 host: {url}"))?;
+        let Some(end) = authority.find(']') else {
+            return Err(format!("malformed IPv6 host: {url}"));
+        };
         let h = authority[1..end].to_string();
         let after = &authority[end + 1..];
         let p = if let Some(ps) = after.strip_prefix(':') {
-            ps.parse::<u16>()
-                .map_err(|_| format!("invalid URL port: {url}"))?
+            let Ok(parsed_port) = ps.parse::<u16>() else {
+                return Err(format!("invalid URL port: {url}"));
+            };
+            parsed_port
         } else {
             default_port
         };
         (h, p)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
-        let p = ps
-            .parse::<u16>()
-            .map_err(|_| format!("invalid URL port: {url}"))?;
+        let Ok(p) = ps.parse::<u16>() else {
+            return Err(format!("invalid URL port: {url}"));
+        };
         (h.to_string(), p)
     } else {
         (authority.to_string(), default_port)

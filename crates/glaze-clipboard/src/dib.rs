@@ -43,7 +43,8 @@ fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
 
 /// Encodes tightly packed `width × height` RGBA8 pixels into PNG bytes.
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let expected = pixel_count.checked_mul(4)?;
     if width == 0 || height == 0 || rgba.len() != expected {
         return None;
     }
@@ -123,7 +124,8 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     let needed = row_stride.checked_mul(height as usize)?;
     let pixels = dib.get(pixel_offset..pixel_offset.checked_add(needed)?)?;
 
-    let mut rgba = vec![0u8; (width as usize).checked_mul(height as usize)?.checked_mul(4)?];
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
     let mut any_nonzero_alpha = false;
 
     for dst_y in 0..height as usize {

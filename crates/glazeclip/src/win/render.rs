@@ -4861,9 +4861,8 @@ unsafe fn decode_via_wic(factory: &IWICImagingFactory, path: &str) -> Option<(u3
     let stride = width.checked_mul(4)?;
     let buf_len = (stride as usize).checked_mul(height as usize)?;
     let mut pixels = vec![0u8; buf_len];
-    converter
-        .CopyPixels(std::ptr::null(), stride, &mut pixels)
-        .ok()?;
+    let copy_res = converter.CopyPixels(std::ptr::null(), stride, &mut pixels);
+    copy_res.ok()?;
     Some((width, height, pixels))
 }
 
@@ -4881,7 +4880,8 @@ fn decode_png_pbgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     let w = info.width;
     let h = info.height;
     let src = &raw[..info.buffer_size()];
-    let mut out = Vec::with_capacity((w as usize).checked_mul(h as usize)?.checked_mul(4)?);
+    let pixel_count = (w as usize).checked_mul(h as usize)?;
+    let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
 
     match info.color_type {
         png::ColorType::Rgba => {

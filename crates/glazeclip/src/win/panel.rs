@@ -1196,24 +1196,21 @@ unsafe extern "system" fn edit_subclass_proc(
                     }
                 }
                 // Forward all dock Ctrl shortcuts directly so users never need to Esc out of Search
-                let forward_ctrl = (b'1' as u16..=b'9' as u16).contains(&vk)
-                    || matches!(
-                        vk,
-                        x if x == b'L' as u16
-                            || x == b'P' as u16
-                            || x == b'I' as u16
-                            || x == b'E' as u16
-                            || x == b'Q' as u16
-                            || x == b'U' as u16
-                            || x == b'S' as u16
-                            || x == b'0' as u16
-                            || x == VK_OEM_COMMA.0
-                            || x == VK_OEM_4.0
-                            || x == VK_OEM_6.0
-                    )
-                    || (search_empty
-                        && (vk == b'Z' as u16 || vk == VK_LEFT.0 || vk == VK_RIGHT.0));
-                if forward_ctrl {
+                let is_dock_ctrl = (b'1' as u16..=b'9' as u16).contains(&vk)
+                    || vk == b'L' as u16
+                    || vk == b'P' as u16
+                    || vk == b'I' as u16
+                    || vk == b'E' as u16
+                    || vk == b'Q' as u16
+                    || vk == b'U' as u16
+                    || vk == b'S' as u16
+                    || vk == b'0' as u16
+                    || vk == VK_OEM_COMMA.0
+                    || vk == VK_OEM_4.0
+                    || vk == VK_OEM_6.0;
+                let is_empty_ctrl =
+                    search_empty && (vk == b'Z' as u16 || vk == VK_LEFT.0 || vk == VK_RIGHT.0);
+                if is_dock_ctrl || is_empty_ctrl {
                     let _ = PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
                     return LRESULT(0);
                 }
