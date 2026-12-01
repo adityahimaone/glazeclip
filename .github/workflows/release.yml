@@ -73,7 +73,7 @@ jobs:
           path: dist/*.dmg
 
   build-windows:
-    name: Windows x64
+    name: Windows x64 (NSIS Setup + Portable Zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,17 +85,35 @@ jobs:
       - name: Build Windows x64 release (bundled-sqlite)
         run: cargo build --release -p glazeclip --target x86_64-pc-windows-msvc --features bundled-sqlite
 
-      - name: Package Windows binary
+      - name: Ensure NSIS is available
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/glazeclip.exe" "dist/GlazeClip-${env:GITHUB_REF_NAME}-x64.exe"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --no-progress -y
+          }
 
-      - name: Upload Windows artifact
+      - name: Package Windows NSIS installer & portable zip
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT_B64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart("v")
+          .\scripts\build-windows-installer.ps1 `
+            -ExePath "target/x86_64-pc-windows-msvc/release/glazeclip.exe" `
+            -Version $ver `
+            -Tag $tag `
+            -OutDir "dist" `
+            -PortableZip
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/*.exe
+          path: |
+            dist/*-setup.exe
+            dist/*-portable.zip
 
   publish-release:
     name: Publish GitHub Release & Signed latest.json
@@ -119,7 +137,7 @@ jobs:
           version = tag.lstrip("v")
           repo = os.environ["GITHUB_REPOSITORY"]
           mac_file = next(pathlib.Path("dist/macos-dmg").glob("*.dmg"))
-          win_file = next(pathlib.Path("dist/windows-x64").glob("*.exe"))
+          win_file = next(pathlib.Path("dist/windows-x64").glob("*-setup.exe"))
 
           def file_meta(path):
               data = path.read_bytes()
@@ -153,5 +171,6 @@ jobs:
         with:
           files: |
             dist/macos-dmg/*.dmg
-            dist/windows-x64/*.exe
+            dist/windows-x64/*-setup.exe
+            dist/windows-x64/*-portable.zip
             dist/latest.json

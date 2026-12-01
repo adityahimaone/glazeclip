@@ -15,18 +15,65 @@ use std::time::Instant;
 use glaze_clipboard::{ClipboardBackend, WinClipboardBackend};
 use glaze_core::link_preview::is_safe_public_preview_url;
 use glaze_core::model::ClipKind;
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, FindWindowW, GetMessageW, PostMessageW, TranslateMessage, MSG,
 };
 
 use crate::controller::AppController;
 use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
 use crate::win::http::WinHttpTransport;
 use crate::win::panel::PanelWindow;
-use crate::win::tray::TrayWindow;
+use crate::win::tray::{TrayWindow, TRAY_WND_CLASS, TRAY_WND_TITLE, WM_SHOW_PANEL};
 
 /// Maximum recent `ClipKind::Link` clips backfilled for OpenGraph previews on startup (ADR-033).
 const STARTUP_LINK_BACKFILL_LIMIT: usize = 16;
+
+/// Holds the per-user Windows single-instance mutex for the lifetime of the process.
+pub struct SingleInstanceGuard(Option<HANDLE>);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Attaches to the parent console when running CLI commands like `--self-test` from a
+/// `windows_subsystem = "windows"` release build.
+pub fn attach_parent_console() {
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Acquires the per-user single-instance mutex (`Local\GlazeClipSingleInstance`).
+///
+/// Returns `Some(guard)` if this process is the primary instance, or `None` if GlazeClip is
+/// already running (after signaling the running tray window to toggle/show the panel).
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\GlazeClipSingleInstance")) else {
+            return Some(SingleInstanceGuard(None));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            if let Ok(existing) = FindWindowW(TRAY_WND_CLASS, TRAY_WND_TITLE) {
+                let _ = PostMessageW(existing, WM_SHOW_PANEL, WPARAM(0), LPARAM(0));
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(Some(handle)))
+    }
+}
 
 /// Runs the native Windows GlazeClip application message loop, wiring the hidden
 /// tray/clipboard/session-lock window, non-activating Liquid Glass panel, parked

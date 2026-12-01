@@ -2652,6 +2652,7 @@ impl SettingsWindowHost {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(settings_wnd_proc),
                 hInstance: hinstance.into(),
+                hIcon: crate::win::tray::load_app_icon(hinstance),
                 lpszClassName: class_name,
                 ..Default::default()
             };

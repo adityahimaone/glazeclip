@@ -1,4 +1,5 @@
 //! GlazeClip native desktop clipboard manager binary entry point.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod controller;
 pub mod link_fetcher;
@@ -14,27 +15,46 @@ pub mod win;
 use std::path::PathBuf;
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("GlazeClip")
-    } else if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(appdata).join("GlazeClip")
-    } else {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("GlazeClip");
+        }
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_appdata).join("GlazeClip");
+        }
         std::env::temp_dir().join("GlazeClip")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("GlazeClip")
+        } else {
+            std::env::temp_dir().join("GlazeClip")
+        }
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
+        #[cfg(windows)]
+        win::attach_parent_console();
         if let Err(err) = self_test::run_self_test() {
             eprintln!("SELF_TEST_FAILED: {err}");
             std::process::exit(1);
         }
         return;
     }
+
+    #[cfg(windows)]
+    let _instance_guard = match win::acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
 
     let data_dir = default_data_dir();
     let controller = match controller::AppController::open(&data_dir) {

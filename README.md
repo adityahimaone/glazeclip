@@ -113,9 +113,9 @@ macOS 14 or later (Apple Silicon and Intel): download the latest `.dmg` from [Re
 
 ### Windows
 
-Windows 10 or 11 (x64): download the latest installer from [Releases](https://github.com/adityahimaone/glazeclip/releases) (or [build from source](#build) below). It installs per-user in `%LOCALAPPDATA%\Programs\GlazeClip` with no admin rights required.
+Windows 10 or 11 (x64): download `GlazeClip-<version>-x64-setup.exe` from [Releases](https://github.com/adityahimaone/glazeclip/releases) (or grab `GlazeClip-<version>-x64-portable.zip` for portable use, or [build from source](#build) below). The standard Windows installer installs per-user in `%LOCALAPPDATA%\Programs\GlazeClip` with no admin rights required, registers Start Menu/Desktop shortcuts and optional Windows startup, and integrates with **Installed Apps** (*Add or Remove Programs*).
 
-- Your data lives in `%APPDATA%\GlazeClip\`. Uninstalling or updating preserves your history and Vault.
+- Your data lives in `%APPDATA%\GlazeClip\`. Updating or uninstalling preserves your history and Vault by default (with an optional unchecked checkbox in the uninstaller if you want a full wipe).
 
 ## FAQ
 
@@ -248,6 +248,7 @@ cargo check --workspace --target x86_64-apple-darwin
 ```powershell
 cargo test --workspace
 cargo build --release -p glazeclip --features bundled-sqlite
+.\scripts\build-windows-installer.ps1 -PortableZip   # build NSIS setup.exe & portable.zip (requires NSIS)
 ```
 
 ### Automated self-test (`--self-test`)

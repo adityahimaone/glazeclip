@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use glaze_clipboard::ClipboardBackend;
 use glaze_core::theme::PanelEdge;
-use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -28,10 +28,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA, HICON,
     IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NCCREATE,
-    WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WTS_SESSION_LOCK,
 };
 
 use crate::controller::AppController;
@@ -46,6 +47,26 @@ const LINK_POLL_TIMER_ID: usize = 9201;
 
 /// Custom tray callback message.
 const WM_TRAY_ICON: u32 = WM_APP + 10;
+
+/// Custom message sent by a secondary launch to reveal the existing panel.
+pub const WM_SHOW_PANEL: u32 = WM_APP + 11;
+
+/// Hidden tray window class & title (shared with the Windows NSIS installer for graceful shutdown).
+pub const TRAY_WND_CLASS: PCWSTR = w!("GlazeClipTrayClass");
+pub const TRAY_WND_TITLE: PCWSTR = w!("GlazeClipTray");
+
+/// Embedded Win32 icon resource ID matching `crates/glazeclip/build.rs` (`1 ICON "assets/app.ico"`).
+const EMBEDDED_APP_ICON_ID: usize = 1;
+
+/// Loads the embedded GlazeClip application icon (`app.ico`), falling back to `IDI_APPLICATION`.
+pub fn load_app_icon(hinstance: HMODULE) -> HICON {
+    unsafe {
+        let id = PCWSTR(EMBEDDED_APP_ICON_ID as *const u16);
+        LoadIconW(HINSTANCE::from(hinstance), id)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
 
 /// Context menu command IDs.
 const CMD_SHOW_PANEL: usize = 2001;
@@ -102,20 +123,21 @@ impl TrayWindow {
         unsafe {
             let hinstance =
                 GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
-            let class_name = w!("GlazeClipTrayClass");
+            let app_icon = load_app_icon(hinstance);
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: hinstance.into(),
-                lpszClassName: class_name,
+                hIcon: app_icon,
+                lpszClassName: TRAY_WND_CLASS,
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
                 Default::default(),
-                class_name,
-                w!("GlazeClipTray"),
+                TRAY_WND_CLASS,
+                TRAY_WND_TITLE,
                 Default::default(),
                 0,
                 0,
@@ -149,7 +171,7 @@ impl TrayWindow {
                 uID: 1,
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: WM_TRAY_ICON,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: app_icon,
                 ..Default::default()
             };
             let tip = "GlazeClip — Clipboard Manager (Ctrl+Shift+V)";
@@ -449,9 +471,15 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_ICON => {
-            if lparam.0 as u32 == WM_RBUTTONUP {
-                show_tray_context_menu(hwnd, ctx);
+            match lparam.0 as u32 {
+                WM_RBUTTONUP => show_tray_context_menu(hwnd, ctx),
+                WM_LBUTTONUP => ctx.panel.toggle(),
+                _ => {}
             }
+            LRESULT(0)
+        }
+        WM_SHOW_PANEL => {
+            ctx.panel.toggle();
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -532,6 +560,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_DESTROY => {

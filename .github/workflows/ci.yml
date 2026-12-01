@@ -67,3 +67,24 @@ jobs:
             Write-Error "Binary exceeds 10 MB hard ceiling ($size >= $max)"
             exit 1
           }
+      - name: Build Windows NSIS installer & portable zip (smoke check)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --no-progress -y
+          }
+          .\scripts\build-windows-installer.ps1 `
+            -ExePath "target/release/glazeclip.exe" `
+            -OutDir "dist" `
+            -PortableZip
+          $setup = Get-Item "dist/*-setup.exe" | Select-Object -First 1
+          $zip = Get-Item "dist/*-portable.zip" | Select-Object -First 1
+          if (-not $setup -or -not $zip) {
+            Write-Error "Expected both NSIS setup.exe and portable.zip outputs"
+            exit 1
+          }
+          Write-Host "Windows NSIS installer size: $($setup.Length) bytes"
+          if ($setup.Length -ge (10 * 1024 * 1024)) {
+            Write-Error "Windows installer exceeds 10 MB hard ceiling ($($setup.Length))"
+            exit 1
+          }
