@@ -976,7 +976,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.0",
+            "GlazeClip v0.4.7",
             &self.font_hero,
             D2D_RECT_F {
                 left: badge_rect.right + 14.0,
@@ -2484,7 +2484,7 @@ impl SettingsRenderer {
 
         draw_text(
             target,
-            "GlazeClip v0.4.0",
+            "GlazeClip v0.4.7",
             &self.font_heading,
             D2D_RECT_F {
                 left: badge.right + 16.0,
