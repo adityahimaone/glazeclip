@@ -2472,7 +2472,7 @@ fn paint_about_section(
         rgba_ns(sf.text_primary),
     );
     draw_text_styled(
-        "Version 0.4.11 · Ed25519 Signed Auto-Updater",
+        "Version 0.4.12 · Windows Cursor, Search & UI Polish",
         NSRect::new(
             NSPoint::new(x + 88.0, y + 43.0),
             NSSize::new(w - 108.0, 16.0),
