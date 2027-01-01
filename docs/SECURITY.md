@@ -44,6 +44,12 @@ GlazeClip is designed to protect clipboard data and Vault secrets against:
 
 ---
 
+## Local Control (ADR-044)
+
+Off until the owner turns it on in Settings. A loopback listener that accepts `pin` and `copy` from a caller holding the token in `control.json` (readable by the owner only). It returns no clip content and cannot reach the Vault. Any program running as your user can read that file, the same programs that can already read `history.db`.
+
+---
+
 ## 5. Signed Self-Updater (`glaze-updater`)
 
 - **Signature Verification:** Oyenza-style `latest.json` envelope (`{"payload", "signature", "key"}`) verified with **Ed25519** (`ed25519-dalek`) over exact UTF-8 `payload.as_bytes()`.

@@ -273,6 +273,9 @@ pub struct AppSettings {
     /// Trigger subtle trackpad haptic tap feedback on copy/paste.
     #[serde(default = "default_true")]
     pub haptics_enabled: bool,
+    /// Lets another app of this user pin or copy a clip (ADR-044). Off until the owner says so.
+    #[serde(default)]
+    pub allow_local_control: bool,
     /// Mask unlocked Vault secret previews as `••••••••••••` by default until revealed via Eye icon (ADR-041).
     #[serde(default = "default_true")]
     pub mask_vault_secrets: bool,
@@ -306,6 +309,7 @@ impl Default for AppSettings {
             always_show_shortcuts: false,
             fetch_link_previews: true,
             haptics_enabled: true,
+            allow_local_control: false,
             mask_vault_secrets: true,
             tailscale_auto_sync: true,
             universal_clipboard: true,
@@ -373,6 +377,7 @@ mod tests {
             always_show_shortcuts: true,
             fetch_link_previews: false,
             haptics_enabled: false,
+            allow_local_control: false,
             mask_vault_secrets: false,
             tailscale_auto_sync: false,
             universal_clipboard: false,

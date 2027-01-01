@@ -24,6 +24,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
+use crate::control::LocalControl;
 use crate::controller::AppController;
 use crate::link_fetcher::{LinkFetchJob, LinkPreviewFetcher};
 use crate::mac::autostart;
@@ -52,6 +53,7 @@ thread_local! {
     static LAST_CHANGE_TOKEN: Cell<u64> = const { Cell::new(0) };
     static LAST_SYNC_DIRTY_GEN: Cell<u64> = const { Cell::new(0) };
     static SYNC_ENGINE: RefCell<Option<SyncEngine>> = const { RefCell::new(None) };
+    static LOCAL_CONTROL: RefCell<Option<LocalControl>> = const { RefCell::new(None) };
     static UPDATE_MANAGER: RefCell<Option<UpdateManager>> = const { RefCell::new(None) };
 }
 
@@ -706,6 +708,17 @@ fn start_clipboard_timer(
                 });
                 changed = true;
             }
+        }
+
+        // Local control (ADR-044). A copy it makes must not be captured again.
+        let controlled = LOCAL_CONTROL.with(|slot| {
+            with_controller(|ctrl| {
+                ctrl.poll_local_control(&mut slot.borrow_mut(), backend.as_ref())
+            })
+        });
+        if controlled == Some(true) {
+            LAST_CHANGE_TOKEN.set(backend.change_token());
+            changed = true;
         }
 
         with_controller(|ctrl| {

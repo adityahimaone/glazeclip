@@ -2,6 +2,7 @@
 //! (`Ctrl+Shift+V`), Clipboard listener (`WM_CLIPBOARDUPDATE`), and Session Lock
 //! (`WTSRegisterSessionNotification` / `WM_WTSSESSION_CHANGE`).
 
+use crate::control::LocalControl;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -217,6 +218,7 @@ pub struct TrayContext {
     pub panel: Rc<PanelWindow>,
     pub link_fetcher: Rc<LinkPreviewFetcher>,
     pub link_poll_ticks_remaining: AtomicU32,
+    local_control: RefCell<Option<LocalControl>>,
 }
 
 /// Hidden Win32 tray/message window managing hotkey, clipboard listener, and session lock.
@@ -241,6 +243,7 @@ impl TrayWindow {
             panel,
             link_fetcher,
             link_poll_ticks_remaining: AtomicU32::new(0),
+            local_control: RefCell::new(None),
         });
 
         unsafe {
@@ -636,6 +639,21 @@ unsafe extern "system" fn tray_wnd_proc(
             if wparam.0 == SYNC_POLL_TIMER_ID {
                 let dirty_gen = ctx.controller.lock().map(|c| c.sync_dirty_gen).unwrap_or(0);
                 crate::win::notify_if_sync_dirty(dirty_gen);
+
+                // Local control (ADR-044)
+                let pinned = ctx.controller.lock().is_ok_and(|mut ctrl| {
+                    let changed = ctrl.poll_local_control(
+                        &mut ctx.local_control.borrow_mut(),
+                        ctx.clipboard.as_ref(),
+                    );
+                    if changed {
+                        crate::win::notify_if_sync_dirty(ctrl.sync_dirty_gen);
+                    }
+                    changed
+                });
+                if pinned {
+                    ctx.panel.request_repaint();
+                }
 
                 let batches = crate::win::drain_incoming_sync();
                 let mut synced_any = false;

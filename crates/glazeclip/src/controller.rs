@@ -34,6 +34,7 @@ use glaze_sync::{detect_local_ipv4s, DeviceIdentity, PairingOffer};
 use glaze_updater::UpdateScheduler;
 use zeroize::Zeroizing;
 
+use crate::control::{ControlAction, LocalControl};
 use crate::link_fetcher::{LinkFetchJob, LinkFetchResult};
 use crate::settings::{AppSettings, SettingsSection};
 
@@ -629,6 +630,69 @@ impl AppController {
             self.refresh_visible_clips()?;
         }
         Ok(ok)
+    }
+
+    /// Carries out a request of local control (ADR-044). The Vault is not reachable from here.
+    pub fn apply_control_action(
+        &mut self,
+        action: &ControlAction,
+        backend: &dyn ClipboardBackend,
+    ) -> Result<(), &'static str> {
+        if !self.settings.allow_local_control {
+            return Err("off");
+        }
+        match action {
+            ControlAction::Pin { id, pinned } => {
+                let ok = self
+                    .history
+                    .set_clip_pinned(id, *pinned, Self::now_ms(), &self.device_id)
+                    .map_err(|_| "failed")?;
+                if !ok {
+                    return Err("not_found");
+                }
+                self.mark_sync_dirty();
+                self.refresh_visible_clips().map_err(|_| "failed")
+            }
+            ControlAction::Copy { id } => {
+                let clip = self
+                    .history
+                    .get_clip(id, false)
+                    .map_err(|_| "failed")?
+                    .ok_or("not_found")?;
+                self.write_clip_to_clipboard(&clip, false, backend)
+                    .map_err(|_| "failed")
+            }
+        }
+    }
+
+    /// Starts or stops local control so that it matches the setting, and answers what waits.
+    /// Called from the UI thread's poll timer. Returns `true` if the shelf changed.
+    pub fn poll_local_control(
+        &mut self,
+        control: &mut Option<LocalControl>,
+        backend: &dyn ClipboardBackend,
+    ) -> bool {
+        if !self.settings.allow_local_control {
+            *control = None;
+            return false;
+        }
+        if control.is_none() {
+            *control = LocalControl::start(&self.data_dir).ok();
+        }
+        let requests = control
+            .as_ref()
+            .map(LocalControl::drain)
+            .unwrap_or_default();
+        let mut changed = false;
+        for request in requests {
+            if request.expired() {
+                continue;
+            }
+            let result = self.apply_control_action(&request.action, backend);
+            changed |= result.is_ok();
+            request.answer(result);
+        }
+        changed
     }
 
     /// Toggles pin/favorite state on the selected clip.
@@ -1512,6 +1576,11 @@ impl AppController {
         let _ = self.save_settings();
     }
 
+    pub fn set_allow_local_control(&mut self, val: bool) {
+        self.settings.allow_local_control = val;
+        let _ = self.save_settings();
+    }
+
     pub fn set_haptics_enabled(&mut self, val: bool) {
         self.settings.haptics_enabled = val;
         let _ = self.save_settings();
@@ -2184,6 +2253,42 @@ mod tests {
         assert!(!ctrl.panel_visible);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_control_pins_and_copies_only_when_allowed() {
+        let dir = temp_dir("local_control");
+        let mut ctrl = AppController::open(&dir).unwrap();
+        let backend = MockClipboardBackend::new();
+        let payload = RawClipboardPayload {
+            plain_text: Some("from another app".to_string()),
+            ..RawClipboardPayload::default()
+        };
+        ctrl.ingest_clipboard_payload(&payload, Instant::now())
+            .unwrap();
+        let id = ctrl.visible_clips[0].clip.id.clone();
+        let pin = ControlAction::Pin {
+            id: id.clone(),
+            pinned: true,
+        };
+
+        assert_eq!(ctrl.apply_control_action(&pin, &backend), Err("off"));
+        ctrl.set_allow_local_control(true);
+        assert_eq!(ctrl.apply_control_action(&pin, &backend), Ok(()));
+        assert!(ctrl.visible_clips[0].clip.pinned);
+        assert_eq!(
+            ctrl.apply_control_action(&ControlAction::Copy { id }, &backend),
+            Ok(())
+        );
+        assert_eq!(
+            backend.read_current().and_then(|p| p.plain_text).as_deref(),
+            Some("from another app")
+        );
+        let gone = ControlAction::Copy {
+            id: "nope".to_string(),
+        };
+        assert_eq!(ctrl.apply_control_action(&gone, &backend), Err("not_found"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

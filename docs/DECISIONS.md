@@ -615,3 +615,18 @@ This document records the settled architectural decisions for GlazeClip MVP v0.1
     - **Windows (Silent NSIS In-Place Upgrade):** Verify downloaded `GlazeClip-<tag>-x64-setup.exe` exact `size` + `sha256`, spawn `<staged_setup.exe> /S /reopen`, and exit cleanly so the NSIS installer upgrades in-place (preserving `%APPDATA%\GlazeClip`) and relaunches the new version automatically.
 - **Consequences:**
   - Every `v*` GitHub release is cryptographically authenticated end-to-end; users on both macOS and Windows receive non-intrusive update notifications and can upgrade in one click with verified integrity and zero manual redownloading.
+
+---
+
+## ADR-044: Local Control for Other Apps of the Same User
+
+**Status:** accepted (v0.4.13).
+
+**Context.** Orbit (the owner's control plane) reads `history.db` read-only to search clips. Changing a pin or putting an old clip back on the clipboard must go through GlazeClip, or its shelf, sync and self-write guard would disagree with the database.
+
+**Decision.** An off-by-default listener on `127.0.0.1` (`control.rs`). Each start picks a new port and a 256-bit token and writes both to `control.json` (mode `0600`) in the data directory. One JSON line per connection: `{"token","op":"pin","id","pinned"}` or `{"token","op":"copy","id"}`. Requests run on the UI thread from the existing 500 ms poll timer and are dropped if older than 3 s.
+
+**Limits.** It returns no clip content, never opens `vault.db`, and never synthesizes a paste keystroke: `copy` only sets the clipboard. A line protocol, not HTTP, so a web page cannot speak it.
+
+**Rejected.** Writing to `history.db` from outside (breaks sync and the shelf), a Unix socket (no stable std support on Windows), a custom URL scheme (any web page can open one).
+

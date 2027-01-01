@@ -90,6 +90,7 @@ enum SettingsAction {
     ToggleAutoStripUrl,
     ToggleAlwaysShowShortcuts,
     ToggleFetchLinkPreviews,
+    ToggleLocalControl,
     ToggleHotkeyRecording,
     SetWindowsHotkey(WindowsHotkey),
     SetMaxHistory(usize),
@@ -2478,6 +2479,51 @@ impl SettingsRenderer {
             },
             fg_secondary,
         );
+
+        // Local control (ADR-044)
+        let other_top = card_rect.bottom + 10.0;
+        let other = D2D_RECT_F {
+            left,
+            top: other_top,
+            right,
+            bottom: other_top + 58.0,
+        };
+        self.draw_group_card(target, other, group_bg, edge_brush);
+        draw_text(
+            target,
+            "Let other apps pin and copy clips",
+            &self.font_label,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: other_top + 10.0,
+                right: right - 72.0,
+                bottom: other_top + 28.0,
+            },
+            fg_primary,
+        );
+        draw_text(
+            target,
+            "Only apps of your user on this PC, such as Orbit. They cannot read clips or the Vault",
+            &self.font_sub,
+            D2D_RECT_F {
+                left: left + 16.0,
+                top: other_top + 31.0,
+                right: right - 72.0,
+                bottom: other.bottom - 6.0,
+            },
+            fg_muted,
+        );
+        self.draw_capsule_switch(
+            target,
+            "allow_local_control",
+            right - 16.0,
+            other_top + 29.0,
+            ctrl.settings.allow_local_control,
+            surfaces.ground.r > 128,
+            surfaces,
+            white_brush,
+            SettingsAction::ToggleLocalControl,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3825,6 +3871,10 @@ fn apply_settings_action(ctrl: &mut AppController, action: SettingsAction) {
         SettingsAction::ToggleAlwaysShowShortcuts => {
             let next = !ctrl.settings.always_show_shortcuts;
             ctrl.set_always_show_shortcuts(next);
+        }
+        SettingsAction::ToggleLocalControl => {
+            let next = !ctrl.settings.allow_local_control;
+            ctrl.set_allow_local_control(next);
         }
         SettingsAction::ToggleFetchLinkPreviews => {
             let next = !ctrl.settings.fetch_link_previews;
