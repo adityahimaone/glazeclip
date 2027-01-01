@@ -86,6 +86,7 @@ enum SettingsAction {
     ToggleAlwaysShowShortcuts,
     ToggleFetchLinkPreviews,
     ToggleHaptics,
+    ToggleLocalControl,
     SetMaxHistory(usize),
     ClearUnpinnedHistory,
     CreatePinboard,
@@ -542,6 +543,9 @@ impl GlazeSettingsView {
             }
             SettingsAction::ToggleFetchLinkPreviews => {
                 ctrl.set_fetch_link_previews(!ctrl.settings.fetch_link_previews);
+            }
+            SettingsAction::ToggleLocalControl => {
+                ctrl.set_allow_local_control(!ctrl.settings.allow_local_control);
             }
             SettingsAction::ToggleHaptics => {
                 ctrl.set_haptics_enabled(!ctrl.settings.haptics_enabled);
@@ -2065,8 +2069,26 @@ fn paint_privacy_vault_section(
         20.0,
         sf,
     );
+    y += card_h + GROUP_GAP;
 
-    y + card_h + 12.0
+    // Local control (ADR-044)
+    y = draw_group_caption(ctx, x, y, w, "Other apps", sf);
+    let row = CGRect::new(CGPoint::new(x, y), CGSize::new(w, ROW_H_SUB));
+    fill_rounded_rect(ctx, row, GROUP_R, rgba_tuple(sf.group));
+    draw_switch_row(
+        ctx,
+        row,
+        "allow_local_control",
+        "Let other apps pin and copy clips",
+        Some("Only apps of your user on this Mac, such as Orbit. They cannot read clips or the Vault"),
+        ctrl.settings.allow_local_control,
+        sf,
+        is_light,
+        hover_pt,
+        SettingsAction::ToggleLocalControl,
+    );
+
+    y + ROW_H_SUB + 12.0
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,7 @@
 //! GlazeClip native desktop clipboard manager binary entry point.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub mod control;
 pub mod controller;
 pub mod link_fetcher;
 pub mod self_test;
