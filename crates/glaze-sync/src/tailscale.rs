@@ -187,6 +187,24 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<Option<TailscaleSnapsho
     }))
 }
 
+/// Builds the `tailscale status --json` invocation for `bin`.
+///
+/// The macOS app bundle ships one binary for both GUI and CLI and picks the mode from its
+/// environment. Started by launchd (login item, Finder), GlazeClip has no `TERM`/`SHLVL` to
+/// pass on, so the binary would try to open the GUI and exit 0 with an error message instead of
+/// JSON. `TAILSCALE_BE_CLI=1` forces CLI mode; other builds ignore it.
+fn status_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["status", "--json"]).env("TAILSCALE_BE_CLI", "1");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Queries the local Tailscale daemon via the platform CLI (`status --json`).
 ///
 /// Returns `None` gracefully when Tailscale is not installed, not running, or signed out.
@@ -209,15 +227,7 @@ pub fn query_tailscale_status() -> Option<TailscaleSnapshot> {
     };
 
     for &bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.args(["status", "--json"]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let Ok(output) = cmd.output() else {
+        let Ok(output) = status_command(bin).output() else {
             continue;
         };
         if !output.status.success() {
@@ -237,6 +247,15 @@ pub fn query_tailscale_status() -> Option<TailscaleSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_command_forces_cli_mode_without_a_shell_environment() {
+        let cmd = status_command("tailscale");
+        assert!(cmd.get_args().eq(["status", "--json"]));
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "TAILSCALE_BE_CLI" && v == Some("1".as_ref())));
+    }
 
     #[test]
     fn parses_same_user_desktop_peers_and_filters_linux_and_other_users() {
